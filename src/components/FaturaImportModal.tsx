@@ -166,8 +166,15 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
     const selected = e.target.files?.[0];
     if (!selected) return;
 
-    // Sanity checks
-    if (selected.type !== 'application/pdf') {
+    // Sanity checks. No iOS, o seletor de arquivos às vezes devolve
+    // `type` vazio (iCloud/Drive) mesmo para PDFs válidos; nesse caso
+    // confiamos na extensão do arquivo.
+    const isPdf =
+      selected.type === 'application/pdf' ||
+      selected.type === '' ||
+      selected.type === 'application/octet-stream' ||
+      selected.name.toLowerCase().endsWith('.pdf');
+    if (!isPdf) {
       setError('Por favor, selecione um arquivo PDF.');
       setStep('error');
       return;
@@ -315,7 +322,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
           <div className="bg-slate-50 dark:bg-slate-800/50 p-6 rounded-2xl border-2 border-dashed border-slate-200 dark:border-slate-700 text-center">
             <input
               type="file"
-              accept="application/pdf"
+              accept="application/pdf,.pdf"
               onChange={handleFileChange}
               className="hidden"
               id="fatura-pdf-upload"
