@@ -1,4 +1,4 @@
-const CACHE_NAME = 'to-de-olho-v14';
+const CACHE_NAME = 'to-de-olho-v15';
 const APP_ICON = 'https://i.postimg.cc/FsxNpV4m/Gemini-Generated-Image-h73zf3h73zf3h73z-(1).png';
 // O Android desenha o ícone da barra de status a partir do `badge`, que precisa
 // ser branco sobre transparente (imagem colorida vira um borrão cinza).
