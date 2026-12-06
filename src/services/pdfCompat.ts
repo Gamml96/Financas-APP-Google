@@ -17,7 +17,7 @@
 
 type AnyObject = Record<string, any>;
 
-function define(obj: any, key: string, value: unknown): void {
+function define(obj: any, key: string | symbol, value: unknown): void {
   try {
     Object.defineProperty(obj, key, {
       value,
@@ -246,6 +246,49 @@ function installUrlAndMath(): void {
   }
 }
 
+/**
+ * O `getTextContent` do pdf.js faz `for await (const value of readableStream)`.
+ * O Safari/iOS só passou a implementar `ReadableStream[Symbol.asyncIterator]`
+ * recentemente; sem ele o `for await` lança
+ * "undefined is not a function (near '...i of e...')".
+ */
+function installReadableStreamAsyncIterator(): void {
+  const g = globalThis as AnyObject;
+  const ReadableStreamCtor = g.ReadableStream;
+  const asyncSymbol = (Symbol as any).asyncIterator;
+  if (
+    !ReadableStreamCtor ||
+    typeof asyncSymbol !== 'symbol' ||
+    typeof ReadableStreamCtor.prototype[asyncSymbol] === 'function'
+  ) {
+    return;
+  }
+
+  define(ReadableStreamCtor.prototype, asyncSymbol, function asyncIterator() {
+    const reader = this.getReader();
+    return {
+      next() {
+        return reader.read();
+      },
+      async return(value?: unknown) {
+        try {
+          await reader.cancel(value);
+        } finally {
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore
+          }
+        }
+        return { done: true, value };
+      },
+      [asyncSymbol]() {
+        return this;
+      },
+    };
+  });
+}
+
 /** Cópia profunda simples para navegadores sem `structuredClone`. */
 function cloneFallback(value: any, seen: Map<any, any>): any {
   if (value === null || typeof value !== 'object') return value;
@@ -288,14 +331,24 @@ function cloneFallback(value: any, seen: Map<any, any>): any {
  */
 export function installPdfPolyfills(): { needsMainThreadWorker: boolean } {
   const g = globalThis as AnyObject;
+  const asyncSymbol = (Symbol as any).asyncIterator;
   const hasWithResolvers = typeof g.Promise?.withResolvers === 'function';
   const hasAt = typeof (Array.prototype as any).at === 'function';
   const hasFindLast = typeof (Array.prototype as any).findLast === 'function';
   const hasHasOwn = typeof (Object as any).hasOwn === 'function';
   const hasStructuredClone = typeof g.structuredClone === 'function';
+  const hasStreamAsyncIterator =
+    !g.ReadableStream ||
+    typeof asyncSymbol !== 'symbol' ||
+    typeof g.ReadableStream.prototype[asyncSymbol] === 'function';
 
   const needsMainThreadWorker =
-    !hasWithResolvers || !hasAt || !hasFindLast || !hasHasOwn || !hasStructuredClone;
+    !hasWithResolvers ||
+    !hasAt ||
+    !hasFindLast ||
+    !hasHasOwn ||
+    !hasStructuredClone ||
+    !hasStreamAsyncIterator;
 
   installPromiseStatics();
   installArrayAt();
@@ -304,6 +357,7 @@ export function installPdfPolyfills(): { needsMainThreadWorker: boolean } {
   installObjectStatics();
   installCollections();
   installUrlAndMath();
+  installReadableStreamAsyncIterator();
 
   if (!hasStructuredClone) {
     define(g, 'structuredClone', (value: any) => cloneFallback(value, new Map()));
