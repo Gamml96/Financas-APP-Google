@@ -32,8 +32,13 @@ function joinRow(items: PdfTextItem[]): string {
 /** Agrupa por altura (linha) e ordena por posição horizontal (coluna). */
 export function buildLines(items: PdfTextItem[]): string[] {
   const rows = new Map<number, PdfTextItem[]>();
+  // `content.items` vem do pdf.js e, em navegadores antigos, pode chegar
+  // como um objeto sem Symbol.iterator. Evita o for...of direto.
+  const list: PdfTextItem[] = Array.isArray(items)
+    ? items
+    : (Array.from(items ?? []) as PdfTextItem[]);
 
-  for (const item of items) {
+  for (const item of list) {
     if (!item.str || !item.str.trim()) continue;
     // Tolerância de ~3pt para fragmentos levemente desalinhados.
     const key = Math.round(item.transform[5] / 3);

@@ -1,0 +1,313 @@
+/**
+ * Compatibilidade do pdf.js com Safari/iOS mais antigos.
+ *
+ * O build "legacy" do pdf.js ainda depende de APIs que só existem em
+ * versões recentes do Safari:
+ *   - Promise.withResolvers  -> iOS 17.4+
+ *   - Array/String.prototype.at, findLast, Object.hasOwn, toSorted...
+ *   - structuredClone        -> iOS 15.4+
+ *
+ * Essas APIs faltam no iOS 16/17.0-17.3 (e em iPhones que pararam no 16).
+ * Como o pdf.js executa parte do trabalho num Web Worker (outro contexto),
+ * um polyfill aplicado só na thread principal não chega lá. Por isso,
+ * quando detectamos que o navegador é antigo, rodamos o pdf.js na própria
+ * thread principal (`needsMainThreadWorker = true`), onde os polyfills
+ * abaixo valem.
+ */
+
+type AnyObject = Record<string, any>;
+
+function define(obj: any, key: string, value: unknown): void {
+  try {
+    Object.defineProperty(obj, key, {
+      value,
+      configurable: true,
+      writable: true,
+      enumerable: false,
+    });
+  } catch {
+    obj[key] = value;
+  }
+}
+
+function installArrayAt(): void {
+  const proto = Array.prototype as any;
+  if (typeof proto.at !== 'function') {
+    define(proto, 'at', function at(index: number) {
+      const length = this.length >>> 0;
+      let k = Math.trunc(index) || 0;
+      if (k < 0) k += length;
+      return k < 0 || k >= length ? undefined : this[k];
+    });
+  }
+  const strProto = String.prototype as any;
+  if (typeof strProto.at !== 'function') {
+    define(strProto, 'at', function at(index: number) {
+      const value = String(this);
+      const length = value.length;
+      let k = Math.trunc(index) || 0;
+      if (k < 0) k += length;
+      return k < 0 || k >= length ? undefined : value[k];
+    });
+  }
+}
+
+function installArraySearch(): void {
+  const proto = Array.prototype as any;
+  if (typeof proto.findLast !== 'function') {
+    define(proto, 'findLast', function findLast(predicate: any, thisArg?: any) {
+      for (let i = this.length - 1; i >= 0; i--) {
+        if (predicate.call(thisArg, this[i], i, this)) return this[i];
+      }
+      return undefined;
+    });
+  }
+  if (typeof proto.findLastIndex !== 'function') {
+    define(proto, 'findLastIndex', function findLastIndex(predicate: any, thisArg?: any) {
+      for (let i = this.length - 1; i >= 0; i--) {
+        if (predicate.call(thisArg, this[i], i, this)) return i;
+      }
+      return -1;
+    });
+  }
+}
+
+function installArrayCopying(): void {
+  const proto = Array.prototype as any;
+  if (typeof proto.toReversed !== 'function') {
+    define(proto, 'toReversed', function toReversed() {
+      return Array.prototype.slice.call(this).reverse();
+    });
+  }
+  if (typeof proto.toSorted !== 'function') {
+    define(proto, 'toSorted', function toSorted(compareFn?: any) {
+      return Array.prototype.slice.call(this).sort(compareFn);
+    });
+  }
+  if (typeof proto.toSpliced !== 'function') {
+    define(proto, 'toSpliced', function toSpliced(start: number, deleteCount?: number, ...items: any[]) {
+      const copy = Array.prototype.slice.call(this);
+      if (arguments.length <= 1) copy.splice(start);
+      else copy.splice(start, deleteCount as number, ...items);
+      return copy;
+    });
+  }
+  if (typeof proto.with !== 'function') {
+    define(proto, 'with', function withAt(index: number, value: any) {
+      const copy = Array.prototype.slice.call(this);
+      let k = Math.trunc(index) || 0;
+      if (k < 0) k += copy.length;
+      if (k < 0 || k >= copy.length) throw new RangeError('Invalid index');
+      copy[k] = value;
+      return copy;
+    });
+  }
+}
+
+function installObjectStatics(): void {
+  const O = Object as any;
+  if (typeof O.hasOwn !== 'function') {
+    define(O, 'hasOwn', (obj: any, key: PropertyKey) => Object.prototype.hasOwnProperty.call(obj, key));
+  }
+  if (typeof O.groupBy !== 'function') {
+    define(O, 'groupBy', (items: Iterable<any>, callback: any) => {
+      const result: AnyObject = Object.create(null);
+      let index = 0;
+      for (const item of items) {
+        const key = callback(item, index++);
+        (result[key] ||= []).push(item);
+      }
+      return result;
+    });
+  }
+}
+
+function installPromiseStatics(): void {
+  const P = Promise as any;
+  if (typeof P.withResolvers !== 'function') {
+    define(P, 'withResolvers', function withResolvers<T>() {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    });
+  }
+  if (typeof P.try !== 'function') {
+    define(P, 'try', function promiseTry<T>(callback: (...args: any[]) => T, ...args: any[]) {
+      return new Promise<T>((resolve) => resolve(callback(...args)));
+    });
+  }
+}
+
+function installCollections(): void {
+  const mapProto = Map.prototype as any;
+  if (typeof mapProto.getOrInsert !== 'function') {
+    define(mapProto, 'getOrInsert', function getOrInsert(key: any, value: any) {
+      if (this.has(key)) return this.get(key);
+      this.set(key, value);
+      return value;
+    });
+  }
+  if (typeof mapProto.getOrInsertComputed !== 'function') {
+    define(mapProto, 'getOrInsertComputed', function getOrInsertComputed(key: any, callback: any) {
+      if (this.has(key)) return this.get(key);
+      const value = callback(key);
+      this.set(key, value);
+      return value;
+    });
+  }
+  const weakProto = WeakMap.prototype as any;
+  if (typeof weakProto.getOrInsert !== 'function') {
+    define(weakProto, 'getOrInsert', function getOrInsert(key: any, value: any) {
+      if (this.has(key)) return this.get(key);
+      this.set(key, value);
+      return value;
+    });
+  }
+  if (typeof weakProto.getOrInsertComputed !== 'function') {
+    define(weakProto, 'getOrInsertComputed', function getOrInsertComputed(key: any, callback: any) {
+      if (this.has(key)) return this.get(key);
+      const value = callback(key);
+      this.set(key, value);
+      return value;
+    });
+  }
+  const setProto = Set.prototype as any;
+  if (typeof setProto.union !== 'function') {
+    define(setProto, 'union', function union(other: Set<any>) {
+      const out = new Set(this);
+      for (const value of other) out.add(value);
+      return out;
+    });
+  }
+  if (typeof setProto.intersection !== 'function') {
+    define(setProto, 'intersection', function intersection(other: Set<any>) {
+      const out = new Set<any>();
+      for (const value of this) if (other.has(value)) out.add(value);
+      return out;
+    });
+  }
+  if (typeof setProto.difference !== 'function') {
+    define(setProto, 'difference', function difference(other: Set<any>) {
+      const out = new Set<any>();
+      for (const value of this) if (!other.has(value)) out.add(value);
+      return out;
+    });
+  }
+  if (typeof setProto.symmetricDifference !== 'function') {
+    define(setProto, 'symmetricDifference', function symmetricDifference(other: Set<any>) {
+      const out = new Set<any>();
+      for (const value of this) if (!other.has(value)) out.add(value);
+      for (const value of other) if (!this.has(value)) out.add(value);
+      return out;
+    });
+  }
+  if (typeof setProto.isSubsetOf !== 'function') {
+    define(setProto, 'isSubsetOf', function isSubsetOf(other: Set<any>) {
+      for (const value of this) if (!other.has(value)) return false;
+      return true;
+    });
+  }
+  if (typeof setProto.isSupersetOf !== 'function') {
+    define(setProto, 'isSupersetOf', function isSupersetOf(other: Set<any>) {
+      for (const value of other) if (!this.has(value)) return false;
+      return true;
+    });
+  }
+  if (typeof setProto.isDisjointFrom !== 'function') {
+    define(setProto, 'isDisjointFrom', function isDisjointFrom(other: Set<any>) {
+      for (const value of this) if (other.has(value)) return false;
+      return true;
+    });
+  }
+}
+
+function installUrlAndMath(): void {
+  const U = URL as any;
+  if (typeof U.parse !== 'function') {
+    define(U, 'parse', (url: string, base?: string) => {
+      try {
+        return new URL(url, base);
+      } catch {
+        return null;
+      }
+    });
+  }
+  const M = Math as any;
+  if (typeof M.sumPrecise !== 'function') {
+    define(M, 'sumPrecise', (values: Iterable<number>) => {
+      let total = 0;
+      for (const value of values) total += value;
+      return total;
+    });
+  }
+}
+
+/** Cópia profunda simples para navegadores sem `structuredClone`. */
+function cloneFallback(value: any, seen: Map<any, any>): any {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+
+  if (value instanceof ArrayBuffer) return value.slice(0);
+  if (ArrayBuffer.isView(value)) {
+    const buffer = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    return new (value.constructor as any)(buffer);
+  }
+  if (value instanceof Date) return new Date(value.getTime());
+  if (value instanceof RegExp) return new RegExp(value.source, value.flags);
+  if (value instanceof Map) {
+    const out = new Map();
+    seen.set(value, out);
+    for (const [k, v] of value) out.set(cloneFallback(k, seen), cloneFallback(v, seen));
+    return out;
+  }
+  if (value instanceof Set) {
+    const out = new Set();
+    seen.set(value, out);
+    for (const v of value) out.add(cloneFallback(v, seen));
+    return out;
+  }
+  if (Array.isArray(value)) {
+    const out: any[] = [];
+    seen.set(value, out);
+    for (const v of value) out.push(cloneFallback(v, seen));
+    return out;
+  }
+  const out = Object.create(Object.getPrototypeOf(value));
+  seen.set(value, out);
+  for (const key of Object.keys(value)) out[key] = cloneFallback(value[key], seen);
+  return out;
+}
+
+/**
+ * Instala os polyfills que faltam e informa se o pdf.js precisa rodar na
+ * thread principal (porque o Web Worker teria as mesmas APIs ausentes).
+ */
+export function installPdfPolyfills(): { needsMainThreadWorker: boolean } {
+  const g = globalThis as AnyObject;
+  const hasWithResolvers = typeof g.Promise?.withResolvers === 'function';
+  const hasAt = typeof (Array.prototype as any).at === 'function';
+  const hasFindLast = typeof (Array.prototype as any).findLast === 'function';
+  const hasHasOwn = typeof (Object as any).hasOwn === 'function';
+  const hasStructuredClone = typeof g.structuredClone === 'function';
+
+  const needsMainThreadWorker =
+    !hasWithResolvers || !hasAt || !hasFindLast || !hasHasOwn || !hasStructuredClone;
+
+  installPromiseStatics();
+  installArrayAt();
+  installArraySearch();
+  installArrayCopying();
+  installObjectStatics();
+  installCollections();
+  installUrlAndMath();
+
+  if (!hasStructuredClone) {
+    define(g, 'structuredClone', (value: any) => cloneFallback(value, new Map()));
+  }
+
+  return { needsMainThreadWorker };
+}

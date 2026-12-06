@@ -130,8 +130,13 @@ export function filterDuplicates(
 ): { newTransactions: FaturaTransaction[]; skipped: FaturaTransaction[] } {
   const newTransactions: FaturaTransaction[] = [];
   const skipped: FaturaTransaction[] = [];
+  // Defesa contra valores "array-like" que não implementam Symbol.iterator
+  // em navegadores antigos (o for...of direto lançaria TypeError).
+  const list: FaturaTransaction[] = Array.isArray(transactions)
+    ? transactions
+    : (Array.from(transactions ?? []) as FaturaTransaction[]);
 
-  for (const tx of transactions) {
+  for (const tx of list) {
     if (isDuplicate(existingGroups, existingByDate, tx)) {
       skipped.push(tx);
     } else {
