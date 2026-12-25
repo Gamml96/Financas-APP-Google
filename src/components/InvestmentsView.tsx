@@ -1,0 +1,2254 @@
+import { useEffect, useMemo, useState } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
+import {
+  Plus,
+  RefreshCcw,
+  TrendingUp,
+  TrendingDown,
+  Wallet,
+  Layers,
+  PieChart as PieChartIcon,
+  Trash2,
+  Edit,
+  X,
+  ChevronRight,
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Info,
+  Loader2,
+  Calendar,
+  Save,
+  LayoutGrid,
+  Table,
+  ArrowUp,
+  ArrowDown,
+  ArrowUpDown,
+  SlidersHorizontal,
+} from 'lucide-react';
+import {
+  collection,
+  addDoc,
+  doc,
+  updateDoc,
+  deleteDoc,
+  writeBatch,
+  onSnapshot,
+  query,
+  where,
+  Timestamp,
+  db,
+} from '../firebase';
+import { cn } from '../utils/cn';
+import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
+import {
+  INVESTMENT_TYPE_INFO,
+  INVESTMENT_TYPE_ORDER,
+  type Investment,
+  type InvestmentOperation,
+  type InvestmentOperationType,
+  type InvestmentType,
+  type AssetMetrics,
+  type PortfolioSummary,
+  computeAssetMetrics,
+  summarizePortfolio,
+  isTickerInvestment,
+  toDate,
+  toIsoDate,
+  formatQuantity,
+  formatPercent,
+  parseDecimalInput,
+} from '../services/investments';
+import { normalizeTicker, loadCachedQuotes, fetchQuotes, type Quote } from '../services/investmentQuotes';
+import {
+  estimateFixedIncome,
+  estimateFixedIncomeQuotas,
+  fetchIndices,
+  fixedIncomeBaseLabel,
+  fixedIncomeDescription,
+  isValidFixedIncomeConfig,
+  loadCachedIndices,
+  type FixedIncomeQuotaEstimate,
+  type IndicesData,
+} from '../services/fixedIncome';
+import {
+  fetchFundQuoteForDate,
+  fetchLatestFundQuotes,
+  formatCnpj,
+  fundQuoteKey,
+  isValidCnpj,
+  loadCachedFundQuotes,
+  normalizeCnpj,
+  type FundQuote,
+  type FundQuoteTarget,
+} from '../services/investmentFunds';
+import {
+  InvestmentAssetModal,
+  InvestmentOperationModal,
+  type AssetFormPayload,
+  type InitialOperationPayload,
+  type OperationFormPayload,
+  type OperationQuotaPreviewInput,
+} from './InvestmentModals';
+
+interface InvestmentsViewProps {
+  userId: string;
+  formatCurrency: (value: number) => string;
+  isPrivateMode?: boolean;
+}
+
+interface Feedback {
+  type: 'success' | 'error';
+  message: string;
+}
+
+type InvestmentsViewMode = 'cards' | 'table';
+
+type InvestmentSortKey =
+  | 'name'
+  | 'quantity'
+  | 'averagePrice'
+  | 'invested'
+  | 'currentValue'
+  | 'pnl'
+  | 'pnlPct';
+
+interface InvestmentSortState {
+  key: InvestmentSortKey;
+  direction: 'asc' | 'desc';
+}
+
+const INVESTMENTS_VIEW_MODE_KEY = 'financas:investments:viewMode';
+
+function readInitialInvestmentsViewMode(): InvestmentsViewMode {
+  if (typeof window === 'undefined') return 'cards';
+  try {
+    return window.localStorage.getItem(INVESTMENTS_VIEW_MODE_KEY) === 'table' ? 'table' : 'cards';
+  } catch {
+    return 'cards';
+  }
+}
+
+function formatDateBR(value: any): string {
+  const d = toDate(value);
+  if (!d.getTime()) return '—';
+  return d.toLocaleDateString('pt-BR');
+}
+
+function formatIsoDateBR(iso?: string | null): string {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '—';
+  const [y, m, d] = iso.split('-');
+  return `${d}/${m}/${y}`;
+}
+
+function formatQuotaValue(value: number): string {
+  if (!isFinite(value)) return '—';
+  return value.toLocaleString('pt-BR', { minimumFractionDigits: 6, maximumFractionDigits: 8 });
+}
+
+function formatMonthBR(month?: string | null): string {
+  if (!month || !/^\d{4}-\d{2}$/.test(month)) return '—';
+  const [y, m] = month.split('-');
+  return `${m}/${y}`;
+}
+
+interface FundConversion {
+  quantity: number;
+  unitPrice: number;
+  quotaDate: string;
+  quota: number;
+  date: string;
+}
+
+/**
+ * Converte um valor em R$ para cotas do fundo usando a cota oficial da CVM na
+ * data da operação (ou a última cota anterior, em fins de semana/feriados).
+ */
+async function getFundConversion(
+  cnpjRaw: string,
+  subclass: string | null,
+  date: Date,
+  amount: number
+): Promise<FundConversion> {
+  const cnpj = normalizeCnpj(cnpjRaw);
+  if (!isValidCnpj(cnpj)) {
+    throw new Error('O fundo não tem um CNPJ de classe válido configurado. Edite o investimento e informe o CNPJ.');
+  }
+  const dateIso = toIsoDate(date);
+  if (!dateIso) throw new Error('Data da operação inválida.');
+  let quote: FundQuote | null;
+  try {
+    quote = await fetchFundQuoteForDate(cnpj, dateIso, subclass);
+  } catch (error) {
+    console.warn('[investments] falha ao consultar cota da CVM na data:', error);
+    throw new Error('Não foi possível consultar a cota do fundo na CVM agora. Tente novamente em instantes.');
+  }
+  if (!quote || !(quote.quota > 0)) {
+    throw new Error(
+      `Não encontrei cota na CVM para este fundo em ${formatIsoDateBR(dateIso)} (nem nos dias anteriores). Confira o CNPJ do fundo e a data.`
+    );
+  }
+  if (!subclass && quote.subclasses && quote.subclasses.length > 1) {
+    throw new Error(
+      'Este fundo tem mais de uma subclasse de cotas. Edite o investimento, selecione a subclasse correta e tente novamente.'
+    );
+  }
+  const quantity = Math.round((amount / quote.quota) * 1e8) / 1e8;
+  return {
+    quantity,
+    unitPrice: quote.quota,
+    quotaDate: quote.date,
+    quota: quote.quota,
+    date: quote.date,
+  };
+}
+
+function isQuotaFundAsset(asset: Investment): boolean {
+  return asset.type === 'fund' && Boolean(asset.fundCnpj) && isValidCnpj(asset.fundCnpj);
+}
+
+function formatQuoteTime(iso?: string | null): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return null;
+  return d.toLocaleString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function formatSignedCurrency(value: number, formatCurrency: (value: number) => string): string {
+  if (!isFinite(value) || Math.abs(value) < 0.005) return formatCurrency(0);
+  return `${value > 0 ? '+' : '-'}${formatCurrency(Math.abs(value))}`;
+}
+
+function pnlToneClass(value: number): string {
+  if (value > 0.004) return 'text-emerald-600 dark:text-emerald-400';
+  if (value < -0.004) return 'text-rose-600 dark:text-rose-400';
+  return 'text-slate-500 dark:text-slate-400';
+}
+
+export default function InvestmentsView({ userId, formatCurrency }: InvestmentsViewProps) {
+  const [assets, setAssets] = useState<Investment[]>([]);
+  const [operations, setOperations] = useState<InvestmentOperation[]>([]);
+  const [loadingAssets, setLoadingAssets] = useState(true);
+  const [loadingOperations, setLoadingOperations] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
+
+  const [quotes, setQuotes] = useState<Record<string, Quote>>({});
+  const [quotesLoading, setQuotesLoading] = useState(false);
+  const [quotesError, setQuotesError] = useState<string | null>(null);
+  const [quotesUpdatedAt, setQuotesUpdatedAt] = useState<Date | null>(null);
+
+  const [fundQuotes, setFundQuotes] = useState<Record<string, FundQuote>>({});
+  const [fundsLoading, setFundsLoading] = useState(false);
+  const [fundsError, setFundsError] = useState<string | null>(null);
+
+  const [indices, setIndices] = useState<IndicesData | null>(null);
+  const [indicesLoading, setIndicesLoading] = useState(false);
+  const [indicesError, setIndicesError] = useState<string | null>(null);
+
+  const [showAssetModal, setShowAssetModal] = useState(false);
+  const [editingAsset, setEditingAsset] = useState<Investment | null>(null);
+  const [detailAssetId, setDetailAssetId] = useState<string | null>(null);
+  const [operationModal, setOperationModal] = useState<{
+    asset: Investment;
+    type: InvestmentOperationType;
+    operation?: InvestmentOperation;
+  } | null>(null);
+
+  const [viewMode, setViewMode] = useState<InvestmentsViewMode>(readInitialInvestmentsViewMode);
+  const [tableSort, setTableSort] = useState<InvestmentSortState>({ key: 'name', direction: 'asc' });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(INVESTMENTS_VIEW_MODE_KEY, viewMode);
+    } catch {
+      // Armazenamento indisponível/cheio: mantém apenas em memória
+    }
+  }, [viewMode]);
+
+  // Carrega investimentos e operações do usuário
+  useEffect(() => {
+    setLoadingAssets(true);
+    setLoadingOperations(true);
+    setLoadError(null);
+
+    const investmentsQuery = query(collection(db, 'investments'), where('userId', '==', userId));
+    const unsubscribeAssets = onSnapshot(
+      investmentsQuery,
+      (snapshot) => {
+        const list = snapshot.docs.map((docSnap) => ({
+          id: docSnap.id,
+          ...docSnap.data(),
+        })) as Investment[];
+        setAssets(list);
+        setLoadingAssets(false);
+      },
+      (error) => {
+        console.error('[investments] erro ao carregar investimentos:', error);
+        setLoadError('Não foi possível carregar seus investimentos agora. Tente novamente em instantes.');
+        setLoadingAssets(false);
+      }
+    );
+
+    const operationsQuery = query(collection(db, 'investmentOperations'), where('userId', '==', userId));
+    const unsubscribeOperations = onSnapshot(
+      operationsQuery,
+      (snapshot) => {
+        const list = snapshot.docs.map((docSnap) => ({
+          id: docSnap.id,
+          ...docSnap.data(),
+        })) as InvestmentOperation[];
+        setOperations(list);
+        setLoadingOperations(false);
+      },
+      (error) => {
+        console.error('[investments] erro ao carregar operações:', error);
+        setLoadError('Não foi possível carregar as operações dos seus investimentos agora.');
+        setLoadingOperations(false);
+      }
+    );
+
+    return () => {
+      unsubscribeAssets();
+      unsubscribeOperations();
+    };
+  }, [userId]);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = setTimeout(() => setFeedback(null), 5000);
+    return () => clearTimeout(timer);
+  }, [feedback]);
+
+  const operationsByAsset = useMemo(() => {
+    const map = new Map<string, InvestmentOperation[]>();
+    for (const operation of operations) {
+      const list = map.get(operation.investmentId) || [];
+      list.push(operation);
+      map.set(operation.investmentId, list);
+    }
+    return map;
+  }, [operations]);
+
+  const tickersKey = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          assets
+            .filter((asset) => isTickerInvestment(asset.type))
+            .map((asset) => normalizeTicker(asset.ticker || ''))
+            .filter(Boolean)
+        )
+      )
+        .sort()
+        .join(','),
+    [assets]
+  );
+
+  const refreshQuotes = async (force = false) => {
+    const tickers = tickersKey ? tickersKey.split(',') : [];
+    if (tickers.length === 0) return;
+    setQuotesLoading(true);
+    setQuotesError(null);
+    try {
+      const fresh = await fetchQuotes(tickers, { force });
+      if (Object.keys(fresh).length > 0) {
+        setQuotes((prev) => ({ ...prev, ...fresh }));
+      }
+      setQuotesUpdatedAt(new Date());
+    } catch (error) {
+      console.warn('[investments] falha ao atualizar cotações:', error);
+      setQuotesError('Não foi possível atualizar as cotações agora. Exibindo a última cotação salva.');
+    } finally {
+      setQuotesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!tickersKey) return;
+    const tickers = tickersKey.split(',');
+    setQuotes((prev) => ({ ...prev, ...loadCachedQuotes(tickers) }));
+    void refreshQuotes(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tickersKey]);
+
+  const getAssetQuote = (asset: Investment): Quote | undefined => {
+    if (!isTickerInvestment(asset.type)) return undefined;
+    const ticker = normalizeTicker(asset.ticker || '');
+    return ticker ? quotes[ticker] : undefined;
+  };
+
+  // Fundos com CNPJ válido: cotas oficiais da CVM
+  const fundTargets = useMemo<FundQuoteTarget[]>(() => {
+    const map = new Map<string, FundQuoteTarget>();
+    for (const asset of assets) {
+      if (!isQuotaFundAsset(asset)) continue;
+      const cnpj = normalizeCnpj(asset.fundCnpj);
+      const subclass = (asset.fundSubclass || '').trim() || null;
+      map.set(fundQuoteKey(cnpj, subclass), { cnpj, subclass });
+    }
+    return Array.from(map.values());
+  }, [assets]);
+
+  const fundTargetsKey = useMemo(
+    () => fundTargets.map((item) => fundQuoteKey(item.cnpj, item.subclass)).sort().join(','),
+    [fundTargets]
+  );
+
+  const refreshFundQuotes = async (force = false) => {
+    if (fundTargets.length === 0) return;
+    setFundsLoading(true);
+    setFundsError(null);
+    try {
+      const fresh = await fetchLatestFundQuotes(fundTargets, { force });
+      if (Object.keys(fresh).length > 0) {
+        setFundQuotes((prev) => ({ ...prev, ...fresh }));
+      }
+      setQuotesUpdatedAt(new Date());
+    } catch (error) {
+      console.warn('[investments] falha ao atualizar cotas de fundos:', error);
+      setFundsError('Não foi possível atualizar as cotas dos fundos agora. Exibindo a última cota salva.');
+    } finally {
+      setFundsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!fundTargetsKey) return;
+    setFundQuotes((prev) => ({ ...prev, ...loadCachedFundQuotes(fundTargets) }));
+    void refreshFundQuotes(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fundTargetsKey]);
+
+  // Renda fixa: data mais antiga entre as movimentações dos ativos configurados
+  const fixedIncomeAssets = useMemo(
+    () => assets.filter((asset) => asset.type === 'fixed_income' && isValidFixedIncomeConfig(asset.fixedIncome)),
+    [assets]
+  );
+
+  const indicesFrom = useMemo(() => {
+    let earliest = '';
+    for (const asset of fixedIncomeAssets) {
+      for (const op of operationsByAsset.get(asset.id) || []) {
+        const iso = toIsoDate(op.date);
+        if (!iso) continue;
+        if (!earliest || iso < earliest) earliest = iso;
+      }
+    }
+    return earliest;
+  }, [fixedIncomeAssets, operationsByAsset]);
+
+  const refreshIndices = async (force = false) => {
+    if (!indicesFrom) return;
+    setIndicesLoading(true);
+    setIndicesError(null);
+    try {
+      const data = await fetchIndices(indicesFrom, { force });
+      setIndices(data);
+      setQuotesUpdatedAt(new Date());
+    } catch (error) {
+      console.warn('[investments] falha ao atualizar índices do BCB:', error);
+      setIndices((prev) => prev || loadCachedIndices(indicesFrom, { allowStale: true }));
+      setIndicesError('Não foi possível atualizar os índices do Banco Central agora. Exibindo a última estimativa disponível.');
+    } finally {
+      setIndicesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!indicesFrom) return;
+    const cached = loadCachedIndices(indicesFrom, { allowStale: true });
+    if (cached) setIndices(cached);
+    void refreshIndices(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [indicesFrom]);
+
+  const isRefreshingAll = quotesLoading || fundsLoading || indicesLoading;
+  const hasAutoUpdates = Boolean(tickersKey || fundTargetsKey || indicesFrom);
+
+  const refreshAll = async (force = false) => {
+    const tasks: Array<Promise<void>> = [];
+    if (tickersKey) tasks.push(refreshQuotes(force));
+    if (fundTargetsKey) tasks.push(refreshFundQuotes(force));
+    if (indicesFrom) tasks.push(refreshIndices(force));
+    await Promise.all(tasks);
+  };
+
+  const getAssetFundQuote = (asset: Investment): FundQuote | undefined => {
+    if (asset.type !== 'fund' || !asset.fundCnpj) return undefined;
+    return fundQuotes[fundQuoteKey(asset.fundCnpj, asset.fundSubclass || null)];
+  };
+
+  const metricsByAsset = useMemo(() => {
+    const map = new Map<string, AssetMetrics>();
+    const todayIso = toIsoDate(new Date());
+    for (const asset of assets) {
+      const ops = operationsByAsset.get(asset.id) || [];
+      const quote = getAssetQuote(asset);
+      let fundQuota: { quota: number; date?: string | null } | null = null;
+      let fixedIncomeEstimate: number | null = null;
+      let fixedIncomeQuotas: FixedIncomeQuotaEstimate | null = null;
+
+      if (isTickerInvestment(asset.type)) {
+        // cotações de renda variável já vêm em quote
+      } else if (asset.type === 'fund') {
+        const fq = getAssetFundQuote(asset);
+        if (fq) fundQuota = { quota: fq.quota, date: fq.date };
+      } else if (asset.type === 'fixed_income') {
+        const estimate = estimateFixedIncome(asset, ops, indices, todayIso);
+        fixedIncomeEstimate = estimate ? estimate.value : null;
+        fixedIncomeQuotas = estimateFixedIncomeQuotas(asset, ops, indices, todayIso);
+      }
+
+      map.set(
+        asset.id,
+        computeAssetMetrics(asset, ops, quote?.price ?? null, {
+          fundQuota,
+          fixedIncomeEstimate,
+          fixedIncomeQuotas,
+        })
+      );
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assets, operationsByAsset, quotes, fundQuotes, indices]);
+
+  const summary = useMemo(() => summarizePortfolio(assets, metricsByAsset), [assets, metricsByAsset]);
+
+  const sortedAssets = useMemo(
+    () =>
+      [...assets].sort((a, b) => {
+        const typeDiff = INVESTMENT_TYPE_ORDER.indexOf(a.type) - INVESTMENT_TYPE_ORDER.indexOf(b.type);
+        if (typeDiff !== 0) return typeDiff;
+        return a.name.localeCompare(b.name, 'pt-BR');
+      }),
+    [assets]
+  );
+
+  const tableAssets = useMemo(() => {
+    const direction = tableSort.direction === 'asc' ? 1 : -1;
+    const metricValue = (asset: Investment, key: Exclude<InvestmentSortKey, 'name'>): number => {
+      const metrics = metricsByAsset.get(asset.id);
+      if (!metrics) return 0;
+      const value = metrics[key];
+      return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+    };
+    return [...assets].sort((a, b) => {
+      let cmp: number;
+      if (tableSort.key === 'name') {
+        cmp = a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+      } else {
+        cmp = metricValue(a, tableSort.key) - metricValue(b, tableSort.key);
+      }
+      if (cmp === 0) {
+        cmp = a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+        if (cmp === 0) cmp = a.id.localeCompare(b.id);
+      }
+      return cmp * direction;
+    });
+  }, [assets, metricsByAsset, tableSort]);
+
+  const handleTableSort = (key: InvestmentSortKey) => {
+    setTableSort((prev) =>
+      prev.key === key
+        ? { key, direction: prev.direction === 'asc' ? 'desc' : 'asc' }
+        : { key, direction: 'asc' }
+    );
+  };
+
+  const detailAsset = detailAssetId ? assets.find((asset) => asset.id === detailAssetId) || null : null;
+
+  useEffect(() => {
+    if (detailAssetId && !loadingAssets && !assets.some((asset) => asset.id === detailAssetId)) {
+      setDetailAssetId(null);
+    }
+  }, [detailAssetId, assets, loadingAssets]);
+
+  useBodyScrollLock(showAssetModal || Boolean(detailAsset) || Boolean(operationModal));
+
+  const closeAssetModal = () => {
+    setShowAssetModal(false);
+    setEditingAsset(null);
+  };
+
+  const handleSaveAsset = async (payload: AssetFormPayload, initialOperation?: InitialOperationPayload) => {
+    const assetBeingEdited = editingAsset;
+    const isFund = payload.type === 'fund';
+    const fundCnpjDigits = isFund ? normalizeCnpj(payload.fundCnpj || '') : null;
+    const fundSubclassValue = isFund ? payload.fundSubclass || null : null;
+    const fixedIncomeConfig = payload.type === 'fixed_income' && payload.fixedIncome ? payload.fixedIncome : null;
+
+    if (isFund && !isValidCnpj(fundCnpjDigits)) {
+      throw new Error('Informe um CNPJ de classe de fundo válido (14 dígitos).');
+    }
+
+    let convertedInitial: (InitialOperationPayload & { quotaDate?: string }) | undefined = initialOperation;
+    if (initialOperation && isFund) {
+      const conversion = await getFundConversion(
+        fundCnpjDigits || '',
+        fundSubclassValue,
+        initialOperation.date,
+        initialOperation.amount
+      );
+      convertedInitial = {
+        ...initialOperation,
+        quantity: conversion.quantity,
+        unitPrice: conversion.unitPrice,
+        quotaDate: conversion.quotaDate,
+      };
+    }
+
+    try {
+      if (assetBeingEdited) {
+        await updateDoc(doc(db, 'investments', assetBeingEdited.id), {
+          name: payload.name,
+          type: payload.type,
+          ticker: payload.ticker ?? null,
+          manualValue: payload.manualValue ?? null,
+          manualValueAt: payload.manualValue !== undefined ? Timestamp.now() : null,
+          notes: payload.notes ?? null,
+          fundCnpj: fundCnpjDigits,
+          fundSubclass: fundSubclassValue,
+          fixedIncome: fixedIncomeConfig,
+          updatedAt: Timestamp.now(),
+        });
+        setFeedback({ type: 'success', message: 'Investimento atualizado.' });
+      } else {
+        const assetRef = doc(collection(db, 'investments'));
+        const batch = writeBatch(db);
+        const assetData: Record<string, any> = {
+          userId,
+          name: payload.name,
+          type: payload.type,
+          createdAt: Timestamp.now(),
+        };
+        if (payload.ticker) assetData.ticker = payload.ticker;
+        if (payload.manualValue !== undefined) {
+          assetData.manualValue = payload.manualValue;
+          assetData.manualValueAt = Timestamp.now();
+        }
+        if (payload.notes) assetData.notes = payload.notes;
+        if (fundCnpjDigits) assetData.fundCnpj = fundCnpjDigits;
+        if (fundSubclassValue) assetData.fundSubclass = fundSubclassValue;
+        if (fixedIncomeConfig) assetData.fixedIncome = fixedIncomeConfig;
+        batch.set(assetRef, assetData);
+
+        if (convertedInitial) {
+          const operationRef = doc(collection(db, 'investmentOperations'));
+          batch.set(operationRef, {
+            userId,
+            investmentId: assetRef.id,
+            type: convertedInitial.type,
+            date: Timestamp.fromDate(convertedInitial.date),
+            quantity: convertedInitial.quantity,
+            unitPrice: convertedInitial.unitPrice,
+            amount: convertedInitial.amount,
+            ...(convertedInitial.quotaDate ? { quotaDate: convertedInitial.quotaDate } : {}),
+            createdAt: Timestamp.now(),
+          });
+        }
+        await batch.commit();
+        setFeedback({
+          type: 'success',
+          message: convertedInitial
+            ? convertedInitial.quotaDate
+              ? `Investimento e primeiro aporte adicionados (${formatQuantity(convertedInitial.quantity)} cotas pela cota de ${formatIsoDateBR(convertedInitial.quotaDate)}).`
+              : 'Investimento e primeira operação adicionados.'
+            : 'Investimento adicionado.',
+        });
+      }
+    } catch (error) {
+      console.error('[investments] erro ao salvar investimento:', error);
+      throw new Error('Não foi possível salvar o investimento. Confira sua conexão e tente novamente.');
+    }
+  };
+
+  const handleSaveOperation = async (
+    asset: Investment,
+    editingOperation: InvestmentOperation | null,
+    payload: OperationFormPayload
+  ) => {
+    const isFund = asset.type === 'fund';
+    const editingQuotaFund = Boolean(
+      editingOperation &&
+        Number(editingOperation.quantity) > 0 &&
+        Number(editingOperation.unitPrice) > 0
+    );
+    const shouldConvertFund = isFund && (!editingOperation || editingQuotaFund);
+
+    let conversion: FundConversion | null = null;
+    if (shouldConvertFund) {
+      conversion = await getFundConversion(
+        asset.fundCnpj || '',
+        asset.fundSubclass || null,
+        payload.date,
+        payload.amount
+      );
+    }
+
+    let nextQuantity: number;
+    let nextUnitPrice: number;
+    let nextQuotaDate: string | null;
+    if (conversion) {
+      nextQuantity = conversion.quantity;
+      nextUnitPrice = conversion.unitPrice;
+      nextQuotaDate = conversion.quotaDate;
+    } else if (isFund && editingOperation) {
+      // Fundo legado (sem cotas): preserva o formato original do lançamento
+      nextQuantity = Number(editingOperation.quantity) || 0;
+      nextUnitPrice = Number(editingOperation.unitPrice) || 0;
+      nextQuotaDate = editingOperation.quotaDate ?? null;
+    } else {
+      nextQuantity = payload.quantity;
+      nextUnitPrice = payload.unitPrice;
+      nextQuotaDate = null;
+    }
+
+    try {
+      if (editingOperation) {
+        await updateDoc(doc(db, 'investmentOperations', editingOperation.id), {
+          type: payload.type,
+          date: Timestamp.fromDate(payload.date),
+          quantity: nextQuantity,
+          unitPrice: nextUnitPrice,
+          amount: payload.amount,
+          quotaDate: nextQuotaDate,
+          updatedAt: Timestamp.now(),
+        });
+      } else {
+        await addDoc(collection(db, 'investmentOperations'), {
+          userId,
+          investmentId: asset.id,
+          type: payload.type,
+          date: Timestamp.fromDate(payload.date),
+          quantity: nextQuantity,
+          unitPrice: nextUnitPrice,
+          amount: payload.amount,
+          ...(nextQuotaDate ? { quotaDate: nextQuotaDate } : {}),
+          createdAt: Timestamp.now(),
+        });
+      }
+
+      const info = INVESTMENT_TYPE_INFO[asset.type];
+      if (editingOperation) {
+        setFeedback({
+          type: 'success',
+          message: conversion
+            ? `Lançamento atualizado: ${payload.type === 'buy' ? 'aporte' : 'resgate'} de ${formatCurrency(payload.amount)} convertido em ${formatQuantity(conversion.quantity)} cotas pela cota de ${formatIsoDateBR(conversion.date)} (R$ ${formatQuotaValue(conversion.quota)}).`
+            : 'Lançamento atualizado.',
+        });
+      } else if (conversion) {
+        setFeedback({
+          type: 'success',
+          message: `${payload.type === 'buy' ? 'Aporte' : 'Resgate'} de ${formatCurrency(payload.amount)} convertido em ${formatQuantity(conversion.quantity)} cotas pela cota de ${formatIsoDateBR(conversion.date)} (R$ ${formatQuotaValue(conversion.quota)}).`,
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          message: payload.type === 'buy' ? `${info.buyLabel} registrada com sucesso.` : `${info.sellLabel} registrada com sucesso.`,
+        });
+      }
+    } catch (error) {
+      console.error('[investments] erro ao salvar operação:', error);
+      throw new Error(
+        editingOperation
+          ? 'Não foi possível atualizar o lançamento. Confira sua conexão e tente novamente.'
+          : 'Não foi possível salvar a operação. Confira sua conexão e tente novamente.'
+      );
+    }
+  };
+
+  const previewFixedIncomeQuotas = (
+    asset: Investment,
+    existingOperations: InvestmentOperation[],
+    editingOperation: InvestmentOperation | null,
+    input: OperationQuotaPreviewInput
+  ): FixedIncomeQuotaEstimate | null => {
+    const baseOperations = editingOperation
+      ? existingOperations.filter((op) => op.id !== editingOperation.id)
+      : existingOperations;
+    const previewOperation: InvestmentOperation = {
+      id: '__preview__',
+      userId,
+      investmentId: asset.id,
+      type: input.type,
+      date: Timestamp.fromDate(input.date),
+      quantity: 0,
+      unitPrice: 0,
+      amount: input.amount,
+    };
+    return estimateFixedIncomeQuotas(asset, [...baseOperations, previewOperation], indices, toIsoDate(new Date()));
+  };
+
+  const handleDeleteOperation = async (operation: InvestmentOperation) => {
+    if (!window.confirm('Excluir esta operação? O preço médio e a posição serão recalculados.')) return;
+    try {
+      await deleteDoc(doc(db, 'investmentOperations', operation.id));
+      setFeedback({ type: 'success', message: 'Operação excluída.' });
+    } catch (error) {
+      console.error('[investments] erro ao excluir operação:', error);
+      setFeedback({ type: 'error', message: 'Não foi possível excluir a operação.' });
+    }
+  };
+
+  const handleDeleteAsset = async (asset: Investment) => {
+    if (!window.confirm(`Excluir "${asset.name}" e todo o histórico de operações?`)) return;
+    try {
+      const assetOperations = operationsByAsset.get(asset.id) || [];
+      for (let i = 0; i < assetOperations.length; i += 400) {
+        const batch = writeBatch(db);
+        assetOperations.slice(i, i + 400).forEach((operation) => {
+          batch.delete(doc(db, 'investmentOperations', operation.id));
+        });
+        await batch.commit();
+      }
+      await deleteDoc(doc(db, 'investments', asset.id));
+      setDetailAssetId(null);
+      setFeedback({ type: 'success', message: 'Investimento excluído.' });
+    } catch (error) {
+      console.error('[investments] erro ao excluir investimento:', error);
+      setFeedback({ type: 'error', message: 'Não foi possível excluir o investimento.' });
+    }
+  };
+
+  const handleUpdateManualValue = async (asset: Investment, value: number | null) => {
+    try {
+      await updateDoc(doc(db, 'investments', asset.id), {
+        manualValue: value,
+        manualValueAt: value === null ? null : Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      });
+      setFeedback({
+        type: 'success',
+        message: value === null ? 'Usando o valor calculado automaticamente.' : 'Valor atual atualizado.',
+      });
+    } catch (error) {
+      console.error('[investments] erro ao atualizar valor manual:', error);
+      throw new Error('Não foi possível salvar o valor atual.');
+    }
+  };
+
+  const isLoading = loadingAssets || loadingOperations;
+  const detailMetrics = detailAsset ? metricsByAsset.get(detailAsset.id) || computeAssetMetrics(detailAsset, [], null) : null;
+  const detailQuote = detailAsset ? getAssetQuote(detailAsset) : undefined;
+  const detailFundQuote = detailAsset ? getAssetFundQuote(detailAsset) : undefined;
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">Investimentos</h1>
+          <p className="text-slate-500 dark:text-slate-400 mt-0.5">
+            Acompanhe sua carteira, preço médio e rentabilidade.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          {hasAutoUpdates && (
+            <button
+              onClick={() => void refreshAll(true)}
+              disabled={isRefreshingAll}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors disabled:opacity-60"
+            >
+              <RefreshCcw className={cn('w-4 h-4', isRefreshingAll && 'animate-spin')} />
+              {isRefreshingAll
+                ? 'Atualizando...'
+                : tickersKey || fundTargetsKey
+                  ? 'Atualizar cotações'
+                  : 'Atualizar índices'}
+            </button>
+          )}
+          <button
+            onClick={() => {
+              setEditingAsset(null);
+              setShowAssetModal(true);
+            }}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            Novo investimento
+          </button>
+        </div>
+      </div>
+
+      {/* Banners */}
+      {loadError && (
+        <div className="flex items-start gap-2 p-4 rounded-2xl bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800/50 text-rose-700 dark:text-rose-300 text-sm">
+          <AlertCircle className="w-5 h-5 mt-0.5 shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
+      {feedback && (
+        <div
+          className={cn(
+            'flex items-start gap-2 p-4 rounded-2xl border text-sm',
+            feedback.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-900/20 border-emerald-200 dark:border-emerald-800/50 text-emerald-700 dark:text-emerald-300'
+              : 'bg-rose-50 dark:bg-rose-900/20 border-rose-200 dark:border-rose-800/50 text-rose-700 dark:text-rose-300'
+          )}
+        >
+          {feedback.type === 'success' ? (
+            <CheckCircle2 className="w-5 h-5 mt-0.5 shrink-0" />
+          ) : (
+            <AlertCircle className="w-5 h-5 mt-0.5 shrink-0" />
+          )}
+          <span>{feedback.message}</span>
+        </div>
+      )}
+      {quotesError && (
+        <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 text-amber-700 dark:text-amber-300 text-xs">
+          <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+          <span>{quotesError}</span>
+        </div>
+      )}
+      {fundsError && (
+        <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 text-amber-700 dark:text-amber-300 text-xs">
+          <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+          <span>{fundsError}</span>
+        </div>
+      )}
+      {indicesError && (
+        <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 text-amber-700 dark:text-amber-300 text-xs">
+          <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+          <span>{indicesError}</span>
+        </div>
+      )}
+
+      {isLoading ? (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-12 flex flex-col items-center justify-center gap-3 text-slate-500 dark:text-slate-400">
+          <Loader2 className="w-6 h-6 animate-spin text-indigo-500" />
+          <span className="text-sm">Carregando seus investimentos...</span>
+        </div>
+      ) : assets.length === 0 ? (
+        <div className="bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 rounded-3xl p-10 text-center">
+          <div className="w-16 h-16 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mb-4">
+            <TrendingUp className="w-8 h-8" />
+          </div>
+          <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+            Comece a acompanhar sua carteira
+          </h3>
+          <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto mt-2 leading-relaxed">
+            Cadastre ações, FIIs, ETFs, fundos ou renda fixa. Para ações, FIIs e ETFs o preço médio e o
+            preço de mercado são calculados automaticamente; para fundos usamos a cota oficial da CVM e
+            para renda fixa estimamos o valor pelos índices do Banco Central.
+          </p>
+          <button
+            onClick={() => {
+              setEditingAsset(null);
+              setShowAssetModal(true);
+            }}
+            className="mt-6 inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            Adicionar investimento
+          </button>
+        </div>
+      ) : (
+        <>
+          {/* Resumo */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <SummaryCard
+              label="Valor investido"
+              value={formatCurrency(summary.invested)}
+              icon={<Wallet className="w-5 h-5" />}
+              iconClass="bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+            />
+            <SummaryCard
+              label="Valor atual"
+              value={formatCurrency(summary.currentValue)}
+              icon={<Layers className="w-5 h-5" />}
+              iconClass="bg-indigo-50 text-indigo-600 dark:bg-indigo-900/30 dark:text-indigo-400"
+            />
+            <SummaryCard
+              label="Resultado"
+              value={formatSignedCurrency(summary.pnl, formatCurrency)}
+              subvalue={formatPercent(summary.pnlPct)}
+              toneClass={pnlToneClass(summary.pnl)}
+              icon={
+                summary.pnl < -0.004 ? (
+                  <TrendingDown className="w-5 h-5" />
+                ) : (
+                  <TrendingUp className="w-5 h-5" />
+                )
+              }
+              iconClass={cn(
+                summary.pnl > 0.004
+                  ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400'
+                  : summary.pnl < -0.004
+                    ? 'bg-rose-50 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400'
+                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+              )}
+            />
+          </div>
+
+          {/* Distribuição por classe */}
+          {summary.byType.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm">
+              <div className="flex items-center justify-between gap-3 mb-4">
+                <h3 className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <PieChartIcon className="w-4 h-4 text-indigo-500" />
+                  Distribuição por classe
+                </h3>
+                <span className="text-xs text-slate-400 dark:text-slate-500">Valor atual</span>
+              </div>
+              <div className="h-2.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
+                {summary.byType.map((entry) => (
+                  <div
+                    key={entry.type}
+                    className={cn('h-full transition-all', INVESTMENT_TYPE_INFO[entry.type].barClass)}
+                    style={{ width: `${Math.max(entry.share, 0)}%` }}
+                    title={`${INVESTMENT_TYPE_INFO[entry.type].plural}: ${entry.share.toFixed(1)}%`}
+                  />
+                ))}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 mt-4">
+                {summary.byType.map((entry) => {
+                  const info = INVESTMENT_TYPE_INFO[entry.type];
+                  return (
+                    <div
+                      key={entry.type}
+                      className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className={cn('w-2.5 h-2.5 rounded-full shrink-0', info.barClass)} />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+                            {info.plural}
+                          </p>
+                          <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                            {entry.share.toFixed(1)}% da carteira
+                          </p>
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                          {formatCurrency(entry.currentValue)}
+                        </p>
+                        <p className={cn('text-[11px] font-semibold', pnlToneClass(entry.pnl))}>
+                          {formatPercent(entry.pnlPct)}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Carteira */}
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">Minha carteira</h2>
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="text-right">
+                  <span className="text-xs text-slate-400 dark:text-slate-500">
+                    {assets.length} {assets.length === 1 ? 'ativo' : 'ativos'}
+                  </span>
+                  {quotesUpdatedAt && (
+                    <p className="text-[10px] text-slate-400 dark:text-slate-500">
+                      Valores verificados às{' '}
+                      {quotesUpdatedAt.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                    </p>
+                  )}
+                </div>
+                <div
+                  className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200/70 dark:border-slate-700"
+                  role="group"
+                  aria-label="Modo de visualização da carteira"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('cards')}
+                    aria-pressed={viewMode === 'cards'}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors',
+                      viewMode === 'cards'
+                        ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-sm'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                    )}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    Cards
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('table')}
+                    aria-pressed={viewMode === 'table'}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors',
+                      viewMode === 'table'
+                        ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-sm'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                    )}
+                  >
+                    <Table className="w-3.5 h-3.5" />
+                    Tabela
+                  </button>
+                </div>
+              </div>
+            </div>
+            {viewMode === 'cards' ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                {sortedAssets.map((asset) => {
+                  const metrics = metricsByAsset.get(asset.id) || computeAssetMetrics(asset, [], null);
+                  const quote = getAssetQuote(asset);
+                  return (
+                    <AssetCard
+                      key={asset.id}
+                      asset={asset}
+                      metrics={metrics}
+                      quote={quote}
+                      formatCurrency={formatCurrency}
+                      onClick={() => setDetailAssetId(asset.id)}
+                    />
+                  );
+                })}
+              </div>
+            ) : (
+              <InvestmentsTable
+                assets={tableAssets}
+                metricsByAsset={metricsByAsset}
+                summary={summary}
+                formatCurrency={formatCurrency}
+                sort={tableSort}
+                onSort={handleTableSort}
+                onSelect={(asset) => setDetailAssetId(asset.id)}
+              />
+            )}
+          </div>
+        </>
+      )}
+
+      <AnimatePresence>
+        {detailAsset && detailMetrics && (
+          <InvestmentDetailModal
+            key={detailAsset.id}
+            asset={detailAsset}
+            metrics={detailMetrics}
+            quote={detailQuote}
+            fundQuote={detailFundQuote}
+            indices={indices}
+            formatCurrency={formatCurrency}
+            quotesLoading={isRefreshingAll}
+            onRefreshQuote={() => void refreshAll(true)}
+            onClose={() => setDetailAssetId(null)}
+            onEdit={() => {
+              setEditingAsset(detailAsset);
+              setShowAssetModal(true);
+            }}
+            onDelete={() => handleDeleteAsset(detailAsset)}
+            onNewOperation={(type) => setOperationModal({ asset: detailAsset, type })}
+            onEditOperation={(operation) =>
+              setOperationModal({ asset: detailAsset, type: operation.type, operation })
+            }
+            onDeleteOperation={handleDeleteOperation}
+            onUpdateManualValue={(value) => handleUpdateManualValue(detailAsset, value)}
+          />
+        )}
+        {operationModal && (
+          <InvestmentOperationModal
+            key={`${operationModal.asset.id}-${operationModal.type}-${operationModal.operation?.id || 'new'}`}
+            asset={operationModal.asset}
+            initialType={operationModal.type}
+            operation={operationModal.operation || null}
+            position={
+              metricsByAsset.get(operationModal.asset.id)?.position ||
+              computeAssetMetrics(operationModal.asset, [], null).position
+            }
+            formatCurrency={formatCurrency}
+            currentEstimatedValue={metricsByAsset.get(operationModal.asset.id)?.currentValue ?? null}
+            maxRedemption={
+              operationModal.asset.type === 'fund' || operationModal.asset.type === 'fixed_income'
+                ? metricsByAsset.get(operationModal.asset.id)?.currentValue ?? null
+                : null
+            }
+            fixedIncomeQuotaPreview={
+              operationModal.asset.type === 'fixed_income'
+                ? (input) =>
+                    previewFixedIncomeQuotas(
+                      operationModal.asset,
+                      operationsByAsset.get(operationModal.asset.id) || [],
+                      operationModal.operation || null,
+                      input
+                    )
+                : undefined
+            }
+            onClose={() => setOperationModal(null)}
+            onSubmit={(payload) =>
+              handleSaveOperation(operationModal.asset, operationModal.operation || null, payload)
+            }
+          />
+        )}
+        {showAssetModal && (
+          <InvestmentAssetModal
+            key={editingAsset?.id || 'new-investment'}
+            asset={editingAsset}
+            lockType={Boolean(editingAsset && (operationsByAsset.get(editingAsset.id)?.length || 0) > 0)}
+            onClose={closeAssetModal}
+            onSubmit={handleSaveAsset}
+          />
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function SummaryCard({
+  label,
+  value,
+  subvalue,
+  icon,
+  iconClass,
+  toneClass,
+}: {
+  label: string;
+  value: string;
+  subvalue?: string;
+  icon: React.ReactNode;
+  iconClass: string;
+  toneClass?: string;
+}) {
+  return (
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm flex items-center gap-4">
+      <div className={cn('w-11 h-11 rounded-xl flex items-center justify-center shrink-0', iconClass)}>
+        {icon}
+      </div>
+      <div className="min-w-0">
+        <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">{label}</p>
+        <p className={cn('text-xl font-bold truncate', toneClass || 'text-slate-900 dark:text-slate-100')}>
+          {value}
+        </p>
+        {subvalue && <p className={cn('text-xs font-semibold', toneClass || 'text-slate-400')}>{subvalue}</p>}
+      </div>
+    </div>
+  );
+}
+
+function AssetCard({
+  asset,
+  metrics,
+  quote,
+  formatCurrency,
+  onClick,
+}: {
+  asset: Investment;
+  metrics: AssetMetrics;
+  quote?: Quote;
+  formatCurrency: (value: number) => string;
+  onClick: () => void;
+}) {
+  const info = INVESTMENT_TYPE_INFO[asset.type];
+  const tone = pnlToneClass(metrics.pnl);
+  const positive = metrics.pnl > 0.004;
+  const negative = metrics.pnl < -0.004;
+  const quoteTime = quote ? formatQuoteTime(quote.updatedAt) : null;
+  const isFund = asset.type === 'fund';
+  const fiDescription = asset.type === 'fixed_income' ? fixedIncomeDescription(asset.fixedIncome) : '';
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="text-left bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm hover:shadow-md hover:border-indigo-200 dark:hover:border-indigo-800 transition-all group flex flex-col gap-4 w-full"
+    >
+      <div className="flex items-start justify-between gap-3 w-full">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className={cn('w-2 h-2 rounded-full shrink-0', info.barClass)} />
+            <p className="font-bold text-slate-900 dark:text-slate-100 truncate">{asset.name}</p>
+          </div>
+          <div className="flex items-center gap-2 mt-1.5 flex-wrap">
+            {asset.ticker && (
+              <span className="text-[11px] font-bold tracking-wide text-slate-500 dark:text-slate-400">
+                {asset.ticker}
+              </span>
+            )}
+            {isFund && asset.fundCnpj && (
+              <span className="text-[11px] font-semibold tracking-wide text-slate-500 dark:text-slate-400">
+                {formatCnpj(asset.fundCnpj)}
+              </span>
+            )}
+            <span className={cn('text-[10px] font-bold px-2 py-0.5 rounded-full', info.chipClass)}>
+              {info.label}
+            </span>
+            {fiDescription && (
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                {fiDescription}
+              </span>
+            )}
+            {asset.notes && (
+              <span className="text-[11px] text-slate-400 dark:text-slate-500 truncate max-w-[120px]">
+                {asset.notes}
+              </span>
+            )}
+          </div>
+        </div>
+        <ChevronRight className="w-4 h-4 text-slate-300 dark:text-slate-600 group-hover:text-indigo-500 transition-colors shrink-0 mt-1" />
+      </div>
+
+      {info.usesQuotes ? (
+        <div className="grid grid-cols-3 gap-2 w-full">
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              Quantidade
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {formatQuantity(metrics.quantity)}
+            </p>
+          </div>
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              Preço médio
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {formatCurrency(metrics.averagePrice)}
+            </p>
+          </div>
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              Preço atual
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {metrics.hasMarketPrice ? formatCurrency(metrics.currentPrice) : '—'}
+            </p>
+          </div>
+        </div>
+      ) : isFund ? (
+        <div className="grid grid-cols-3 gap-2 w-full">
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              Cotas
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {formatQuantity(metrics.quantity)}
+            </p>
+          </div>
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              Cota média
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {metrics.averagePrice > 0 ? formatCurrency(metrics.averagePrice) : '—'}
+            </p>
+          </div>
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              Cota atual
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {metrics.hasMarketPrice ? formatCurrency(metrics.currentPrice) : '—'}
+            </p>
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-3 gap-2 w-full">
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              Cotas calculadas
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {asset.type === 'fixed_income' && metrics.fixedIncomeQuotas
+                ? formatQuantity(metrics.fixedIncomeQuotas.quantity)
+                : '—'}
+            </p>
+          </div>
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              Valor investido
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {formatCurrency(metrics.invested)}
+            </p>
+          </div>
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              Resultado
+            </p>
+            <p className={cn('text-xs font-bold truncate', tone)}>
+              {formatSignedCurrency(metrics.pnl, formatCurrency)}
+            </p>
+          </div>
+        </div>
+      )}
+
+      <div className="flex items-end justify-between gap-3 pt-3 border-t border-slate-100 dark:border-slate-800 w-full">
+        <div className="min-w-0">
+          <p className="text-[10px] font-bold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+            Valor atual
+          </p>
+          <p className="text-lg font-bold text-slate-900 dark:text-slate-100 truncate">
+            {formatCurrency(metrics.currentValue)}
+          </p>
+          {info.usesQuotes && !metrics.hasMarketPrice && (
+            <p className="text-[10px] text-amber-600 dark:text-amber-400">Sem cotação no momento</p>
+          )}
+          {info.usesQuotes && quoteTime && metrics.hasMarketPrice && (
+            <p className="text-[10px] text-slate-400 dark:text-slate-500">Cotação: {quoteTime}</p>
+          )}
+          {isFund && metrics.hasMarketPrice && metrics.referenceDate && (
+            <p className="text-[10px] text-slate-400 dark:text-slate-500">
+              Cota CVM de {formatIsoDateBR(metrics.referenceDate)}
+            </p>
+          )}
+          {isFund && !metrics.hasMarketPrice && (
+            <p className="text-[10px] text-amber-600 dark:text-amber-400">
+              {metrics.valueSource === 'manual' ? 'Valor manual (sem cota)' : 'Sem cota da CVM'}
+            </p>
+          )}
+          {asset.type === 'fixed_income' && metrics.valueSource === 'fixed_estimate' && (
+            <p className="text-[10px] text-slate-400 dark:text-slate-500">Estimativa automática</p>
+          )}
+          {asset.type === 'fixed_income' && metrics.valueSource === 'manual' && (
+            <p className="text-[10px] text-slate-400 dark:text-slate-500">Valor informado manualmente</p>
+          )}
+          {asset.type === 'fixed_income' && metrics.valueSource === 'invested' && (
+            <p className="text-[10px] text-amber-600 dark:text-amber-400">Sem estimativa automática</p>
+          )}
+        </div>
+        <div className="text-right shrink-0">
+          <p className={cn('text-sm font-bold flex items-center justify-end gap-1', tone)}>
+            {positive ? (
+              <TrendingUp className="w-3.5 h-3.5" />
+            ) : negative ? (
+              <TrendingDown className="w-3.5 h-3.5" />
+            ) : null}
+            {formatPercent(metrics.pnlPct)}
+          </p>
+          <p className={cn('text-xs font-semibold', tone)}>
+            {formatSignedCurrency(metrics.pnl, formatCurrency)}
+          </p>
+        </div>
+      </div>
+    </button>
+  );
+}
+
+function InvestmentDetailModal({
+  asset,
+  metrics,
+  quote,
+  fundQuote,
+  indices,
+  formatCurrency,
+  quotesLoading,
+  onRefreshQuote,
+  onClose,
+  onEdit,
+  onDelete,
+  onNewOperation,
+  onEditOperation,
+  onDeleteOperation,
+  onUpdateManualValue,
+}: {
+  asset: Investment;
+  metrics: AssetMetrics;
+  quote?: Quote;
+  fundQuote?: FundQuote;
+  indices?: IndicesData | null;
+  formatCurrency: (value: number) => string;
+  quotesLoading: boolean;
+  onRefreshQuote: () => void;
+  onClose: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+  onNewOperation: (type: InvestmentOperationType) => void;
+  onEditOperation: (operation: InvestmentOperation) => void;
+  onDeleteOperation: (operation: InvestmentOperation) => void;
+  onUpdateManualValue: (value: number | null) => Promise<void>;
+}) {
+  const info = INVESTMENT_TYPE_INFO[asset.type];
+  const tone = pnlToneClass(metrics.pnl);
+  const quoteTime = quote ? formatQuoteTime(quote.updatedAt) : null;
+  const isFund = asset.type === 'fund';
+  const isFixedIncome = asset.type === 'fixed_income';
+  const fundQuotaMode = isFund && Boolean(metrics.position.fundQuotaMode);
+  const canSell =
+    info.usesQuotes || fundQuotaMode ? metrics.quantity > 1e-9 : metrics.invested > 0.005;
+  const fiDescription = isFixedIncome ? fixedIncomeDescription(asset.fixedIncome) : '';
+  const fiBase = isFixedIncome && asset.fixedIncome ? fixedIncomeBaseLabel(asset.fixedIncome) : '';
+  const fiEstimate = isFixedIncome
+    ? estimateFixedIncome(asset, metrics.position.operations, indices, toIsoDate(new Date()))
+    : null;
+  const canOverrideManual = isFixedIncome || (isFund && !fundQuotaMode);
+
+  const [manualInput, setManualInput] = useState(
+    asset.manualValue !== undefined && asset.manualValue !== null
+      ? String(asset.manualValue).replace('.', ',')
+      : ''
+  );
+  const [savingManual, setSavingManual] = useState(false);
+  const [manualError, setManualError] = useState<string | null>(null);
+  const [manualSaved, setManualSaved] = useState(false);
+
+  useEffect(() => {
+    setManualInput(
+      asset.manualValue !== undefined && asset.manualValue !== null
+        ? String(asset.manualValue).replace('.', ',')
+        : ''
+    );
+  }, [asset.id, asset.manualValue]);
+
+  const handleManualSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setManualError(null);
+    setManualSaved(false);
+    const parsed = parseDecimalInput(manualInput);
+    if (!isFinite(parsed) || parsed < 0) {
+      setManualError('Informe um valor atual válido.');
+      return;
+    }
+    setSavingManual(true);
+    try {
+      await onUpdateManualValue(Math.round(parsed * 100) / 100);
+      setManualSaved(true);
+    } catch (error: any) {
+      setManualError(error?.message || 'Não foi possível salvar o valor atual.');
+    } finally {
+      setSavingManual(false);
+    }
+  };
+
+  const handleUseAutoValue = async () => {
+    setManualError(null);
+    setManualSaved(false);
+    setSavingManual(true);
+    try {
+      await onUpdateManualValue(null);
+      setManualInput('');
+      setManualSaved(true);
+    } catch (error: any) {
+      setManualError(error?.message || 'Não foi possível voltar ao valor automático.');
+    } finally {
+      setSavingManual(false);
+    }
+  };
+
+  const displayOperations = [...metrics.position.operations].reverse();
+
+  return (
+    <div className="modal-root fixed inset-0 z-50 flex items-center justify-center p-4">
+      <motion.div
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={{ opacity: 0 }}
+        onClick={onClose}
+        className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm"
+      />
+      <motion.div
+        initial={{ y: 40, opacity: 0 }}
+        animate={{ y: 0, opacity: 1 }}
+        exit={{ y: 40, opacity: 0 }}
+        className="modal-panel bg-white dark:bg-slate-900 w-full max-w-2xl rounded-2xl shadow-2xl relative z-10 overflow-y-auto max-h-[90vh]"
+      >
+        <div className="p-6 space-y-5">
+          {/* Header */}
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100 break-words">{asset.name}</h2>
+                {asset.ticker && (
+                  <span className="text-xs font-bold tracking-wide px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                    {asset.ticker}
+                  </span>
+                )}
+                <span className={cn('text-[10px] font-bold px-2 py-0.5 rounded-full', info.chipClass)}>
+                  {info.label}
+                </span>
+                {isFund && asset.fundCnpj && (
+                  <span className="text-[11px] font-semibold tracking-wide text-slate-500 dark:text-slate-400">
+                    {formatCnpj(asset.fundCnpj)}
+                    {asset.fundSubclass ? ` · ${asset.fundSubclass}` : ''}
+                  </span>
+                )}
+                {fiDescription && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                    {fiDescription}
+                  </span>
+                )}
+              </div>
+              {asset.notes && (
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{asset.notes}</p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2 rounded-full text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+              aria-label="Fechar"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Resumo da posição */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            {info.usesQuotes ? (
+              <>
+                <MetricTile label="Quantidade" value={formatQuantity(metrics.quantity)} />
+                <MetricTile label="Preço médio" value={formatCurrency(metrics.averagePrice)} />
+                <MetricTile
+                  label="Preço atual"
+                  value={metrics.hasMarketPrice ? formatCurrency(metrics.currentPrice) : '—'}
+                  hint={metrics.hasMarketPrice ? undefined : 'sem cotação'}
+                />
+                <MetricTile label="Valor investido" value={formatCurrency(metrics.invested)} />
+                <MetricTile label="Valor atual" value={formatCurrency(metrics.currentValue)} />
+                <MetricTile
+                  label="Resultado"
+                  value={formatSignedCurrency(metrics.pnl, formatCurrency)}
+                  hint={formatPercent(metrics.pnlPct)}
+                  toneClass={tone}
+                />
+              </>
+            ) : fundQuotaMode ? (
+              <>
+                <MetricTile label="Cotas" value={formatQuantity(metrics.quantity)} />
+                <MetricTile label="Cota média" value={formatCurrency(metrics.averagePrice)} />
+                <MetricTile
+                  label="Cota atual"
+                  value={metrics.hasMarketPrice ? formatCurrency(metrics.currentPrice) : '—'}
+                  hint={metrics.hasMarketPrice ? `em ${formatIsoDateBR(metrics.referenceDate)}` : 'sem cota'}
+                />
+                <MetricTile label="Custo investido" value={formatCurrency(metrics.invested)} />
+                <MetricTile label="Valor atual" value={formatCurrency(metrics.currentValue)} />
+                <MetricTile
+                  label="Resultado"
+                  value={formatSignedCurrency(metrics.pnl, formatCurrency)}
+                  hint={formatPercent(metrics.pnlPct)}
+                  toneClass={tone}
+                />
+              </>
+            ) : (
+              <>
+                {fiDescription && (
+                  <MetricTile
+                    label="Rentabilidade"
+                    value={fiDescription}
+                    hint={fiBase}
+                  />
+                )}
+                {isFixedIncome && metrics.fixedIncomeQuotas && (
+                  <MetricTile
+                    label="Cotas calculadas"
+                    value={formatQuantity(metrics.fixedIncomeQuotas.quantity)}
+                    hint={`cota hoje R$ ${formatQuotaValue(metrics.fixedIncomeQuotas.currentQuota)}`}
+                  />
+                )}
+                <MetricTile label="Valor investido" value={formatCurrency(metrics.invested)} />
+                <MetricTile label="Valor atual" value={formatCurrency(metrics.currentValue)} />
+                <MetricTile
+                  label="Resultado"
+                  value={formatSignedCurrency(metrics.pnl, formatCurrency)}
+                  hint={formatPercent(metrics.pnlPct)}
+                  toneClass={tone}
+                />
+              </>
+            )}
+          </div>
+
+          {(info.usesQuotes || fundQuotaMode) && metrics.realizedGain !== 0 && (
+            <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 text-sm">
+              <span className="text-slate-500 dark:text-slate-400">
+                {fundQuotaMode ? 'Resultado realizado em resgates' : 'Resultado realizado em vendas'}
+              </span>
+              <span className={cn('font-bold', pnlToneClass(metrics.realizedGain))}>
+                {formatSignedCurrency(metrics.realizedGain, formatCurrency)}
+              </span>
+            </div>
+          )}
+
+          {/* Cotação (renda variável) */}
+          {info.usesQuotes && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-900/10 border border-indigo-100 dark:border-indigo-800/40 text-xs text-slate-600 dark:text-slate-300">
+              <span className="inline-flex items-start gap-1.5">
+                <Info className="w-4 h-4 text-indigo-500 shrink-0 mt-0.5" />
+                <span>
+                  {quote && metrics.hasMarketPrice ? (
+                    <>
+                      Cotação de mercado: <strong>{formatCurrency(quote.price)}</strong>
+                      {quoteTime ? ` · atualizada em ${quoteTime}` : ''}
+                    </>
+                  ) : (
+                    'Sem cotação de mercado disponível no momento — usando o preço médio como referência.'
+                  )}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={onRefreshQuote}
+                disabled={quotesLoading}
+                className="inline-flex items-center gap-1.5 font-semibold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 disabled:opacity-60"
+              >
+                <RefreshCcw className={cn('w-3.5 h-3.5', quotesLoading && 'animate-spin')} />
+                {quotesLoading ? 'Atualizando...' : 'Atualizar cotação'}
+              </button>
+            </div>
+          )}
+
+          {/* Cota do fundo (CVM) */}
+          {isFund && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-900/10 border border-indigo-100 dark:border-indigo-800/40 text-xs text-slate-600 dark:text-slate-300">
+              <span className="inline-flex items-start gap-1.5">
+                <Info className="w-4 h-4 text-indigo-500 shrink-0 mt-0.5" />
+                <span>
+                  {metrics.hasMarketPrice && fundQuote ? (
+                    <>
+                      Cota oficial da CVM de <strong>{formatIsoDateBR(fundQuote.date)}</strong>:{' '}
+                      <strong>R$ {formatQuotaValue(fundQuote.quota)}</strong>
+                      {fundQuote.stale ? ' (última cota em cache)' : ''}
+                      {fundQuotaMode
+                        ? ` · ${formatQuantity(metrics.quantity)} cotas`
+                        : ' · sem operações em cotas para multiplicar'}
+                    </>
+                  ) : fundQuotaMode ? (
+                    'As operações estão em cotas, mas não há cota atual disponível. Use o valor manual como reserva.'
+                  ) : asset.fundCnpj ? (
+                    'Este fundo ainda não tem operações convertidas em cotas. Novos aportes e resgates serão convertidos automaticamente; o valor atual usa o campo manual.'
+                  ) : (
+                    'Informe o CNPJ da classe do fundo em Editar para buscar a cota oficial na CVM e converter aportes e resgates em cotas.'
+                  )}
+                </span>
+              </span>
+              {asset.fundCnpj && (
+                <button
+                  type="button"
+                  onClick={onRefreshQuote}
+                  disabled={quotesLoading}
+                  className="inline-flex items-center gap-1.5 font-semibold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 disabled:opacity-60"
+                >
+                  <RefreshCcw className={cn('w-3.5 h-3.5', quotesLoading && 'animate-spin')} />
+                  {quotesLoading ? 'Atualizando...' : 'Atualizar cota'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Estimativa de renda fixa */}
+          {isFixedIncome && (
+            <div className="px-4 py-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-900/10 border border-indigo-100 dark:border-indigo-800/40 text-xs text-slate-600 dark:text-slate-300 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-start gap-1.5">
+                  <Info className="w-4 h-4 text-indigo-500 shrink-0 mt-0.5" />
+                  <span>
+                    {fiEstimate ? (
+                      <>
+                        Estimativa automática: <strong>{formatCurrency(fiEstimate.value)}</strong> corrigindo cada
+                        aporte/resgate pelos índices oficiais do BCB até hoje. Aproximação sem IR, IOF nem taxas
+                        administrativas.
+                      </>
+                    ) : metrics.valueSource === 'manual' ? (
+                      'Valor atual informado manualmente (sobrescrevendo a estimativa).'
+                    ) : !asset.fixedIncome || !isValidFixedIncomeConfig(asset.fixedIncome) ? (
+                      'Configure a rentabilidade (pré ou pós-fixada) em Editar para calcular a estimativa automática.'
+                    ) : (
+                      'Não foi possível calcular a estimativa agora (índices indisponíveis ou série ainda sem dados). O valor atual usa o total investido como reserva.'
+                    )}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={onRefreshQuote}
+                  disabled={quotesLoading}
+                  className="inline-flex items-center gap-1.5 font-semibold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 disabled:opacity-60"
+                >
+                  <RefreshCcw className={cn('w-3.5 h-3.5', quotesLoading && 'animate-spin')} />
+                  {quotesLoading ? 'Atualizando...' : 'Atualizar índices'}
+                </button>
+              </div>
+              {fiEstimate && fiEstimate.warnings.length > 0 && (
+                <ul className="pl-5 list-disc text-amber-700 dark:text-amber-300 space-y-0.5">
+                  {fiEstimate.warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {/* Valor atual manual (fundos legados / renda fixa) */}
+          {canOverrideManual && (
+            <form
+              onSubmit={handleManualSubmit}
+              className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2.5"
+            >
+              <div>
+                <label htmlFor="detail-manual-value" className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  {isFixedIncome ? 'Sobrescrever valor atual (R$)' : 'Valor atual da posição (R$)'}
+                </label>
+                <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
+                  {isFixedIncome
+                    ? 'Opcional. Informe o saldo bruto do extrato para sobrescrever a estimativa automática; deixe em branco (ou use o botão abaixo) para voltar à estimativa.'
+                    : 'Atualize com o saldo bruto que aparece no extrato do banco ou da corretora.'}
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  id="detail-manual-value"
+                  type="text"
+                  inputMode="decimal"
+                  value={manualInput}
+                  onChange={(e) => {
+                    setManualInput(e.target.value);
+                    setManualSaved(false);
+                    setManualError(null);
+                  }}
+                  placeholder="Ex.: 10500,00"
+                  className="flex-1 min-w-0 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                />
+                <button
+                  type="submit"
+                  disabled={savingManual}
+                  className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-semibold transition-colors flex items-center gap-1.5 shrink-0"
+                >
+                  {savingManual ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                  Salvar
+                </button>
+              </div>
+              {isFixedIncome && metrics.valueSource === 'manual' && (
+                <button
+                  type="button"
+                  onClick={() => void handleUseAutoValue()}
+                  disabled={savingManual}
+                  className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 disabled:opacity-60"
+                >
+                  Voltar à estimativa automática
+                </button>
+              )}
+              {asset.manualValueAt && (
+                <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                  Última atualização: {formatDateBR(asset.manualValueAt)}
+                </p>
+              )}
+              {manualError && (
+                <p className="text-xs text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {manualError}
+                </p>
+              )}
+              {manualSaved && (
+                <p className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> Valor atual salvo.
+                </p>
+              )}
+            </form>
+          )}
+
+          {/* Ações */}
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => onNewOperation('buy')}
+              className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              {info.buyLabel}
+            </button>
+            <button
+              type="button"
+              onClick={() => onNewOperation('sell')}
+              disabled={!canSell}
+              className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {info.sellLabel}
+            </button>
+            <button
+              type="button"
+              onClick={() => onNewOperation('adjust')}
+              className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-sm font-semibold transition-colors"
+            >
+              <SlidersHorizontal className="w-4 h-4" />
+              Ajustar
+            </button>
+            <div className="flex-1" />
+            <button
+              type="button"
+              onClick={onEdit}
+              className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-semibold transition-colors"
+            >
+              <Edit className="w-4 h-4" />
+              Editar
+            </button>
+            <button
+              type="button"
+              onClick={onDelete}
+              className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl border border-rose-200 dark:border-rose-800/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-900/20 text-sm font-semibold transition-colors"
+            >
+              <Trash2 className="w-4 h-4" />
+              Excluir
+            </button>
+          </div>
+
+          {/* Histórico de operações */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-slate-400" />
+                Operações
+              </h3>
+              <span className="text-xs text-slate-400 dark:text-slate-500">
+                {displayOperations.length} {displayOperations.length === 1 ? 'registro' : 'registros'}
+              </span>
+            </div>
+
+            {displayOperations.length === 0 ? (
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 text-center text-sm text-slate-500 dark:text-slate-400">
+                {info.usesQuotes
+                  ? `Nenhuma operação lançada. Use "${info.buyLabel}" para registrar sua primeira compra.`
+                  : `Nenhum ${info.buyLabel.toLowerCase()} lançado ainda.`}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {displayOperations.map((operation) => {
+                  const isBuy = operation.type === 'buy';
+                  const isAdjust = operation.type === 'adjust';
+                  return (
+                    <div
+                      key={operation.id}
+                      className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            className={cn(
+                              'text-[10px] font-bold px-2 py-0.5 rounded-full',
+                              isAdjust
+                                ? 'bg-violet-50 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300'
+                                : isBuy
+                                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+                                  : 'bg-rose-50 text-rose-700 dark:bg-rose-900/30 dark:text-rose-300'
+                            )}
+                          >
+                            {isAdjust
+                              ? operation.adjustMode === 'initial'
+                                ? 'Ajuste inicial'
+                                : 'Ajuste'
+                              : isBuy
+                                ? info.buyLabel
+                                : info.sellLabel}
+                          </span>
+                          <span className="text-xs text-slate-500 dark:text-slate-400">
+                            {formatDateBR(operation.date)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                          {isAdjust ? (
+                            <>
+                              Valor informado: {formatCurrency(operation.amount)}
+                              {operation.quantity > 0 &&
+                                ` · ${formatQuantity(operation.quantity)} ${
+                                  info.usesQuotes ? 'un.' : 'cotas'
+                                }`}
+                              {operation.quotaDate
+                                ? ` · cota de ${formatIsoDateBR(operation.quotaDate)}`
+                                : ''}
+                              {typeof operation.correctionValue === 'number' &&
+                                operation.correctionValue !== 0 &&
+                                ` · corrigiu ${operation.correctionValue >= 0 ? '+' : '−'}${formatCurrency(
+                                  Math.abs(operation.correctionValue)
+                                )}`}
+                            </>
+                          ) : info.usesQuotes ? (
+                            `${formatQuantity(operation.quantity)} un. × ${formatCurrency(operation.unitPrice)}`
+                          ) : isFund && Number(operation.quantity) > 0 && Number(operation.unitPrice) > 0 ? (
+                            `${formatQuantity(operation.quantity)} cotas × ${formatCurrency(operation.unitPrice)}${
+                              operation.quotaDate
+                                ? ` · cota de ${formatIsoDateBR(operation.quotaDate)}`
+                                : ''
+                            }`
+                          ) : isFund ? (
+                            'Movimentação de aporte/resgate (sem cotas registradas)'
+                          ) : (
+                            'Movimentação de renda fixa'
+                          )}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={cn(
+                            'text-sm font-bold',
+                            isAdjust
+                              ? 'text-violet-600 dark:text-violet-400'
+                              : isBuy
+                                ? 'text-slate-900 dark:text-slate-100'
+                                : 'text-rose-600 dark:text-rose-400'
+                          )}
+                        >
+                          {isBuy ? '' : isAdjust ? '' : '- '}
+                          {formatCurrency(operation.amount)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onEditOperation(operation)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:text-indigo-400 dark:hover:bg-indigo-900/20 transition-colors"
+                          title="Editar operação"
+                          aria-label="Editar operação"
+                        >
+                          <Edit className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteOperation(operation)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-900/20 transition-colors"
+                          title="Excluir operação"
+                          aria-label="Excluir operação"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </motion.div>
+    </div>
+  );
+}
+
+const INVESTMENT_TABLE_COLUMNS: Array<{
+  key: InvestmentSortKey;
+  label: string;
+  align: 'left' | 'right';
+}> = [
+  { key: 'name', label: 'Ativo', align: 'left' },
+  { key: 'quantity', label: 'Quantidade', align: 'right' },
+  { key: 'averagePrice', label: 'Preço médio', align: 'right' },
+  { key: 'invested', label: 'Valor investido', align: 'right' },
+  { key: 'currentValue', label: 'Valor de mercado', align: 'right' },
+  { key: 'pnl', label: 'Lucro', align: 'right' },
+  { key: 'pnlPct', label: 'Rentabilidade', align: 'right' },
+];
+
+function hasTrackedQuantity(asset: Investment, metrics: AssetMetrics): boolean {
+  if (isTickerInvestment(asset.type)) return true;
+  if (asset.type === 'fund') return Boolean(metrics.position.fundQuotaMode);
+  if (asset.type === 'fixed_income') return Boolean(metrics.fixedIncomeQuotas);
+  return false;
+}
+
+function getTableValueHint(
+  asset: Investment,
+  metrics: AssetMetrics
+): { text: string; tone: 'muted' | 'warning' } | null {
+  if (isTickerInvestment(asset.type)) {
+    return metrics.hasMarketPrice ? null : { text: 'sem cotação', tone: 'warning' };
+  }
+  if (asset.type === 'fund') {
+    if (metrics.hasMarketPrice) return null;
+    return {
+      text: metrics.valueSource === 'manual' ? 'valor manual (sem cota)' : 'sem cota da CVM',
+      tone: 'warning',
+    };
+  }
+  if (asset.type === 'fixed_income') {
+    if (metrics.valueSource === 'fixed_estimate') return { text: 'estimativa automática', tone: 'muted' };
+    if (metrics.valueSource === 'manual') return { text: 'valor manual', tone: 'muted' };
+    return { text: 'sem estimativa automática', tone: 'warning' };
+  }
+  return null;
+}
+
+function InvestmentsTable({
+  assets,
+  metricsByAsset,
+  summary,
+  formatCurrency,
+  sort,
+  onSort,
+  onSelect,
+}: {
+  assets: Investment[];
+  metricsByAsset: Map<string, AssetMetrics>;
+  summary: PortfolioSummary;
+  formatCurrency: (value: number) => string;
+  sort: InvestmentSortState;
+  onSort: (key: InvestmentSortKey) => void;
+  onSelect: (asset: Investment) => void;
+}) {
+  return (
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[960px] border-collapse text-left">
+          <thead>
+            <tr className="bg-slate-50/80 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800">
+              {INVESTMENT_TABLE_COLUMNS.map((column) => {
+                const active = sort.key === column.key;
+                const SortIcon = active ? (sort.direction === 'asc' ? ArrowUp : ArrowDown) : ArrowUpDown;
+                return (
+                  <th
+                    key={column.key}
+                    scope="col"
+                    aria-sort={active ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}
+                    className={cn(
+                      'px-4 py-3 text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400 whitespace-nowrap',
+                      column.align === 'right' && 'text-right'
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSort(column.key)}
+                      title={`Ordenar por ${column.label}`}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-md transition-colors hover:text-indigo-600 dark:hover:text-indigo-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40',
+                        active && 'text-slate-900 dark:text-slate-100'
+                      )}
+                    >
+                      {column.label}
+                      <SortIcon className="w-3.5 h-3.5 shrink-0" />
+                    </button>
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+            {assets.map((asset) => {
+              const metrics = metricsByAsset.get(asset.id) || computeAssetMetrics(asset, [], null);
+              const info = INVESTMENT_TYPE_INFO[asset.type];
+              const isFund = asset.type === 'fund';
+              const showQuantity = hasTrackedQuantity(asset, metrics);
+              const valueHint = getTableValueHint(asset, metrics);
+              const tone = pnlToneClass(metrics.pnl);
+              const fiDescription =
+                asset.type === 'fixed_income' ? fixedIncomeDescription(asset.fixedIncome) : '';
+              return (
+                <tr
+                  key={asset.id}
+                  onClick={() => onSelect(asset)}
+                  className="cursor-pointer hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                >
+                  <td className="px-4 py-3">
+                    <div className="flex items-start gap-2 min-w-[240px]">
+                      <span className={cn('w-2 h-2 rounded-full shrink-0 mt-1.5', info.barClass)} />
+                      <div className="min-w-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelect(asset);
+                          }}
+                          className="text-left text-sm font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors"
+                        >
+                          {asset.name}
+                        </button>
+                        <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                          {asset.ticker && (
+                            <span className="text-[10px] font-bold tracking-wide text-slate-500 dark:text-slate-400">
+                              {asset.ticker}
+                            </span>
+                          )}
+                          {isFund && asset.fundCnpj && (
+                            <span className="text-[10px] font-semibold tracking-wide text-slate-500 dark:text-slate-400">
+                              {formatCnpj(asset.fundCnpj)}
+                            </span>
+                          )}
+                          <span className={cn('text-[10px] font-bold px-2 py-0.5 rounded-full', info.chipClass)}>
+                            {info.label}
+                          </span>
+                          {fiDescription && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                              {fiDescription}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                  <td className="px-4 py-3 text-right whitespace-nowrap text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    {showQuantity ? formatQuantity(metrics.quantity) : '—'}
+                  </td>
+                  <td className="px-4 py-3 text-right whitespace-nowrap text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    {metrics.averagePrice > 0 ? formatCurrency(metrics.averagePrice) : '—'}
+                  </td>
+                  <td className="px-4 py-3 text-right whitespace-nowrap text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    {formatCurrency(metrics.invested)}
+                  </td>
+                  <td className="px-4 py-3 text-right whitespace-nowrap">
+                    <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {formatCurrency(metrics.currentValue)}
+                    </p>
+                    {valueHint && (
+                      <p
+                        className={cn(
+                          'text-[10px] font-semibold mt-0.5',
+                          valueHint.tone === 'warning'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-slate-400 dark:text-slate-500'
+                        )}
+                      >
+                        {valueHint.text}
+                      </p>
+                    )}
+                  </td>
+                  <td className={cn('px-4 py-3 text-right whitespace-nowrap text-sm font-bold', tone)}>
+                    {formatSignedCurrency(metrics.pnl, formatCurrency)}
+                  </td>
+                  <td className={cn('px-4 py-3 text-right whitespace-nowrap text-sm font-bold', tone)}>
+                    {formatPercent(metrics.pnlPct)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+          <tfoot>
+            <tr className="border-t border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/60">
+              <td className="px-4 py-3 text-sm font-bold text-slate-900 dark:text-slate-100">Total</td>
+              <td className="px-4 py-3 text-right text-sm font-semibold text-slate-400 dark:text-slate-500">—</td>
+              <td className="px-4 py-3 text-right text-sm font-semibold text-slate-400 dark:text-slate-500">—</td>
+              <td className="px-4 py-3 text-right whitespace-nowrap text-sm font-bold text-slate-900 dark:text-slate-100">
+                {formatCurrency(summary.invested)}
+              </td>
+              <td className="px-4 py-3 text-right whitespace-nowrap text-sm font-bold text-slate-900 dark:text-slate-100">
+                {formatCurrency(summary.currentValue)}
+              </td>
+              <td
+                className={cn(
+                  'px-4 py-3 text-right whitespace-nowrap text-sm font-bold',
+                  pnlToneClass(summary.pnl)
+                )}
+              >
+                {formatSignedCurrency(summary.pnl, formatCurrency)}
+              </td>
+              <td
+                className={cn(
+                  'px-4 py-3 text-right whitespace-nowrap text-sm font-bold',
+                  pnlToneClass(summary.pnl)
+                )}
+              >
+                {formatPercent(summary.pnlPct)}
+              </td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function MetricTile({
+  label,
+  value,
+  hint,
+  toneClass,
+}: {
+  label: string;
+  value: string;
+  hint?: string;
+  toneClass?: string;
+}) {
+  return (
+    <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 p-3 min-w-0">
+      <p className="text-[10px] font-bold uppercase tracking-wide text-slate-400 dark:text-slate-500">{label}</p>
+      <p className={cn('text-sm font-bold truncate mt-0.5', toneClass || 'text-slate-900 dark:text-slate-100')}>
+        {value}
+      </p>
+      {hint && <p className={cn('text-[11px] font-semibold', toneClass || 'text-slate-400 dark:text-slate-500')}>{hint}</p>}
+    </div>
+  );
+}

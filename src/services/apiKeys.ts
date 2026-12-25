@@ -14,11 +14,20 @@ export const API_SCOPES = [
   { id: 'transactions:update', label: 'Editar lançamentos', description: 'Permite corrigir valor, categoria, descrição e datas, inclusive parcelas futuras.' },
   { id: 'transactions:delete', label: 'Excluir lançamentos', description: 'Permite apagar lançamentos, inclusive parcelas futuras de um grupo.' },
   { id: 'transactions:read', label: 'Ler lançamentos', description: 'Permite consultar o histórico.' },
+  { id: 'investments:read', label: 'Ler investimentos', description: 'Permite consultar a carteira, valores atuais, posições e operações.' },
+  { id: 'investments:write', label: 'Criar investimentos e operações', description: 'Permite cadastrar investimentos e lançar aportes, compras, resgates e vendas.' },
+  { id: 'investments:update', label: 'Editar investimentos e operações', description: 'Permite alterar dados do investimento, valor manual e lançamentos.' },
+  { id: 'investments:delete', label: 'Excluir investimentos e operações', description: 'Permite apagar operações e investimentos (com todo o histórico).' },
   { id: 'accounts:read', label: 'Ler contas', description: 'Necessário para descobrir o accountId.' },
   { id: 'categories:read', label: 'Ler categorias', description: 'Permite escolher uma categoria válida.' },
 ] as const;
 
-export const DEFAULT_API_SCOPES = ['transactions:write', 'accounts:read', 'categories:read'];
+export const DEFAULT_API_SCOPES = [
+  'transactions:write',
+  'accounts:read',
+  'categories:read',
+  'investments:read',
+];
 
 export interface ApiKeySummary {
   id: string;

@@ -44,6 +44,8 @@ interface FaturaImportModalProps {
   categories?: string[];
   /** Mapeamento aprendido: descrição normalizada -> categoria (do Firestore) */
   learnedCategories?: Record<string, string>;
+  /** Lançamentos já cadastrados (para reaproveitar a categoria de descrições conhecidas) */
+  transactions?: Array<{ description?: string; category?: string }>;
   /** Callback para salvar novos mapeamentos aprendidos */
   onLearnCategory?: (description: string, category: string) => void;
   /** Callback ao confirmar a importação */
@@ -70,7 +72,7 @@ const PROCESSING_STEPS = [
   'Conferindo os totais da fatura...',
 ];
 
-export default function FaturaImportModal({ onClose, onImport, accounts, categories = [], learnedCategories = {}, onLearnCategory }: FaturaImportModalProps) {
+export default function FaturaImportModal({ onClose, onImport, accounts, categories = [], learnedCategories = {}, transactions = [], onLearnCategory }: FaturaImportModalProps) {
   const [step, setStep] = useState<Step>('select');
   const [file, setFile] = useState<File | null>(null);
   const [result, setResult] = useState<FaturaResult | null>(null);
@@ -137,6 +139,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
         categories: categoryOptions,
         password,
         learnedCategories,
+        existingTransactions: transactions,
       });
       setResult(extracted);
       setInvoiceDueDate(extracted.invoiceDueDate || '');
