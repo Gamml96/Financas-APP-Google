@@ -7,7 +7,8 @@
  */
 
 import { extractPdfPages } from './pdfText';
-import { parseFatura, normalize } from './faturaParser';
+import { parseFatura } from './faturaParser';
+import { suggestCategory, type CategoryHistoryItem } from './categorySuggestion';
 
 export interface FaturaTransaction {
   date: string;
@@ -54,7 +55,13 @@ export function computeNetTotal(transactions: FaturaTransaction[]): number {
  */
 export async function extractFaturaFromPdf(
   file: File,
-  options: { categories?: string[]; password?: string; learnedCategories?: Record<string, string> } = {}
+  options: {
+    categories?: string[];
+    password?: string;
+    learnedCategories?: Record<string, string>;
+    /** Lançamentos já cadastrados (para reaproveitar a categoria de descrições conhecidas) */
+    existingTransactions?: CategoryHistoryItem[];
+  } = {}
 ): Promise<FaturaResult> {
   const pages = await extractPdfPages(file, options.password);
   const parsed = parseFatura(pages);
@@ -82,28 +89,44 @@ export async function extractFaturaFromPdf(
   const available = options.categories && options.categories.length > 0 ? options.categories : [];
   const fallbackCategory = available.includes('Outros') ? 'Outros' : available[0] || 'Outros';
 
-  /** Encaixa a categoria sugerida na lista real do usuário. */
-  const resolveCategory = (suggested: string, description: string): string => {
-    const learned = options.learnedCategories?.[normalize(description)];
-    if (learned && available.includes(learned)) return learned;
-    if (available.length === 0) return suggested === '?' ? 'Outros' : suggested;
-    if (suggested !== '?' && available.includes(suggested)) return suggested;
-    return fallbackCategory;
-  };
-
   const transactions: FaturaTransaction[] = parsed.transactions
     .filter((tx) => tx.type !== 'payment' && !tx.compensated)
-    .map((tx) => ({
-      date: tx.date,
-      description: tx.description,
-      amount: tx.amount,
-      category: resolveCategory(tx.category, tx.description),
-      type: tx.type as FaturaTransaction['type'],
-      installmentNumber: tx.installmentNumber,
-      installmentTotal: tx.installmentTotal,
-      // Se a categoria veio do aprendizado, considera confiante
-      categoryConfident: tx.categoryConfident || Boolean(options.learnedCategories?.[normalize(tx.description)]),
-    }))
+    .map((tx) => {
+      // Mesma premissa do lançamento manual: primeiro o aprendizado salvo e,
+      // depois, a categoria mais frequente entre lançamentos com a mesma
+      // descrição (exata ou parecida). Só então cai na regra do parser.
+      const suggestion = suggestCategory(tx.description, options.existingTransactions, options.learnedCategories, {
+        availableCategories: available,
+      });
+
+      let category: string;
+      let confident: boolean;
+
+      if (suggestion) {
+        category = suggestion.category;
+        confident = true;
+      } else if (available.length === 0) {
+        category = tx.category === '?' ? 'Outros' : tx.category;
+        confident = tx.categoryConfident;
+      } else if (tx.category !== '?' && available.includes(tx.category)) {
+        category = tx.category;
+        confident = tx.categoryConfident;
+      } else {
+        category = fallbackCategory;
+        confident = false;
+      }
+
+      return {
+        date: tx.date,
+        description: tx.description,
+        amount: tx.amount,
+        category,
+        type: tx.type as FaturaTransaction['type'],
+        installmentNumber: tx.installmentNumber,
+        installmentTotal: tx.installmentTotal,
+        categoryConfident: confident,
+      };
+    })
     .filter((tx) => tx.description && tx.amount > 0);
 
   return {

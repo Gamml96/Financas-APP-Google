@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useMemo, Component, useRef } from 'react';
-import { normalize as normalizeText } from './services/faturaParser';
+import { normalizeDescription, suggestCategory } from './services/categorySuggestion';
 import {
   enablePush,
   disablePush,
@@ -193,6 +193,7 @@ import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
 import FaturaImportModal from './components/FaturaImportModal';
+import InvestmentsView from './components/InvestmentsView';
 import { useBodyScrollLock } from './hooks/useBodyScrollLock';
 import { useSheetDrag } from './hooks/useSheetDrag';
 import { useIsMobile } from './hooks/useIsMobile';
@@ -455,7 +456,7 @@ function Logo({ className, iconClassName }: { className?: string, iconClassName?
   );
 }
 
-function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories, onSettings, onInvoices, onBudgets }: {
+function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories, onSettings, onInvoices, onBudgets, onInvestments }: {
   activeView: string,
   setActiveView: (v: any) => void,
   onAdd: () => void,
@@ -463,12 +464,14 @@ function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories,
   onCategories: () => void,
   onSettings: () => void,
   onInvoices: () => void,
-  onBudgets: () => void
+  onBudgets: () => void,
+  onInvestments: () => void
 }) {
   const [showMore, setShowMore] = useState(false);
   useBodyScrollLock(showMore);
 
   const moreItems = [
+    { label: 'Contas', icon: Wallet, onClick: onAccounts },
     { label: 'Categorias', icon: Tag, onClick: onCategories },
     { label: 'Orçamentos', icon: PieChartIcon, onClick: onBudgets },
     { label: 'Ajustes', icon: Settings, onClick: onSettings },
@@ -476,7 +479,7 @@ function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories,
 
   return (
     <>
-      {/* "Mais" sheet: acesso a Categorias, Orçamentos e Ajustes no celular */}
+      {/* "Mais" sheet: acesso a Contas, Categorias, Orçamentos e Ajustes no celular */}
       <AnimatePresence>
         {showMore && (
           <div className="md:hidden fixed inset-0 z-50">
@@ -495,7 +498,7 @@ function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories,
               className="absolute bottom-0 left-0 right-0 bg-white dark:bg-slate-900 rounded-t-3xl p-4 pb-[calc(1.25rem+var(--sab,0px))] shadow-2xl"
             >
               <div className="w-10 h-1 bg-slate-200 dark:bg-slate-700 rounded-full mx-auto mb-4" />
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-4 gap-2">
                 {moreItems.map((item) => (
                   <button
                     key={item.label}
@@ -503,10 +506,10 @@ function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories,
                       setShowMore(false);
                       item.onClick();
                     }}
-                    className="flex flex-col items-center gap-2 py-4 rounded-2xl bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 active:scale-95 transition-all"
+                    className="flex flex-col items-center gap-2 py-3 px-1 rounded-2xl bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 active:scale-95 transition-all"
                   >
                     <item.icon className="w-5 h-5" />
-                    <span className="text-[11px] font-bold">{item.label}</span>
+                    <span className="text-[10px] font-bold text-center leading-tight">{item.label}</span>
                   </button>
                 ))}
               </div>
@@ -549,11 +552,14 @@ function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories,
         </div>
 
         <button 
-          onClick={onAccounts}
-          className="flex flex-col items-center gap-1 flex-1 text-slate-400 dark:text-slate-500 active:text-indigo-600 transition-colors"
+          onClick={onInvestments}
+          className={cn(
+            "flex flex-col items-center gap-1 flex-1 transition-colors",
+            activeView === 'investments' ? "text-indigo-600" : "text-slate-400 dark:text-slate-500"
+          )}
         >
-          <Wallet className="w-5 h-5" />
-          <span className="text-[9px] font-bold">Contas</span>
+          <TrendingUp className="w-5 h-5" />
+          <span className="text-[9px] font-bold">Investimentos</span>
         </button>
 
         <button 
@@ -581,8 +587,7 @@ function AppContent() {
   // Salva um mapeamento aprendido (descrição normalizada -> categoria) no Firestore
   const handleLearnCategory = async (description: string, category: string) => {
     if (!user) return;
-    const { normalize } = await import('./services/faturaParser');
-    const key = normalize(description);
+    const key = normalizeDescription(description);
     if (!key) return;
     try {
       const ref = doc(db, 'userSettings', user.uid);
@@ -628,7 +633,7 @@ function AppContent() {
   );
   useSheetDrag();
 
-  const [activeView, setActiveView] = useState<'dashboard' | 'invoices' | 'debit_audit'>('dashboard');
+  const [activeView, setActiveView] = useState<'dashboard' | 'invoices' | 'debit_audit' | 'investments'>('dashboard');
   const [listMode, setListMode] = useState<'detailed' | 'compact'>('compact');
   const [filterMonth, setFilterMonth] = useState(new Date());
   const [dateRange, setDateRange] = useState<{ start: string; end: string } | null>(null);
@@ -2244,6 +2249,16 @@ function AppContent() {
                 <span className="text-sm font-medium">Dashboard</span>
               </button>
               <button 
+                onClick={() => setActiveView('investments')}
+                className={cn(
+                  "hidden md:flex items-center gap-2 px-3 py-2 rounded-lg transition-colors",
+                  activeView === 'investments' ? "text-indigo-600 bg-indigo-50 dark:bg-indigo-900/20" : "text-slate-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-50 dark:hover:bg-slate-800"
+                )}
+              >
+                <TrendingUp className="w-4 h-4" />
+                <span className="text-sm font-medium">Investimentos</span>
+              </button>
+              <button 
                 onClick={() => setActiveView('invoices')}
                 className={cn(
                   "hidden md:flex items-center gap-2 px-3 py-2 rounded-lg transition-colors",
@@ -3094,6 +3109,12 @@ function AppContent() {
           </div>
         </div>
       </>
+    ) : activeView === 'investments' ? (
+      <InvestmentsView
+        userId={user.uid}
+        formatCurrency={formatCurrency}
+        isPrivateMode={isPrivateMode}
+      />
     ) : (
       <div className="space-y-6">
         {/* Sub-tabs for Credit vs Debit Auditor */}
@@ -3159,6 +3180,7 @@ function AppContent() {
         onSettings={() => setShowSettingsModal(true)}
         onInvoices={() => setActiveView('invoices')}
         onBudgets={() => setShowBudgetModal(true)}
+        onInvestments={() => setActiveView('investments')}
       />
 
       {/* Modals */}
@@ -3421,6 +3443,7 @@ function AppContent() {
                   accounts={accounts}
                   categories={faturaCategories}
                   learnedCategories={learnedCategories}
+                  transactions={transactions}
                   onLearnCategory={handleLearnCategory}
                   onClose={() => setShowFaturaModal(false)}
                   onImport={handleImportFatura}
@@ -5451,38 +5474,14 @@ function TransactionForm({ onSubmit, onCancel, categories: allCategories, accoun
     if (initialData || formData.isSplit || !formData.description || formData.description.length < 3) return;
 
     const timer = setTimeout(() => {
-      const desc = formData.description.toLowerCase().trim();
-      const normalizedDesc = normalizeText(formData.description);
+      // Mesma premissa da importação de fatura: aprendizado salvo e, depois,
+      // categoria mais frequente entre lançamentos com descrição igual/parecida.
+      const suggestion = suggestCategory(formData.description, transactions, learnedCategories);
 
-      // 1. Aprendizado: se já aprendemos uma categoria para essa descrição, usa ela
-      const learned = learnedCategories[normalizedDesc];
-      if (learned && learned !== formData.category) {
+      if (suggestion && suggestion.category !== formData.category) {
         setIsAutoCategorizing(true);
-        setFormData(prev => ({ ...prev, category: learned }));
+        setFormData(prev => ({ ...prev, category: suggestion.category }));
         setTimeout(() => setIsAutoCategorizing(false), 2000);
-        return;
-      }
-
-      // 2. Frequência: categoria mais comum em transações similares
-      const matches = transactions.filter(t => 
-        t.description && t.description.toLowerCase().includes(desc) && t.category
-      );
-      
-      if (matches.length > 0) {
-        // Count frequency of categories for this description
-        const frequency: Record<string, number> = {};
-        matches.forEach(m => {
-          frequency[m.category] = (frequency[m.category] || 0) + 1;
-        });
-
-        // Get the most frequent category
-        const suggestedCategory = Object.entries(frequency).sort((a, b) => b[1] - a[1])[0][0];
-        
-        if (suggestedCategory && suggestedCategory !== formData.category) {
-          setIsAutoCategorizing(true);
-          setFormData(prev => ({ ...prev, category: suggestedCategory }));
-          setTimeout(() => setIsAutoCategorizing(false), 2000);
-        }
       }
     }, 800); // Debounce
 

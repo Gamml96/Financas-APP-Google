@@ -38,8 +38,41 @@ import type {
   Query,
   QueryDocumentSnapshot,
 } from 'firebase-admin/firestore';
+import {
+  getFundQuote,
+  isValidCnpj,
+  normalizeCnpjDigits,
+} from './_lib/cvmFunds.js';
+import {
+  INVESTMENT_TYPES,
+  INVESTMENT_TYPE_LABELS,
+  INVESTMENT_TYPE_ORDER,
+  computeAssetMetrics,
+  computePosition,
+  evaluateInvestments,
+  fixedIncomeDescription,
+  isTickerInvestment,
+  isValidFixedIncomeConfig,
+  normalizeFixedIncomeConfig,
+  normalizeTicker,
+  round2,
+  round8,
+  sortOperations,
+  summarizePortfolio,
+  toIsoDateSP,
+  todayIsoSP,
+  type AssetMarketDetails,
+  type AssetMetrics,
+  type FixedIncomeConfig,
+  type Investment,
+  type InvestmentAdjustMode,
+  type InvestmentOperation,
+  type InvestmentOperationType,
+  type InvestmentType,
+  type PortfolioSummary,
+} from './_lib/investments.js';
 
-export const config = { maxDuration: 30 };
+export const config = { maxDuration: 45 };
 
 const TZ = 'America/Sao_Paulo';
 const DEFAULT_DB_ID = 'ai-studio-8f364394-09b6-4d90-aa4f-30e9ff874962';
@@ -58,13 +91,22 @@ const ALL_SCOPES = [
   'transactions:update',
   'transactions:delete',
   'transactions:read',
+  'investments:read',
+  'investments:write',
+  'investments:update',
+  'investments:delete',
   'accounts:read',
   'categories:read',
 ] as const;
 
 type Scope = (typeof ALL_SCOPES)[number];
 
-const DEFAULT_SCOPES: Scope[] = ['transactions:write', 'accounts:read', 'categories:read'];
+const DEFAULT_SCOPES: Scope[] = [
+  'transactions:write',
+  'investments:read',
+  'accounts:read',
+  'categories:read',
+];
 
 /** Origens liberadas para chamadas feitas pelo navegador (o bot não precisa de CORS). */
 const STATIC_ORIGINS = [
@@ -647,6 +689,16 @@ function handleIndex(res: VercelResponse): void {
         'GET  /api/v1/transactions/:id',
         'PATCH /api/v1/transactions/:id?scope=single|future',
         'DELETE /api/v1/transactions/:id?scope=single|future',
+        'GET  /api/v1/investments?type=&ticker=',
+        'POST /api/v1/investments',
+        'GET  /api/v1/investments/:id',
+        'PATCH /api/v1/investments/:id',
+        'DELETE /api/v1/investments/:id',
+        'GET  /api/v1/investments/:id/operations',
+        'POST /api/v1/investments/:id/operations',
+        'GET  /api/v1/investments/:id/operations/:operationId',
+        'PATCH /api/v1/investments/:id/operations/:operationId',
+        'DELETE /api/v1/investments/:id/operations/:operationId',
         'GET  /api/v1/keys',
         'POST /api/v1/keys',
         'DELETE /api/v1/keys/:id',
@@ -1405,6 +1457,1510 @@ async function handleDeleteTransaction(
 }
 
 // ---------------------------------------------------------------------------
+// Rotas: investimentos
+// ---------------------------------------------------------------------------
+
+type InvestmentRecord = Investment & { externalId?: string | null };
+type OperationRecord = InvestmentOperation & { externalId?: string | null };
+
+interface OperationDraft {
+  type: InvestmentOperationType;
+  date: Date;
+  dateProvided: boolean;
+  quantity: number;
+  unitPrice: number;
+  amount: number;
+  quotaDate: string | null;
+  adjustMode?: InvestmentAdjustMode | null;
+  correctionValue?: number | null;
+  correctionQuantity?: number | null;
+  /** Quando type === 'adjust', o valor manual do investimento é desativado */
+  clearManualValue?: boolean;
+}
+
+interface IdempotencyReservation {
+  ref: DocumentReference | null;
+  replay?: { status: number; body: Record<string, unknown> };
+}
+
+const MAX_OPERATION_VALUE = 1_000_000_000_000;
+
+function hasOwnField(body: Record<string, unknown>, field: string): boolean {
+  return Object.prototype.hasOwnProperty.call(body, field);
+}
+
+function readFiniteNumber(value: unknown, field: string): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  throw new ApiError(400, 'invalid-request', `O campo "${field}" deve ser um número válido.`);
+}
+
+function readPositiveNumber(value: unknown, field: string, max = MAX_OPERATION_VALUE): number {
+  const parsed = readFiniteNumber(value, field);
+  if (parsed <= 0) {
+    throw new ApiError(400, 'invalid-request', `O campo "${field}" deve ser maior que zero.`);
+  }
+  if (parsed > max) {
+    throw new ApiError(400, 'invalid-request', `O campo "${field}" excede o limite permitido.`);
+  }
+  return parsed;
+}
+
+function parseInvestmentTypeField(raw: unknown): InvestmentType {
+  if (typeof raw !== 'string' || !(INVESTMENT_TYPES as readonly string[]).includes(raw)) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      `"type" deve ser um de: ${INVESTMENT_TYPES.join(', ')}.`
+    );
+  }
+  return raw as InvestmentType;
+}
+
+function parseOperationTypeField(raw: unknown): InvestmentOperationType {
+  if (raw === 'buy' || raw === 'sell' || raw === 'adjust') return raw;
+  throw new ApiError(400, 'invalid-request', '"type" deve ser "buy", "sell" ou "adjust".');
+}
+
+function parseAdjustModeField(raw: unknown): InvestmentAdjustMode {
+  if (raw === undefined || raw === null) return 'reconcile';
+  if (raw === 'reconcile' || raw === 'initial') return raw;
+  throw new ApiError(400, 'invalid-request', '"adjustMode" deve ser "reconcile" ou "initial".');
+}
+
+function parseTickerField(raw: unknown, required: boolean): string | null {
+  if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+    if (required) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        'O campo "ticker" é obrigatório para ações, FIIs e ETFs.'
+      );
+    }
+    return null;
+  }
+  if (typeof raw !== 'string') {
+    throw new ApiError(400, 'invalid-request', 'O campo "ticker" deve ser texto.');
+  }
+  const ticker = normalizeTicker(raw);
+  if (!/^[A-Z0-9]{2,12}$/.test(ticker)) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"ticker" inválido. Use apenas letras e números (ex.: PETR4, HGLG11, BOVA11).'
+    );
+  }
+  return ticker;
+}
+
+function parseFundCnpjField(raw: unknown, required: boolean): string | null {
+  if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+    if (required) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        'O campo "fundCnpj" é obrigatório para fundos (CNPJ da classe, 14 dígitos).'
+      );
+    }
+    return null;
+  }
+  if (typeof raw !== 'string') {
+    throw new ApiError(400, 'invalid-request', 'O campo "fundCnpj" deve ser texto.');
+  }
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length !== 14 || !isValidCnpj(digits)) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"fundCnpj" deve ser um CNPJ de classe de fundo válido (14 dígitos).'
+    );
+  }
+  return digits;
+}
+
+function parseFundSubclassField(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new ApiError(400, 'invalid-request', 'O campo "fundSubclass" deve ser texto.');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 64) {
+    throw new ApiError(400, 'invalid-request', 'O campo "fundSubclass" excede 64 caracteres.');
+  }
+  return trimmed;
+}
+
+function parseFixedIncomeField(raw: unknown): FixedIncomeConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"fixedIncome" deve ser um objeto com a configuração de rentabilidade.'
+    );
+  }
+  const source = raw as Record<string, unknown>;
+  const candidate: Record<string, unknown> = {};
+  for (const key of ['rateType', 'indexer', 'postMode', 'rate', 'indexPercent', 'base']) {
+    if (hasOwnField(source, key) && source[key] !== undefined) candidate[key] = source[key];
+  }
+  for (const key of ['rate', 'indexPercent', 'base']) {
+    if (typeof candidate[key] === 'string') candidate[key] = Number(candidate[key]);
+  }
+  if (!isValidFixedIncomeConfig(candidate)) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"fixedIncome" inválido. Exemplos: { "rateType": "pre", "rate": 12.5, "base": 252 } ou ' +
+        '{ "rateType": "post", "indexer": "cdi", "postMode": "percent", "indexPercent": 110 } ou ' +
+        '{ "rateType": "post", "indexer": "cdi", "postMode": "spread", "rate": 1.5 } ou ' +
+        '{ "rateType": "post", "indexer": "ipca", "rate": 6, "base": 252 }.',
+      { field: 'fixedIncome' }
+    );
+  }
+  return normalizeFixedIncomeConfig(candidate);
+}
+
+function readManualValueField(body: Record<string, unknown>): {
+  provided: boolean;
+  value: number | null;
+} {
+  if (!hasOwnField(body, 'manualValue')) return { provided: false, value: null };
+  const raw = body.manualValue;
+  if (raw === null) return { provided: true, value: null };
+  const parsed = readFiniteNumber(raw, 'manualValue');
+  if (parsed < 0 || parsed > MAX_OPERATION_VALUE) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"manualValue" deve ser um número maior ou igual a zero.'
+    );
+  }
+  return { provided: true, value: round2(parsed) };
+}
+
+function readNotesField(body: Record<string, unknown>): {
+  provided: boolean;
+  value: string | null;
+} {
+  if (!hasOwnField(body, 'notes')) return { provided: false, value: null };
+  const raw = body.notes;
+  if (raw === null) return { provided: true, value: null };
+  if (typeof raw !== 'string') {
+    throw new ApiError(400, 'invalid-request', 'O campo "notes" deve ser texto.');
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > 500) {
+    throw new ApiError(400, 'invalid-request', 'O campo "notes" excede 500 caracteres.');
+  }
+  return { provided: true, value: trimmed || null };
+}
+
+function hydrateInvestment(id: string, data: Record<string, any>): InvestmentRecord {
+  const rawType = data.type;
+  const type: InvestmentType = (INVESTMENT_TYPES as readonly string[]).includes(rawType)
+    ? (rawType as InvestmentType)
+    : 'stock';
+  return {
+    id,
+    userId: String(data.userId || ''),
+    name: String(data.name || ''),
+    type,
+    ticker: typeof data.ticker === 'string' ? data.ticker : null,
+    manualValue: typeof data.manualValue === 'number' ? data.manualValue : null,
+    manualValueAt: data.manualValueAt ?? null,
+    fundCnpj: typeof data.fundCnpj === 'string' ? data.fundCnpj : null,
+    fundSubclass: typeof data.fundSubclass === 'string' ? data.fundSubclass : null,
+    fixedIncome: data.fixedIncome ?? null,
+    notes: typeof data.notes === 'string' ? data.notes : null,
+    externalId: typeof data.externalId === 'string' ? data.externalId : null,
+    createdAt: data.createdAt ?? null,
+    updatedAt: data.updatedAt ?? null,
+  };
+}
+
+function hydrateOperation(id: string, data: Record<string, any>): OperationRecord {
+  const rawType = data.type;
+  const type = rawType === 'sell' ? 'sell' : rawType === 'adjust' ? 'adjust' : 'buy';
+  return {
+    id,
+    userId: String(data.userId || ''),
+    investmentId: String(data.investmentId || ''),
+    type,
+    date: data.date ?? null,
+    quantity: Number(data.quantity) || 0,
+    unitPrice: Number(data.unitPrice) || 0,
+    amount: Number(data.amount) || 0,
+    quotaDate: typeof data.quotaDate === 'string' ? data.quotaDate : null,
+    adjustMode: data.adjustMode === 'initial' ? 'initial' : data.adjustMode === 'reconcile' ? 'reconcile' : null,
+    correctionValue: Number.isFinite(data.correctionValue) ? Number(data.correctionValue) : null,
+    correctionQuantity: Number.isFinite(data.correctionQuantity) ? Number(data.correctionQuantity) : null,
+    externalId: typeof data.externalId === 'string' ? data.externalId : null,
+    createdAt: data.createdAt ?? null,
+    updatedAt: data.updatedAt ?? null,
+  };
+}
+
+function serializeOperation(op: OperationRecord) {
+  return {
+    id: op.id,
+    investmentId: op.investmentId,
+    type: op.type,
+    date: tsToIso(op.date),
+    dateOnly: toIsoDateSP(op.date) || null,
+    quantity: op.quantity,
+    unitPrice: op.unitPrice,
+    amount: round2(op.amount),
+    quotaDate: op.quotaDate ?? null,
+    adjustMode: op.adjustMode ?? null,
+    correctionValue: op.correctionValue ?? null,
+    correctionQuantity: op.correctionQuantity ?? null,
+    externalId: op.externalId ?? null,
+    createdAt: tsToIso(op.createdAt),
+    updatedAt: tsToIso(op.updatedAt),
+  };
+}
+
+function serializeInvestment(
+  asset: InvestmentRecord,
+  operations: OperationRecord[],
+  metrics: AssetMetrics,
+  market: AssetMarketDetails | undefined,
+  includeOperations = true
+) {
+  const sortedOps = sortOperations(operations) as OperationRecord[];
+  const fixedIncome = isValidFixedIncomeConfig(asset.fixedIncome)
+    ? normalizeFixedIncomeConfig(asset.fixedIncome)
+    : null;
+  const payload: Record<string, unknown> = {
+    id: asset.id,
+    name: asset.name,
+    type: asset.type,
+    typeLabel: INVESTMENT_TYPE_LABELS[asset.type] || asset.type,
+    ticker: asset.ticker || null,
+    fundCnpj: asset.fundCnpj || null,
+    fundSubclass: asset.fundSubclass || null,
+    fixedIncome,
+    fixedIncomeDescription: fixedIncomeDescription(fixedIncome) || null,
+    notes: asset.notes ?? null,
+    manualValue: typeof asset.manualValue === 'number' ? asset.manualValue : null,
+    manualValueAt: tsToIso(asset.manualValueAt),
+    externalId: asset.externalId ?? null,
+    createdAt: tsToIso(asset.createdAt),
+    updatedAt: tsToIso(asset.updatedAt),
+    position: {
+      quantity: metrics.quantity,
+      averagePrice: metrics.averagePrice,
+      invested: round2(metrics.invested),
+      realizedGain: round2(metrics.realizedGain),
+      fundQuotaMode: Boolean(metrics.position.fundQuotaMode),
+    },
+    quantity: metrics.quantity,
+    averagePrice: metrics.averagePrice,
+    currentPrice: metrics.currentPrice,
+    hasMarketPrice: metrics.hasMarketPrice,
+    invested: round2(metrics.invested),
+    currentValue: round2(metrics.currentValue),
+    pnl: round2(metrics.pnl),
+    pnlPct: round2(metrics.pnlPct),
+    realizedGain: round2(metrics.realizedGain),
+    valueSource: metrics.valueSource,
+    estimatedValue: metrics.estimatedValue !== null ? round2(metrics.estimatedValue) : null,
+    referenceDate: metrics.referenceDate ?? null,
+    fixedIncomeQuotas: metrics.fixedIncomeQuotas
+      ? {
+          quantity: metrics.fixedIncomeQuotas.quantity,
+          currentQuota: metrics.fixedIncomeQuotas.currentQuota,
+          baseDate: metrics.fixedIncomeQuotas.baseDate,
+        }
+      : null,
+    lastAdjust: metrics.lastAdjust
+      ? {
+          date: metrics.lastAdjust.date,
+          value: round2(metrics.lastAdjust.value),
+          quantity: metrics.lastAdjust.quantity,
+          mode: metrics.lastAdjust.mode,
+          correctionValue: round2(metrics.lastAdjust.correctionValue),
+          correctionQuantity: metrics.lastAdjust.correctionQuantity,
+        }
+      : null,
+    adjustCorrections: {
+      value: round2(metrics.adjustCorrections.value),
+      quantity: round8(metrics.adjustCorrections.quantity),
+      count: metrics.adjustCorrections.count,
+    },
+    quoteSource: market?.quoteSource ?? null,
+    quoteAt: market?.quoteAt ?? null,
+  };
+  if (includeOperations) payload.operations = sortedOps.map((op) => serializeOperation(op));
+  return payload;
+}
+
+function serializePortfolioSummary(
+  summary: PortfolioSummary,
+  assets: InvestmentRecord[]
+) {
+  const counts = new Map<InvestmentType, number>();
+  for (const asset of assets) {
+    counts.set(asset.type, (counts.get(asset.type) || 0) + 1);
+  }
+  return {
+    invested: round2(summary.invested),
+    currentValue: round2(summary.currentValue),
+    pnl: round2(summary.pnl),
+    pnlPct: round2(summary.pnlPct),
+    byType: summary.byType.map((entry) => ({
+      type: entry.type,
+      label: INVESTMENT_TYPE_LABELS[entry.type] || entry.type,
+      count: counts.get(entry.type) || 0,
+      invested: round2(entry.invested),
+      currentValue: round2(entry.currentValue),
+      pnl: round2(entry.pnl),
+      pnlPct: round2(entry.pnlPct),
+      share: round2(entry.share),
+    })),
+  };
+}
+
+async function safeEvaluateInvestments(
+  assets: InvestmentRecord[],
+  operations: OperationRecord[]
+): Promise<{
+  metricsByAsset: Map<string, AssetMetrics>;
+  marketByAsset: Map<string, AssetMarketDetails>;
+  warnings: string[];
+}> {
+  try {
+    const evaluation = await evaluateInvestments(assets, operations);
+    return {
+      metricsByAsset: evaluation.metricsByAsset,
+      marketByAsset: evaluation.marketByAsset,
+      warnings: evaluation.warnings,
+    };
+  } catch (error) {
+    console.warn('[api/v1 investments] falha ao avaliar carteira:', error);
+    const opsByAsset = new Map<string, OperationRecord[]>();
+    for (const op of operations) {
+      const list = opsByAsset.get(op.investmentId) || [];
+      list.push(op);
+      opsByAsset.set(op.investmentId, list);
+    }
+    const metricsByAsset = new Map<string, AssetMetrics>();
+    const marketByAsset = new Map<string, AssetMarketDetails>();
+    for (const asset of assets) {
+      metricsByAsset.set(
+        asset.id,
+        computeAssetMetrics(asset, opsByAsset.get(asset.id) || [], null, {})
+      );
+      marketByAsset.set(asset.id, { quoteSource: null, quoteAt: null });
+    }
+    return {
+      metricsByAsset,
+      marketByAsset,
+      warnings: [
+        'Não foi possível atualizar os valores de mercado agora; usando valor manual ou investido.',
+      ],
+    };
+  }
+}
+
+async function loadUserPortfolio(
+  db: Firestore,
+  uid: string
+): Promise<{ assets: InvestmentRecord[]; operations: OperationRecord[] }> {
+  const [assetsSnap, operationsSnap] = await Promise.all([
+    db.collection('investments').where('userId', '==', uid).get(),
+    db.collection('investmentOperations').where('userId', '==', uid).get(),
+  ]);
+  return {
+    assets: assetsSnap.docs.map((doc) => hydrateInvestment(doc.id, doc.data())),
+    operations: operationsSnap.docs.map((doc) => hydrateOperation(doc.id, doc.data())),
+  };
+}
+
+async function loadOwnedInvestment(
+  db: Firestore,
+  uid: string,
+  id: string
+): Promise<InvestmentRecord> {
+  const snap = await db.collection('investments').doc(id).get();
+  if (!snap.exists) throw new ApiError(404, 'not-found', 'Investimento não encontrado.');
+  const data = snap.data() || {};
+  if (data.userId !== uid) throw new ApiError(404, 'not-found', 'Investimento não encontrado.');
+  return hydrateInvestment(snap.id, data);
+}
+
+async function loadAssetOperations(
+  db: Firestore,
+  uid: string,
+  assetId: string
+): Promise<OperationRecord[]> {
+  const snap = await db
+    .collection('investmentOperations')
+    .where('userId', '==', uid)
+    .where('investmentId', '==', assetId)
+    .get();
+  return snap.docs.map((doc) => hydrateOperation(doc.id, doc.data()));
+}
+
+async function buildInvestmentDetail(
+  asset: InvestmentRecord,
+  operations: OperationRecord[]
+): Promise<{ investment: Record<string, unknown>; warnings: string[] }> {
+  const evaluation = await safeEvaluateInvestments([asset], operations);
+  const metrics =
+    evaluation.metricsByAsset.get(asset.id) ||
+    computeAssetMetrics(asset, operations, null, {});
+  return {
+    investment: serializeInvestment(
+      asset,
+      operations,
+      metrics,
+      evaluation.marketByAsset.get(asset.id)
+    ),
+    warnings: evaluation.warnings,
+  };
+}
+
+async function convertFundAmountToQuotas(
+  asset: InvestmentRecord,
+  date: Date,
+  amount: number
+): Promise<{ quantity: number; unitPrice: number; quotaDate: string }> {
+  const cnpj = normalizeCnpjDigits(asset.fundCnpj);
+  if (!isValidCnpj(cnpj)) {
+    throw new ApiError(
+      422,
+      'fund-cnpj-invalid',
+      'O fundo não tem um CNPJ de classe válido configurado. Edite o investimento e informe o CNPJ.'
+    );
+  }
+  const dateIso = toIsoDateSP(date);
+  if (!dateIso) {
+    throw new ApiError(400, 'invalid-request', 'Data da operação inválida.');
+  }
+  if (dateIso > todayIsoSP()) {
+    throw new ApiError(400, 'invalid-request', 'A data da operação não pode ser futura para fundos.');
+  }
+  const subclass = String(asset.fundSubclass || '').trim() || null;
+  let quote;
+  try {
+    quote = await getFundQuote({ cnpj, date: dateIso, subclass });
+  } catch (error) {
+    console.warn('[api/v1 investments] falha ao consultar cota da CVM:', error);
+    throw new ApiError(
+      502,
+      'fund-quote-unavailable',
+      'Não foi possível consultar a cota do fundo na CVM agora. Tente novamente em instantes.'
+    );
+  }
+  if (!quote || !(Number(quote.quota) > 0)) {
+    throw new ApiError(
+      422,
+      'fund-quote-unavailable',
+      `Não encontrei cota na CVM para este fundo em ${dateIso} (nem nos dias anteriores). Confira o CNPJ do fundo e a data.`
+    );
+  }
+  if (!subclass && quote.subclasses && quote.subclasses.length > 1) {
+    throw new ApiError(
+      422,
+      'fund-subclass-required',
+      'Este fundo tem mais de uma subclasse de cotas. Edite o investimento, selecione a subclasse correta e tente novamente.'
+    );
+  }
+  return {
+    quantity: round8(amount / quote.quota),
+    unitPrice: quote.quota,
+    quotaDate: quote.date,
+  };
+}
+
+/**
+ * Mede o desvio que um ajuste corrige: compara o valor da posição segundo o
+ * modelo (operações anteriores à data do ajuste) com o valor informado.
+ */
+async function computeAdjustCorrection(
+  asset: InvestmentRecord,
+  operations: OperationRecord[],
+  editing: OperationRecord | null,
+  date: Date,
+  quantity: number,
+  amount: number
+): Promise<{ correctionValue: number | null; correctionQuantity: number | null }> {
+  try {
+    const anchorIso = toIsoDateSP(date) || todayIsoSP();
+    const baseOps = editing
+      ? operations.filter((op) => op.id !== editing.id)
+      : operations;
+    const opsBefore = baseOps.filter((op) => {
+      const iso = toIsoDateSP(op.date);
+      return !!iso && iso <= anchorIso;
+    });
+    const prePosition = computePosition(asset, opsBefore);
+    const hasQuantity = isTickerInvestment(asset.type) || Boolean(prePosition.fundQuotaMode);
+    const correctionQuantity =
+      hasQuantity && Math.abs(quantity - prePosition.quantity) > 1e-6
+        ? round8(quantity - prePosition.quantity)
+        : null;
+
+    let estimated: number | null = null;
+    if (asset.type === 'fund') {
+      if (prePosition.fundQuotaMode) {
+        const cnpj = normalizeCnpjDigits(asset.fundCnpj);
+        const subclass = String(asset.fundSubclass || '').trim() || null;
+        if (isValidCnpj(cnpj)) {
+          const quote = await getFundQuote({ cnpj, date: anchorIso, subclass }).catch(() => null);
+          if (quote && quote.quota > 0) estimated = prePosition.quantity * quote.quota;
+        }
+      } else {
+        estimated = Math.max(0, prePosition.invested);
+      }
+    } else if (asset.type === 'fixed_income') {
+      estimated = Math.max(0, prePosition.invested);
+    }
+    const correctionValue =
+      estimated !== null && estimated > 0 && Math.abs(amount - estimated) >= 0.005
+        ? round2(amount - estimated)
+        : null;
+
+    return { correctionValue, correctionQuantity };
+  } catch (error) {
+    console.warn('[api/v1 investments] falha ao medir a correção do ajuste:', error);
+    return { correctionValue: null, correctionQuantity: null };
+  }
+}
+
+async function parseOperationDraft(
+  asset: InvestmentRecord,
+  editing: OperationRecord | null,
+  body: Record<string, unknown>,
+  options: { defaultType?: InvestmentOperationType; operations?: OperationRecord[] } = {}
+): Promise<OperationDraft> {
+  const fallbackType: InvestmentOperationType = editing
+    ? editing.type
+    : options.defaultType || 'buy';
+  const type =
+    hasOwnField(body, 'type') && body.type !== undefined && body.type !== null
+      ? parseOperationTypeField(body.type)
+      : fallbackType;
+
+  const dateProvided =
+    hasOwnField(body, 'date') &&
+    body.date !== undefined &&
+    body.date !== null &&
+    body.date !== '';
+  const date = dateProvided
+    ? parseDateInput(body.date, 'date')
+    : editing
+      ? timestampToDate(editing.date) || new Date()
+      : new Date();
+
+  const hasValue = (value: unknown) =>
+    value !== undefined && value !== null && value !== '';
+
+  if (type === 'adjust') {
+    const adjustMode = parseAdjustModeField(body.adjustMode);
+    if (isTickerInvestment(asset.type)) {
+      const qtyRaw = hasOwnField(body, 'quantity') && hasValue(body.quantity)
+        ? body.quantity
+        : editing
+          ? editing.quantity
+          : undefined;
+      if (qtyRaw === undefined) {
+        throw new ApiError(
+          400,
+          'invalid-request',
+          'O campo "quantity" é obrigatório em ajustes de ações, FIIs e ETFs.'
+        );
+      }
+      const quantity = readPositiveNumber(qtyRaw, 'quantity');
+      let amount = 0;
+      if (hasOwnField(body, 'amount') && hasValue(body.amount)) {
+        amount = round2(readPositiveNumber(body.amount, 'amount'));
+      }
+      if (adjustMode === 'initial' && !(amount > 0)) {
+        throw new ApiError(
+          400,
+          'invalid-request',
+          'No modo de posição inicial ("adjustMode": "initial"), informe também o "amount" (valor na corretora).'
+        );
+      }
+      const correction = await computeAdjustCorrection(
+        asset,
+        options.operations || [],
+        editing,
+        date,
+        quantity,
+        amount
+      );
+      return {
+        type,
+        date,
+        dateProvided,
+        quantity,
+        unitPrice: amount > 0 ? round8(amount / quantity) : 0,
+        amount,
+        quotaDate: null,
+        adjustMode,
+        correctionValue: correction.correctionValue,
+        correctionQuantity: correction.correctionQuantity,
+        clearManualValue: true,
+      };
+    }
+
+    // Fundos e renda fixa: o valor conferido é obrigatório; a quantidade é opcional.
+    const amountCandidate =
+      hasOwnField(body, 'amount') && hasValue(body.amount)
+        ? body.amount
+        : editing
+          ? editing.amount
+          : undefined;
+    if (amountCandidate === undefined) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        'O campo "amount" (valor na corretora) é obrigatório em ajustes de posição.'
+      );
+    }
+    const amount = round2(readPositiveNumber(amountCandidate, 'amount'));
+    let quantity = 0;
+    let unitPrice = 0;
+    let quotaDate: string | null = null;
+    const qtyRaw = hasOwnField(body, 'quantity') && hasValue(body.quantity) ? body.quantity : null;
+    if (qtyRaw !== null) {
+      quantity = Math.max(0, readFiniteNumber(qtyRaw, 'quantity'));
+      if (quantity > 0) unitPrice = round8(amount / quantity);
+    } else if (asset.type === 'fund') {
+      const cnpj = normalizeCnpjDigits(asset.fundCnpj);
+      if (isValidCnpj(cnpj)) {
+        const conversion = await convertFundAmountToQuotas(asset, date, amount);
+        quantity = conversion.quantity;
+        unitPrice = conversion.unitPrice;
+        quotaDate = conversion.quotaDate || null;
+      }
+    }
+    const correction = await computeAdjustCorrection(
+      asset,
+      options.operations || [],
+      editing,
+      date,
+      quantity,
+      amount
+    );
+    return {
+      type,
+      date,
+      dateProvided,
+      quantity,
+      unitPrice,
+      amount,
+      quotaDate,
+      adjustMode,
+      correctionValue: correction.correctionValue,
+      correctionQuantity: correction.correctionQuantity,
+      clearManualValue: true,
+    };
+  }
+
+  if (isTickerInvestment(asset.type)) {
+    const qtyRaw = hasOwnField(body, 'quantity') && hasValue(body.quantity)
+      ? body.quantity
+      : editing
+        ? editing.quantity
+        : undefined;
+    const priceRaw = hasOwnField(body, 'unitPrice') && hasValue(body.unitPrice)
+      ? body.unitPrice
+      : editing
+        ? editing.unitPrice
+        : undefined;
+    if (qtyRaw === undefined) {
+      throw new ApiError(400, 'invalid-request', 'O campo "quantity" é obrigatório.');
+    }
+    if (priceRaw === undefined) {
+      throw new ApiError(400, 'invalid-request', 'O campo "unitPrice" é obrigatório.');
+    }
+    const quantity = readPositiveNumber(qtyRaw, 'quantity');
+    const unitPrice = readPositiveNumber(priceRaw, 'unitPrice');
+    const amount = round2(quantity * unitPrice);
+    if (!(amount > 0)) {
+      throw new ApiError(400, 'invalid-request', 'O valor total da operação deve ser maior que zero.');
+    }
+    return { type, date, dateProvided, quantity, unitPrice, amount, quotaDate: null };
+  }
+
+  const amountCandidate =
+    hasOwnField(body, 'amount') && hasValue(body.amount)
+      ? body.amount
+      : editing
+        ? editing.amount
+        : undefined;
+  if (amountCandidate === undefined) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      `O campo "amount" é obrigatório para ${asset.type === 'fund' ? 'fundos' : 'renda fixa'}.`
+    );
+  }
+  const amount = round2(readPositiveNumber(amountCandidate, 'amount'));
+  if (!(amount > 0)) {
+    throw new ApiError(400, 'invalid-request', 'O valor da operação deve ser maior que zero.');
+  }
+
+  if (asset.type === 'fund') {
+    const editingLegacyFundOp = Boolean(
+      editing && !(Number(editing.quantity) > 0 && Number(editing.unitPrice) > 0)
+    );
+    if (editingLegacyFundOp && editing) {
+      return {
+        type,
+        date,
+        dateProvided,
+        quantity: Math.max(0, Number(editing.quantity) || 0),
+        unitPrice: Math.max(0, Number(editing.unitPrice) || 0),
+        amount,
+        quotaDate: editing.quotaDate ? String(editing.quotaDate) : null,
+      };
+    }
+    const conversion = await convertFundAmountToQuotas(asset, date, amount);
+    return {
+      type,
+      date,
+      dateProvided,
+      quantity: conversion.quantity,
+      unitPrice: conversion.unitPrice,
+      amount,
+      quotaDate: conversion.quotaDate || null,
+    };
+  }
+
+  // Renda fixa: acompanha apenas o valor aportado/resgatado (sem cotas próprias).
+  return { type, date, dateProvided, quantity: 0, unitPrice: 0, amount, quotaDate: null };
+}
+
+async function assertSellAllowed(
+  asset: InvestmentRecord,
+  existingOps: OperationRecord[],
+  editing: OperationRecord | null,
+  draft: OperationDraft
+): Promise<void> {
+  if (draft.type !== 'sell') return;
+
+  if (isTickerInvestment(asset.type)) {
+    const baseOps = editing ? existingOps.filter((op) => op.id !== editing.id) : existingOps;
+    const basePosition = computePosition(asset, baseOps);
+    if (draft.quantity > basePosition.quantity + 1e-9) {
+      throw new ApiError(
+        422,
+        'insufficient-position',
+        editing
+          ? `Você possui apenas ${basePosition.quantity} unidades disponíveis fora este lançamento.`
+          : `Você possui apenas ${basePosition.quantity} unidades deste ativo.`,
+        { available: basePosition.quantity, requested: draft.quantity }
+      );
+    }
+    return;
+  }
+
+  const evaluation = await safeEvaluateInvestments([asset], existingOps);
+  const metrics = evaluation.metricsByAsset.get(asset.id);
+  const currentValue = metrics ? metrics.currentValue : 0;
+  const originalSellAmount =
+    editing && editing.type === 'sell' ? Math.max(0, Number(editing.amount) || 0) : 0;
+  const limit = Math.max(0, currentValue) + originalSellAmount;
+  if (draft.amount > limit + 0.01) {
+    throw new ApiError(
+      422,
+      'insufficient-value',
+      editing
+        ? `O valor do resgate não pode ser maior que o limite disponível (${round2(limit)}).`
+        : `O valor do resgate não pode ser maior que o valor atual do investimento (${round2(limit)}).`,
+      { available: round2(limit), requested: draft.amount }
+    );
+  }
+}
+
+async function reserveIdempotency(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest
+): Promise<IdempotencyReservation> {
+  const idempotencyKey = firstHeader(req.headers['idempotency-key']).trim();
+  if (!idempotencyKey) return { ref: null };
+  if (idempotencyKey.length < 8 || idempotencyKey.length > 200) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"Idempotency-Key" deve ter entre 8 e 200 caracteres.'
+    );
+  }
+  const hash = createHash('sha256').update(`${auth.uid}|${idempotencyKey}`).digest('hex');
+  const idempotencyRef = db.collection('apiIdempotency').doc(hash);
+  const stored = await idempotencyRef.get();
+  if (stored.exists) {
+    const data = stored.data() || {};
+    const createdAt = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : 0;
+    if (data.status && data.body && Date.now() - createdAt < IDEMPOTENCY_TTL_MS) {
+      return {
+        ref: idempotencyRef,
+        replay: {
+          status: Number(data.status),
+          body: data.body as Record<string, unknown>,
+        },
+      };
+    }
+    if (!data.status) {
+      throw new ApiError(
+        409,
+        'idempotency-in-progress',
+        'Já existe uma requisição com esta Idempotency-Key em andamento.'
+      );
+    }
+  } else {
+    try {
+      await idempotencyRef.create({
+        uid: auth.uid,
+        keyId: auth.keyId || null,
+        status: 0,
+        body: null,
+        createdAt: Timestamp.now(),
+      });
+    } catch {
+      throw new ApiError(
+        409,
+        'idempotency-in-progress',
+        'Já existe uma requisição com esta Idempotency-Key em andamento.'
+      );
+    }
+  }
+  return { ref: idempotencyRef };
+}
+
+function sendIdempotentReplay(
+  res: VercelResponse,
+  replay: { status: number; body: Record<string, unknown> }
+): void {
+  res.setHeader('Idempotent-Replay', 'true');
+  res.status(replay.status).json(replay.body);
+}
+
+async function completeIdempotency(
+  reservation: IdempotencyReservation,
+  status: number,
+  body: Record<string, unknown>
+): Promise<void> {
+  if (!reservation.ref) return;
+  await reservation.ref
+    .set({ status, body, createdAt: Timestamp.now() }, { merge: true })
+    .catch(() => undefined);
+}
+
+async function releaseIdempotency(reservation: IdempotencyReservation): Promise<void> {
+  if (!reservation.ref) return;
+  await reservation.ref.delete().catch(() => undefined);
+}
+
+async function handleListInvestments(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:read');
+
+  const typeRaw = typeof req.query.type === 'string' ? req.query.type.trim() : '';
+  let typeFilter: InvestmentType | null = null;
+  if (typeRaw) {
+    if (!(INVESTMENT_TYPES as readonly string[]).includes(typeRaw)) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        `"type" deve ser um de: ${INVESTMENT_TYPES.join(', ')}.`
+      );
+    }
+    typeFilter = typeRaw as InvestmentType;
+  }
+
+  const tickerRaw = typeof req.query.ticker === 'string' ? req.query.ticker.trim() : '';
+  const tickerFilter = tickerRaw ? normalizeTicker(tickerRaw) : '';
+  if (tickerRaw && !tickerFilter) {
+    throw new ApiError(400, 'invalid-request', '"ticker" inválido.');
+  }
+
+  const { assets: allAssets, operations: allOperations } = await loadUserPortfolio(db, auth.uid);
+  let assets = allAssets;
+  if (typeFilter) assets = assets.filter((asset) => asset.type === typeFilter);
+  if (tickerFilter) {
+    assets = assets.filter((asset) => normalizeTicker(asset.ticker || '') === tickerFilter);
+  }
+
+  const assetIds = new Set(assets.map((asset) => asset.id));
+  const operations = allOperations.filter((op) => assetIds.has(op.investmentId));
+  const evaluation = await safeEvaluateInvestments(assets, operations);
+
+  const opsByAsset = new Map<string, OperationRecord[]>();
+  for (const op of operations) {
+    const list = opsByAsset.get(op.investmentId) || [];
+    list.push(op);
+    opsByAsset.set(op.investmentId, list);
+  }
+
+  const sortedAssets = [...assets].sort((a, b) => {
+    const typeDiff =
+      INVESTMENT_TYPE_ORDER.indexOf(a.type) - INVESTMENT_TYPE_ORDER.indexOf(b.type);
+    if (typeDiff !== 0) return typeDiff;
+    return a.name.localeCompare(b.name, 'pt-BR');
+  });
+
+  const investments = sortedAssets.map((asset) => {
+    const ops = opsByAsset.get(asset.id) || [];
+    const metrics =
+      evaluation.metricsByAsset.get(asset.id) ||
+      computeAssetMetrics(asset, ops, null, {});
+    return serializeInvestment(asset, ops, metrics, evaluation.marketByAsset.get(asset.id));
+  });
+
+  const summary = serializePortfolioSummary(
+    summarizePortfolio(assets, evaluation.metricsByAsset),
+    assets
+  );
+
+  ok(res, 200, {
+    valuationDate: todayIsoSP(),
+    count: investments.length,
+    summary,
+    investments,
+    warnings: evaluation.warnings,
+  });
+}
+
+async function handleGetInvestment(
+  db: Firestore,
+  auth: AuthInfo,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:read');
+  const asset = await loadOwnedInvestment(db, auth.uid, id);
+  const operations = await loadAssetOperations(db, auth.uid, id);
+  const detail = await buildInvestmentDetail(asset, operations);
+  ok(res, 200, {
+    valuationDate: todayIsoSP(),
+    investment: detail.investment,
+    warnings: detail.warnings,
+  });
+}
+
+async function handleCreateInvestment(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:write');
+  const body = readBody(req);
+  const reservation = await reserveIdempotency(db, auth, req);
+  if (reservation.replay) {
+    sendIdempotentReplay(res, reservation.replay);
+    return;
+  }
+
+  try {
+    const name = readString(body, 'name', { min: 1, max: 120, required: true });
+    if (!hasOwnField(body, 'type')) {
+      throw new ApiError(400, 'invalid-request', 'O campo "type" é obrigatório.');
+    }
+    const type = parseInvestmentTypeField(body.type);
+    const isTicker = isTickerInvestment(type);
+    const isFund = type === 'fund';
+    const isFixedIncome = type === 'fixed_income';
+
+    let ticker: string | null = null;
+    let fundCnpj: string | null = null;
+    let fundSubclass: string | null = null;
+    let fixedIncome: FixedIncomeConfig | null = null;
+
+    if (isTicker) ticker = parseTickerField(body.ticker, true);
+    if (isFund) {
+      fundCnpj = parseFundCnpjField(body.fundCnpj, true);
+      fundSubclass = parseFundSubclassField(body.fundSubclass);
+    }
+    if (isFixedIncome) {
+      if (!hasOwnField(body, 'fixedIncome') || body.fixedIncome === null || body.fixedIncome === undefined) {
+        throw new ApiError(400, 'invalid-request', 'O campo "fixedIncome" é obrigatório para renda fixa.');
+      }
+      fixedIncome = parseFixedIncomeField(body.fixedIncome);
+    }
+
+    const manualField = readManualValueField(body);
+    const manualValue = isTicker ? null : manualField.provided ? manualField.value : null;
+    const notesField = readNotesField(body);
+    const externalId = readString(body, 'externalId', { max: 100, fallback: '' });
+
+    if (externalId) {
+      const dupSnap = await db
+        .collection('investments')
+        .where('userId', '==', auth.uid)
+        .where('externalId', '==', externalId)
+        .limit(1)
+        .get();
+      if (!dupSnap.empty) {
+        const dupDoc = dupSnap.docs[0];
+        const dupAsset = hydrateInvestment(dupDoc.id, dupDoc.data());
+        const dupOps = await loadAssetOperations(db, auth.uid, dupDoc.id);
+        const detail = await buildInvestmentDetail(dupAsset, dupOps);
+        const responseBody = {
+          ok: true,
+          duplicate: true,
+          investment: detail.investment,
+          warnings: detail.warnings,
+        };
+        await completeIdempotency(reservation, 200, responseBody);
+        res.status(200).json(responseBody);
+        return;
+      }
+    }
+
+    let initialDraft: OperationDraft | null = null;
+    if (
+      hasOwnField(body, 'initialOperation') &&
+      body.initialOperation !== undefined &&
+      body.initialOperation !== null
+    ) {
+      if (typeof body.initialOperation !== 'object' || Array.isArray(body.initialOperation)) {
+        throw new ApiError(400, 'invalid-request', '"initialOperation" deve ser um objeto.');
+      }
+      const initialBody = body.initialOperation as Record<string, unknown>;
+      const assetDraft = hydrateInvestment('__new__', {
+        userId: auth.uid,
+        name,
+        type,
+        ticker,
+        fundCnpj,
+        fundSubclass,
+        fixedIncome,
+        manualValue,
+      });
+      initialDraft = await parseOperationDraft(assetDraft, null, initialBody, {
+        defaultType: 'buy',
+      });
+      if (initialDraft.type !== 'buy') {
+        throw new ApiError(400, 'invalid-request', 'A operação inicial deve ser do tipo "buy".');
+      }
+    }
+
+    const now = Timestamp.now();
+    const assetRef = db.collection('investments').doc();
+    const assetData: Record<string, any> = {
+      userId: auth.uid,
+      name,
+      type,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (ticker) assetData.ticker = ticker;
+    if (fundCnpj) assetData.fundCnpj = fundCnpj;
+    if (fundSubclass) assetData.fundSubclass = fundSubclass;
+    if (fixedIncome) assetData.fixedIncome = fixedIncome;
+    if (manualValue !== null) {
+      assetData.manualValue = manualValue;
+      assetData.manualValueAt = now;
+    }
+    if (notesField.value) assetData.notes = notesField.value;
+    if (externalId) assetData.externalId = externalId;
+
+    const asset = hydrateInvestment(assetRef.id, assetData);
+    const batch = db.batch();
+    batch.set(assetRef, assetData);
+
+    let initialOpRecord: OperationRecord | null = null;
+    if (initialDraft) {
+      const opRef = db.collection('investmentOperations').doc();
+      const opData: Record<string, any> = {
+        userId: auth.uid,
+        investmentId: assetRef.id,
+        type: initialDraft.type,
+        date: Timestamp.fromDate(initialDraft.date),
+        quantity: initialDraft.quantity,
+        unitPrice: initialDraft.unitPrice,
+        amount: initialDraft.amount,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (initialDraft.quotaDate) opData.quotaDate = initialDraft.quotaDate;
+      batch.set(opRef, opData);
+      initialOpRecord = hydrateOperation(opRef.id, opData);
+    }
+
+    await batch.commit();
+
+    const ops = initialOpRecord ? [initialOpRecord] : [];
+    const detail = await buildInvestmentDetail(asset, ops);
+    const responseBody: Record<string, unknown> = {
+      ok: true,
+      investment: detail.investment,
+      warnings: detail.warnings,
+    };
+    if (initialOpRecord) responseBody.operation = serializeOperation(initialOpRecord);
+    await completeIdempotency(reservation, 201, responseBody);
+    res.status(201).json(responseBody);
+  } catch (error) {
+    await releaseIdempotency(reservation);
+    throw error;
+  }
+}
+
+async function handleUpdateInvestment(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:update');
+  const current = await loadOwnedInvestment(db, auth.uid, id);
+  const operations = await loadAssetOperations(db, auth.uid, id);
+  const body = readBody(req);
+  const updates: Record<string, any> = {};
+  const now = Timestamp.now();
+
+  if (hasOwnField(body, 'name')) {
+    updates.name = readString(body, 'name', { min: 1, max: 120, required: true });
+  }
+
+  let nextType = current.type;
+  if (hasOwnField(body, 'type')) {
+    const requestedType = parseInvestmentTypeField(body.type);
+    if (requestedType !== current.type && operations.length > 0) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        'Não é possível alterar o tipo de um investimento que já possui operações.'
+      );
+    }
+    nextType = requestedType;
+  }
+  const typeChanged = nextType !== current.type;
+
+  if (isTickerInvestment(nextType)) {
+    if (hasOwnField(body, 'ticker')) {
+      updates.ticker = parseTickerField(body.ticker, true);
+    } else if (typeChanged || !current.ticker) {
+      if (!current.ticker) {
+        throw new ApiError(
+          400,
+          'invalid-request',
+          'O campo "ticker" é obrigatório para ações, FIIs e ETFs.'
+        );
+      }
+      updates.ticker = parseTickerField(current.ticker, true);
+    }
+    updates.fundCnpj = null;
+    updates.fundSubclass = null;
+    updates.fixedIncome = null;
+    updates.manualValue = null;
+    updates.manualValueAt = null;
+  } else if (nextType === 'fund') {
+    const nextCnpj = hasOwnField(body, 'fundCnpj')
+      ? parseFundCnpjField(body.fundCnpj, true)
+      : parseFundCnpjField(current.fundCnpj, true);
+    updates.ticker = null;
+    updates.fixedIncome = null;
+    updates.fundCnpj = nextCnpj;
+    if (hasOwnField(body, 'fundSubclass')) {
+      updates.fundSubclass = parseFundSubclassField(body.fundSubclass);
+    } else if (typeChanged || normalizeCnpjDigits(current.fundCnpj) !== nextCnpj) {
+      updates.fundSubclass = null;
+    }
+    if (hasOwnField(body, 'manualValue')) {
+      const manual = readManualValueField(body);
+      updates.manualValue = manual.value;
+      updates.manualValueAt = manual.value === null ? null : now;
+    }
+  } else if (nextType === 'fixed_income') {
+    let nextConfig: FixedIncomeConfig;
+    if (hasOwnField(body, 'fixedIncome')) {
+      nextConfig = parseFixedIncomeField(body.fixedIncome);
+    } else if (isValidFixedIncomeConfig(current.fixedIncome)) {
+      nextConfig = normalizeFixedIncomeConfig(current.fixedIncome);
+    } else {
+      throw new ApiError(400, 'invalid-request', 'O campo "fixedIncome" é obrigatório para renda fixa.');
+    }
+    updates.ticker = null;
+    updates.fundCnpj = null;
+    updates.fundSubclass = null;
+    updates.fixedIncome = nextConfig;
+    if (hasOwnField(body, 'manualValue')) {
+      const manual = readManualValueField(body);
+      updates.manualValue = manual.value;
+      updates.manualValueAt = manual.value === null ? null : now;
+    }
+  }
+
+  if (hasOwnField(body, 'notes')) {
+    updates.notes = readNotesField(body).value;
+  }
+
+  updates.updatedAt = now;
+  const ref = db.collection('investments').doc(id);
+  await ref.update(updates);
+  const snap = await ref.get();
+  const updatedAsset = hydrateInvestment(id, snap.data() || {});
+  const detail = await buildInvestmentDetail(updatedAsset, operations);
+  ok(res, 200, {
+    investment: detail.investment,
+    warnings: detail.warnings,
+  });
+}
+
+async function handleDeleteInvestment(
+  db: Firestore,
+  auth: AuthInfo,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:delete');
+  const ref = db.collection('investments').doc(id);
+  const snap = await ref.get();
+  if (!snap.exists || (snap.data() || {}).userId !== auth.uid) {
+    throw new ApiError(404, 'not-found', 'Investimento não encontrado.');
+  }
+
+  const opsSnap = await db
+    .collection('investmentOperations')
+    .where('userId', '==', auth.uid)
+    .where('investmentId', '==', id)
+    .get();
+  const opRefs = opsSnap.docs.map((doc) => doc.ref);
+  for (let i = 0; i < opRefs.length; i += 400) {
+    const batch = db.batch();
+    opRefs.slice(i, i + 400).forEach((opRef) => batch.delete(opRef));
+    await batch.commit();
+  }
+  await ref.delete();
+
+  ok(res, 200, { deleted: true, id, deletedOperations: opRefs.length });
+}
+
+async function handleListInvestmentOperations(
+  db: Firestore,
+  auth: AuthInfo,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:read');
+  await loadOwnedInvestment(db, auth.uid, id);
+  const operations = await loadAssetOperations(db, auth.uid, id);
+  const sorted = sortOperations(operations);
+  ok(res, 200, {
+    investmentId: id,
+    count: sorted.length,
+    operations: sorted.map((op) => serializeOperation(op as OperationRecord)),
+  });
+}
+
+async function handleGetInvestmentOperation(
+  db: Firestore,
+  auth: AuthInfo,
+  id: string,
+  operationId: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:read');
+  await loadOwnedInvestment(db, auth.uid, id);
+  const snap = await db.collection('investmentOperations').doc(operationId).get();
+  if (!snap.exists) throw new ApiError(404, 'not-found', 'Operação não encontrada.');
+  const data = snap.data() || {};
+  if (data.userId !== auth.uid || data.investmentId !== id) {
+    throw new ApiError(404, 'not-found', 'Operação não encontrada.');
+  }
+  ok(res, 200, { operation: serializeOperation(hydrateOperation(snap.id, data)) });
+}
+
+async function handleCreateInvestmentOperation(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:write');
+  const body = readBody(req);
+  const reservation = await reserveIdempotency(db, auth, req);
+  if (reservation.replay) {
+    sendIdempotentReplay(res, reservation.replay);
+    return;
+  }
+
+  try {
+    const asset = await loadOwnedInvestment(db, auth.uid, id);
+    const existingOps = await loadAssetOperations(db, auth.uid, id);
+    const externalId = readString(body, 'externalId', { max: 100, fallback: '' });
+
+    if (externalId) {
+      const duplicate = existingOps.find((op) => (op.externalId || '') === externalId);
+      if (duplicate) {
+        const detail = await buildInvestmentDetail(asset, existingOps);
+        const responseBody = {
+          ok: true,
+          duplicate: true,
+          operation: serializeOperation(duplicate),
+          investment: detail.investment,
+          warnings: detail.warnings,
+        };
+        await completeIdempotency(reservation, 200, responseBody);
+        res.status(200).json(responseBody);
+        return;
+      }
+    }
+
+    const draft = await parseOperationDraft(asset, null, body, {
+      defaultType: 'buy',
+      operations: existingOps,
+    });
+    await assertSellAllowed(asset, existingOps, null, draft);
+
+    const now = Timestamp.now();
+    const opRef = db.collection('investmentOperations').doc();
+    const opData: Record<string, any> = {
+      userId: auth.uid,
+      investmentId: id,
+      type: draft.type,
+      date: Timestamp.fromDate(draft.date),
+      quantity: draft.quantity,
+      unitPrice: draft.unitPrice,
+      amount: draft.amount,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (draft.quotaDate) opData.quotaDate = draft.quotaDate;
+    if (externalId) opData.externalId = externalId;
+    if (draft.adjustMode) opData.adjustMode = draft.adjustMode;
+    if (draft.correctionValue !== null && draft.correctionValue !== undefined) {
+      opData.correctionValue = draft.correctionValue;
+    }
+    if (draft.correctionQuantity !== null && draft.correctionQuantity !== undefined) {
+      opData.correctionQuantity = draft.correctionQuantity;
+    }
+    await opRef.set(opData);
+
+    // Ajuste de posição substitui o valor manual do investimento.
+    if (draft.clearManualValue) {
+      const batch = db.batch();
+      batch.update(db.collection('investments').doc(id), {
+        manualValue: null,
+        manualValueAt: null,
+        updatedAt: now,
+      });
+      await batch.commit();
+    }
+
+    const opRecord = hydrateOperation(opRef.id, opData);
+    const detail = await buildInvestmentDetail(asset, [...existingOps, opRecord]);
+    const responseBody: Record<string, unknown> = {
+      ok: true,
+      operation: serializeOperation(opRecord),
+      investment: detail.investment,
+      warnings: detail.warnings,
+    };
+    await completeIdempotency(reservation, 201, responseBody);
+    res.status(201).json(responseBody);
+  } catch (error) {
+    await releaseIdempotency(reservation);
+    throw error;
+  }
+}
+
+async function handleUpdateInvestmentOperation(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  id: string,
+  operationId: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:update');
+  const asset = await loadOwnedInvestment(db, auth.uid, id);
+  const opRef = db.collection('investmentOperations').doc(operationId);
+  const opSnap = await opRef.get();
+  if (!opSnap.exists) throw new ApiError(404, 'not-found', 'Operação não encontrada.');
+  const rawOp = opSnap.data() || {};
+  if (rawOp.userId !== auth.uid || rawOp.investmentId !== id) {
+    throw new ApiError(404, 'not-found', 'Operação não encontrada.');
+  }
+  const editing = hydrateOperation(opSnap.id, rawOp);
+  const existingOps = await loadAssetOperations(db, auth.uid, id);
+  const body = readBody(req);
+  const draft = await parseOperationDraft(asset, editing, body, { operations: existingOps });
+  await assertSellAllowed(asset, existingOps, editing, draft);
+
+  const now = Timestamp.now();
+  const updates: Record<string, any> = {
+    type: draft.type,
+    quantity: draft.quantity,
+    unitPrice: draft.unitPrice,
+    amount: draft.amount,
+    quotaDate: draft.quotaDate,
+    adjustMode: draft.adjustMode ?? null,
+    correctionValue: draft.correctionValue ?? null,
+    correctionQuantity: draft.correctionQuantity ?? null,
+    updatedAt: now,
+  };
+  if (draft.dateProvided) updates.date = Timestamp.fromDate(draft.date);
+  await opRef.update(updates);
+
+  // Ajuste de posição substitui o valor manual do investimento.
+  if (draft.clearManualValue) {
+    await db
+      .collection('investments')
+      .doc(id)
+      .update({ manualValue: null, manualValueAt: null, updatedAt: now })
+      .catch(() => undefined);
+  }
+
+  const updatedRecord = hydrateOperation(editing.id, { ...rawOp, ...updates });
+  const updatedOps = existingOps.map((op) => (op.id === editing.id ? updatedRecord : op));
+  const detail = await buildInvestmentDetail(asset, updatedOps);
+  ok(res, 200, {
+    operation: serializeOperation(updatedRecord),
+    investment: detail.investment,
+    warnings: detail.warnings,
+  });
+}
+
+async function handleDeleteInvestmentOperation(
+  db: Firestore,
+  auth: AuthInfo,
+  id: string,
+  operationId: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:delete');
+  const asset = await loadOwnedInvestment(db, auth.uid, id);
+  const opRef = db.collection('investmentOperations').doc(operationId);
+  const opSnap = await opRef.get();
+  if (!opSnap.exists) throw new ApiError(404, 'not-found', 'Operação não encontrada.');
+  const rawOp = opSnap.data() || {};
+  if (rawOp.userId !== auth.uid || rawOp.investmentId !== id) {
+    throw new ApiError(404, 'not-found', 'Operação não encontrada.');
+  }
+
+  const existingOps = await loadAssetOperations(db, auth.uid, id);
+  await opRef.delete();
+  const remainingOps = existingOps.filter((op) => op.id !== operationId);
+  const detail = await buildInvestmentDetail(asset, remainingOps);
+  ok(res, 200, {
+    deleted: true,
+    id: operationId,
+    investmentId: id,
+    investment: detail.investment,
+    warnings: detail.warnings,
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Rotas: chaves de API (somente sessão)
 // ---------------------------------------------------------------------------
 
@@ -1622,6 +3178,58 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       if (method === 'DELETE' && id) {
         await handleDeleteTransaction(db, auth, req, id, res);
         return;
+      }
+    }
+
+    if (resource === 'investments') {
+      if (method === 'GET' && !id) {
+        await handleListInvestments(db, auth, req, res);
+        return;
+      }
+      if (method === 'POST' && !id) {
+        await handleCreateInvestment(db, auth, req, res);
+        return;
+      }
+      if (id && path.length === 2) {
+        if (method === 'GET') {
+          await handleGetInvestment(db, auth, id, res);
+          return;
+        }
+        if (method === 'PATCH') {
+          await handleUpdateInvestment(db, auth, req, id, res);
+          return;
+        }
+        if (method === 'DELETE') {
+          await handleDeleteInvestment(db, auth, id, res);
+          return;
+        }
+      }
+      if (id && path[2] === 'operations') {
+        const operationId = path[3];
+        if (path.length === 3) {
+          if (method === 'GET') {
+            await handleListInvestmentOperations(db, auth, id, res);
+            return;
+          }
+          if (method === 'POST') {
+            await handleCreateInvestmentOperation(db, auth, req, id, res);
+            return;
+          }
+        }
+        if (operationId && path.length === 4) {
+          if (method === 'GET') {
+            await handleGetInvestmentOperation(db, auth, id, operationId, res);
+            return;
+          }
+          if (method === 'PATCH') {
+            await handleUpdateInvestmentOperation(db, auth, req, id, operationId, res);
+            return;
+          }
+          if (method === 'DELETE') {
+            await handleDeleteInvestmentOperation(db, auth, id, operationId, res);
+            return;
+          }
+        }
       }
     }
 

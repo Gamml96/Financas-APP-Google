@@ -1,0 +1,719 @@
+/**
+ * Modelo e cálculos puros do módulo de investimentos.
+ *
+ * - Renda variável (ações, FIIs, ETFs): posição calculada a partir das
+ *   operações de compra/venda pelo método do preço médio ponderado.
+ * - Fundos e renda fixa: acompanhamento por aportes/resgates (valor líquido
+ *   investido) + valor atual informado manualmente pelo usuário.
+ */
+
+import type { FixedIncomeConfig, FixedIncomeQuotaEstimate } from './fixedIncome';
+
+export type InvestmentType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_income';
+export type InvestmentOperationType = 'buy' | 'sell' | 'adjust';
+
+/**
+ * Modo do ajuste de posição:
+ * - `reconcile`: conferência. Corrige a quantidade para o que a corretora mostra
+ *   e mantém o preço médio (o custo acompanha a nova quantidade).
+ * - `initial`: posição inicial. Reancora quantidade e custo, e o preço médio passa
+ *   a ser `valor / quantidade` (usado para histórico antigo ou desdobramento).
+ */
+export type InvestmentAdjustMode = 'reconcile' | 'initial';
+
+export interface Investment {
+  id: string;
+  userId: string;
+  name: string;
+  ticker?: string;
+  type: InvestmentType;
+  /** Valor atual total (R$) para fundos e renda fixa — usado como fallback/override manual */
+  manualValue?: number;
+  manualValueAt?: any;
+  /** CNPJ da classe do fundo (14 dígitos, sem máscara) */
+  fundCnpj?: string;
+  /** ID da subclasse de cotas, quando o fundo tiver mais de uma */
+  fundSubclass?: string;
+  /** Configuração de rentabilidade da renda fixa (pré ou pós-fixada) */
+  fixedIncome?: FixedIncomeConfig;
+  notes?: string;
+  createdAt?: any;
+  updatedAt?: any;
+}
+
+export interface InvestmentOperation {
+  id: string;
+  userId: string;
+  investmentId: string;
+  type: InvestmentOperationType;
+  date: any;
+  /** Quantidade de unidades/cotas (fundos: cotas convertidas pela cota da data) */
+  quantity: number;
+  /** Preço por unidade/cota (fundos: valor da cota usado na conversão) */
+  unitPrice: number;
+  /** Valor total da operação em R$ */
+  amount: number;
+  /** Data-base da cota usada na conversão (fundos), YYYY-MM-DD */
+  quotaDate?: string;
+  /** Ajuste: 'reconcile' (conferência) ou 'initial' (posição inicial). Só em type='adjust' */
+  adjustMode?: InvestmentAdjustMode;
+  /** Ajuste: quanto a posição em R$ foi corrigida em relação à estimativa do app */
+  correctionValue?: number;
+  /** Ajuste: quantas unidades/cotas foram corrigidas */
+  correctionQuantity?: number;
+  createdAt?: any;
+}
+
+export const INVESTMENT_TYPE_ORDER: InvestmentType[] = ['stock', 'fii', 'etf', 'fund', 'fixed_income'];
+
+export const INVESTMENT_TYPE_INFO: Record<
+  InvestmentType,
+  {
+    label: string;
+    plural: string;
+    hasTicker: boolean;
+    usesQuotes: boolean;
+    buyLabel: string;
+    sellLabel: string;
+    chipClass: string;
+    barClass: string;
+  }
+> = {
+  stock: {
+    label: 'Ação',
+    plural: 'Ações',
+    hasTicker: true,
+    usesQuotes: true,
+    buyLabel: 'Comprar',
+    sellLabel: 'Vender',
+    chipClass: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300',
+    barClass: 'bg-indigo-500',
+  },
+  fii: {
+    label: 'FII',
+    plural: 'Fundos Imobiliários',
+    hasTicker: true,
+    usesQuotes: true,
+    buyLabel: 'Comprar',
+    sellLabel: 'Vender',
+    chipClass: 'bg-sky-50 text-sky-700 dark:bg-sky-900/30 dark:text-sky-300',
+    barClass: 'bg-sky-500',
+  },
+  etf: {
+    label: 'ETF',
+    plural: 'ETFs',
+    hasTicker: true,
+    usesQuotes: true,
+    buyLabel: 'Comprar',
+    sellLabel: 'Vender',
+    chipClass: 'bg-violet-50 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300',
+    barClass: 'bg-violet-500',
+  },
+  fund: {
+    label: 'Fundo',
+    plural: 'Fundos de Investimento',
+    hasTicker: false,
+    usesQuotes: false,
+    buyLabel: 'Aportar',
+    sellLabel: 'Resgatar',
+    chipClass: 'bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300',
+    barClass: 'bg-amber-500',
+  },
+  fixed_income: {
+    label: 'Renda Fixa',
+    plural: 'Renda Fixa',
+    hasTicker: false,
+    usesQuotes: false,
+    buyLabel: 'Aportar',
+    sellLabel: 'Resgatar',
+    chipClass: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300',
+    barClass: 'bg-emerald-500',
+  },
+};
+
+export function isTickerInvestment(type: InvestmentType): boolean {
+  return INVESTMENT_TYPE_INFO[type]?.usesQuotes ?? false;
+}
+
+/** Converte Timestamp do Firestore / Date / string em Date (sem quebrar). */
+export function toDate(value: any): Date {
+  if (!value) return new Date(0);
+  if (value instanceof Date) return value;
+  if (typeof value?.toDate === 'function') return value.toDate();
+  if (typeof value?.seconds === 'number') return new Date(value.seconds * 1000);
+  const parsed = new Date(value);
+  return isNaN(parsed.getTime()) ? new Date(0) : parsed;
+}
+
+/** Data local no formato YYYY-MM-DD (para input type="date"). */
+export function toIsoDate(value: any): string {
+  const d = toDate(value);
+  if (!d.getTime()) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** Converte YYYY-MM-DD em Date local (meio-dia evita virada de dia por fuso). */
+export function fromIsoDate(iso: string): Date {
+  const [y, m, d] = String(iso || '').split('-').map(Number);
+  if (!y || !m || !d) return new Date();
+  return new Date(y, m - 1, d, 12, 0, 0, 0);
+}
+
+export function todayIsoDate(): string {
+  return toIsoDate(new Date());
+}
+
+/** Lê número digitado em padrão brasileiro ("1.234,56") ou simples ("1234.56"). */
+export function parseDecimalInput(value: string | number | null | undefined): number {
+  if (typeof value === 'number') return value;
+  const cleaned = String(value ?? '')
+    .replace(/[R$\s]/g, '')
+    .trim();
+  if (!cleaned) return NaN;
+  if (cleaned.includes(',')) {
+    return Number(cleaned.replace(/\./g, '').replace(',', '.'));
+  }
+  return Number(cleaned);
+}
+
+export function formatQuantity(value: number): string {
+  if (!isFinite(value)) return '0';
+  return new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 8 }).format(value);
+}
+
+export function formatPercent(value: number): string {
+  if (!isFinite(value)) return '—';
+  const sign = value > 0 ? '+' : '';
+  return `${sign}${value.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+}
+
+export interface PositionAnchor {
+  /** Data do ajuste (YYYY-MM-DD) */
+  date: string;
+  /** Valor da posição informado na conferência (R$) */
+  value: number;
+  /** Quantidade/cotas informadas ou derivadas (0 quando o ajuste só corrigiu valor) */
+  quantity: number;
+  /** Modo do ajuste que originou esta âncora */
+  mode: InvestmentAdjustMode;
+}
+
+export interface InvestmentPosition {
+  /** Quantidade atual de unidades/cotas (renda variável e fundos por cota) */
+  quantity: number;
+  /** Preço médio ponderado por unidade/cota */
+  averagePrice: number;
+  /** Custo de aquisição da posição aberta ou valor líquido aportado */
+  invested: number;
+  /** Resultado já realizado em vendas/resgates */
+  realizedGain: number;
+  /** Operações ordenadas por data crescente */
+  operations: InvestmentOperation[];
+  /** true quando a posição de fundo foi calculada por cotas */
+  fundQuotaMode?: boolean;
+  /** Ajuste de posição mais recente que ainda vale (ignora ajustes de data futura) */
+  anchor?: PositionAnchor | null;
+}
+
+export function sortOperations(operations: InvestmentOperation[]): InvestmentOperation[] {
+  return [...operations].sort((a, b) => {
+    const dateDiff = toDate(a.date).getTime() - toDate(b.date).getTime();
+    if (dateDiff !== 0) return dateDiff;
+    return toDate(a.createdAt).getTime() - toDate(b.createdAt).getTime();
+  });
+}
+
+export function adjustModeOf(operation: InvestmentOperation): InvestmentAdjustMode {
+  return operation.adjustMode === 'initial' ? 'initial' : 'reconcile';
+}
+
+/**
+ * Ajuste de posição mais recente (até `throughIso`, inclusive). Retorna também o
+ * índice da operação para que os fluxos posteriores sejam aplicados normalmente.
+ */
+export function findLatestAnchor(
+  sortedOperations: InvestmentOperation[],
+  throughIso?: string | null
+): { operation: InvestmentOperation; index: number; anchor: PositionAnchor } | null {
+  let found: { operation: InvestmentOperation; index: number; anchor: PositionAnchor } | null = null;
+  sortedOperations.forEach((operation, index) => {
+    if (operation.type !== 'adjust') return;
+    const date = toIsoDate(operation.date);
+    if (!date) return;
+    if (throughIso && date > throughIso) return;
+    found = {
+      operation,
+      index,
+      anchor: {
+        date,
+        value: Math.max(0, Number(operation.amount) || 0),
+        quantity: Math.max(0, Number(operation.quantity) || 0),
+        mode: adjustModeOf(operation),
+      },
+    };
+  });
+  return found;
+}
+
+/** Ajustes acumulam quanto o app precisou corrigir a posição do usuário. */
+export function sumAdjustCorrections(operations: InvestmentOperation[]): {
+  value: number;
+  quantity: number;
+  count: number;
+} {
+  let value = 0;
+  let quantity = 0;
+  let count = 0;
+  for (const op of operations) {
+    if (op.type !== 'adjust') continue;
+    count++;
+    value += Number(op.correctionValue) || 0;
+    quantity += Number(op.correctionQuantity) || 0;
+  }
+  return { value, quantity, count };
+}
+
+/** Aplica um ajuste de posição ao estado (quantidade/custo/preço médio). */
+function applyAdjust(state: {
+  quantity: number;
+  totalCost: number;
+  averagePrice: number;
+}, operation: InvestmentOperation): void {
+  const mode = adjustModeOf(operation);
+  const opQuantity = Math.max(0, Number(operation.quantity) || 0);
+  const opAmount = Math.max(0, Number(operation.amount) || 0);
+  const opUnitPrice = Math.max(0, Number(operation.unitPrice) || 0);
+
+  if (mode === 'initial') {
+    state.quantity = opQuantity;
+    state.totalCost = opAmount;
+    state.averagePrice = opQuantity > 0 ? opAmount / opQuantity : 0;
+    return;
+  }
+
+  // Conferência: mantém o preço médio e ajusta a quantidade para o que a
+  // corretora mostra. Sem preço médio ainda, usa o preço unitário do ajuste.
+  if (state.averagePrice <= 0 && opUnitPrice > 0) state.averagePrice = opUnitPrice;
+  if (opQuantity > 0) state.quantity = opQuantity;
+  state.totalCost = state.quantity * state.averagePrice;
+}
+
+/**
+ * Preço médio ponderado:
+ * - Compra: soma o custo e recalcula a média (custo total / quantidade total).
+ * - Venda: baixa a quantidade vendida mantendo o preço médio e apura o
+ *   resultado realizado = (preço da venda - preço médio) × quantidade vendida.
+ */
+export function computePosition(asset: Investment, operations: InvestmentOperation[]): InvestmentPosition {
+  const sorted = sortOperations(operations);
+
+  // Fundo com operações convertidas em cotas: mesma lógica do preço médio,
+  // mas o custo é o valor em R$ aportado e a quantidade são as cotas.
+  const nonAdjust = sorted.filter((op) => op.type !== 'adjust');
+  const allOpsHaveQuotas =
+    nonAdjust.length > 0 &&
+    nonAdjust.every((op) => Number(op.quantity) > 0 && Number(op.unitPrice) > 0);
+
+  if (asset.type === 'fund' && allOpsHaveQuotas) {
+    let quantity = 0;
+    let totalCost = 0;
+    let averageCost = 0;
+    let realizedGain = 0;
+
+    for (const op of sorted) {
+      const opQuantity = Math.max(0, Number(op.quantity) || 0);
+      const amount = Math.abs(Number(op.amount) || 0);
+      const opUnitPrice = Math.max(0, Number(op.unitPrice) || 0);
+
+      if (op.type === 'adjust') {
+        const state = { quantity, totalCost, averagePrice: averageCost };
+        applyAdjust(state, op);
+        quantity = state.quantity;
+        totalCost = state.totalCost;
+        averageCost = state.averagePrice;
+        continue;
+      }
+
+      if (op.type === 'sell') {
+        const soldQuantity = Math.min(opQuantity, quantity);
+        const proceeds = opQuantity > 0 ? amount * (soldQuantity / opQuantity) : 0;
+        realizedGain += proceeds - soldQuantity * averageCost;
+        quantity -= soldQuantity;
+        if (quantity <= 1e-9) {
+          quantity = 0;
+          totalCost = 0;
+          averageCost = 0;
+        } else {
+          totalCost = quantity * averageCost;
+        }
+      } else {
+        totalCost += amount > 0 ? amount : opQuantity * opUnitPrice;
+        quantity += opQuantity;
+        averageCost = quantity > 0 ? totalCost / quantity : 0;
+      }
+    }
+
+    return {
+      quantity,
+      averagePrice: averageCost,
+      invested: totalCost,
+      realizedGain,
+      operations: sorted,
+      fundQuotaMode: true,
+      anchor: findLatestAnchor(sorted)?.anchor ?? null,
+    };
+  }
+
+  if (!isTickerInvestment(asset.type)) {
+    let invested = 0;
+    for (const op of sorted) {
+      if (op.type === 'adjust') {
+        invested = Math.max(0, Number(op.amount) || 0);
+        continue;
+      }
+      const amount = Math.abs(Number(op.amount) || 0);
+      invested += op.type === 'sell' ? -amount : amount;
+    }
+    return {
+      quantity: 0,
+      averagePrice: 0,
+      invested,
+      realizedGain: 0,
+      operations: sorted,
+      fundQuotaMode: false,
+      anchor: findLatestAnchor(sorted)?.anchor ?? null,
+    };
+  }
+
+  let quantity = 0;
+  let totalCost = 0;
+  let averagePrice = 0;
+  let realizedGain = 0;
+
+  for (const op of sorted) {
+    const opQuantity = Math.max(0, Number(op.quantity) || 0);
+    const opPrice = Math.max(0, Number(op.unitPrice) || 0);
+
+    if (op.type === 'adjust') {
+      const state = { quantity, totalCost, averagePrice };
+      applyAdjust(state, op);
+      quantity = state.quantity;
+      totalCost = state.totalCost;
+      averagePrice = state.averagePrice;
+      continue;
+    }
+
+    const opAmount = opQuantity * opPrice;
+
+    if (op.type === 'sell') {
+      const soldQuantity = Math.min(opQuantity, quantity);
+      realizedGain += (opPrice - averagePrice) * soldQuantity;
+      quantity -= soldQuantity;
+      if (quantity <= 1e-9) {
+        quantity = 0;
+        totalCost = 0;
+        averagePrice = 0;
+      } else {
+        totalCost = quantity * averagePrice;
+      }
+    } else {
+      totalCost += opAmount;
+      quantity += opQuantity;
+      averagePrice = quantity > 0 ? totalCost / quantity : 0;
+    }
+  }
+
+  return {
+    quantity,
+    averagePrice,
+    invested: totalCost,
+    realizedGain,
+    operations: sorted,
+    anchor: findLatestAnchor(sorted)?.anchor ?? null,
+  };
+}
+
+export type AssetValueSource = 'market' | 'fund_quota' | 'fixed_estimate' | 'manual' | 'invested';
+
+export interface AssetMetrics {
+  position: InvestmentPosition;
+  quantity: number;
+  averagePrice: number;
+  /** Preço de mercado (ou último preço/cota disponível) por unidade */
+  currentPrice: number;
+  /** true quando existe cotação de mercado ou cota de fundo válida */
+  hasMarketPrice: boolean;
+  invested: number;
+  currentValue: number;
+  pnl: number;
+  pnlPct: number;
+  realizedGain: number;
+  /** Valor atual informado manualmente (fundo sem cota / renda fixa) */
+  manualValue: number | null;
+  /** Origem do valor atual exibido */
+  valueSource: AssetValueSource;
+  /** Estimativa automática de renda fixa (antes de override manual) */
+  estimatedValue: number | null;
+  /** Data-base da cota do fundo (YYYY-MM-DD) */
+  referenceDate: string | null;
+  /** Cotas calculadas de renda fixa (cota virtual base R$ 1,00) */
+  fixedIncomeQuotas?: FixedIncomeQuotaEstimate | null;
+  /** Ajuste de posição mais recente que vale hoje */
+  lastAdjust: AdjustInfo | null;
+  /** Total já corrigido por ajustes de posição (R$ e unidades/cotas) */
+  adjustCorrections: { value: number; quantity: number; count: number };
+}
+
+/** Descrição do último ajuste de posição que vale hoje. */
+export interface AdjustInfo extends PositionAnchor {
+  correctionValue: number;
+  correctionQuantity: number;
+}
+
+export function buildAdjustInfo(position: InvestmentPosition): AdjustInfo | null {
+  if (!position.anchor) return null;
+  const adjustOps = position.operations.filter((op) => op.type === 'adjust');
+  const lastOp = adjustOps[adjustOps.length - 1];
+  return {
+    ...position.anchor,
+    correctionValue: Number(lastOp?.correctionValue) || 0,
+    correctionQuantity: Number(lastOp?.correctionQuantity) || 0,
+  };
+}
+
+export interface AssetMetricsOptions {
+  /** Cota mais recente do fundo (CVM) */
+  fundQuota?: { quota: number; date?: string | null } | null;
+  /** Estimativa automática de renda fixa */
+  fixedIncomeEstimate?: number | null;
+  /** Cotas calculadas de renda fixa */
+  fixedIncomeQuotas?: FixedIncomeQuotaEstimate | null;
+}
+
+function readManualValue(asset: Investment): number | null {
+  return typeof asset.manualValue === 'number' && isFinite(asset.manualValue) && asset.manualValue >= 0
+    ? asset.manualValue
+    : null;
+}
+
+export function computeAssetMetrics(
+  asset: Investment,
+  operations: InvestmentOperation[],
+  marketPrice?: number | null,
+  options: AssetMetricsOptions = {}
+): AssetMetrics {
+  const position = computePosition(asset, operations);
+  const lastAdjust = buildAdjustInfo(position);
+  const adjustCorrections = sumAdjustCorrections(position.operations);
+
+  if (isTickerInvestment(asset.type)) {
+    const validMarket =
+      typeof marketPrice === 'number' && isFinite(marketPrice) && marketPrice > 0 ? marketPrice : null;
+    const currentPrice = validMarket ?? position.averagePrice;
+    const currentValue = position.quantity * currentPrice;
+    const pnl = currentValue - position.invested;
+    const pnlPct = position.invested > 0 ? (pnl / position.invested) * 100 : 0;
+    return {
+      position,
+      quantity: position.quantity,
+      averagePrice: position.averagePrice,
+      currentPrice,
+      hasMarketPrice: validMarket !== null,
+      invested: position.invested,
+      currentValue,
+      pnl,
+      pnlPct,
+      realizedGain: position.realizedGain,
+      manualValue: null,
+      valueSource: 'market',
+      estimatedValue: null,
+      referenceDate: null,
+      fixedIncomeQuotas: null,
+      lastAdjust,
+      adjustCorrections,
+    };
+  }
+
+  if (asset.type === 'fund') {
+    const manual = readManualValue(asset);
+    const quotaCandidate = options.fundQuota;
+    const validQuota =
+      quotaCandidate &&
+      typeof quotaCandidate.quota === 'number' &&
+      isFinite(quotaCandidate.quota) &&
+      quotaCandidate.quota > 0
+        ? quotaCandidate
+        : null;
+
+    if (position.fundQuotaMode) {
+      if (validQuota) {
+        const currentValue = position.quantity * validQuota.quota;
+        const pnl = currentValue - position.invested;
+        const pnlPct = position.invested > 0 ? (pnl / position.invested) * 100 : 0;
+        return {
+          position,
+          quantity: position.quantity,
+          averagePrice: position.averagePrice,
+          currentPrice: validQuota.quota,
+          hasMarketPrice: true,
+          invested: position.invested,
+          currentValue,
+          pnl,
+          pnlPct,
+          realizedGain: position.realizedGain,
+          manualValue: null,
+          valueSource: 'fund_quota',
+          estimatedValue: null,
+          referenceDate: validQuota.date || null,
+          fixedIncomeQuotas: null,
+          lastAdjust,
+          adjustCorrections,
+        };
+      }
+      const currentValue = manual ?? Math.max(0, position.invested);
+      const pnl = currentValue - position.invested;
+      const pnlPct = position.invested > 0 ? (pnl / position.invested) * 100 : 0;
+      return {
+        position,
+        quantity: position.quantity,
+        averagePrice: position.averagePrice,
+        currentPrice: 0,
+        hasMarketPrice: false,
+        invested: position.invested,
+        currentValue,
+        pnl,
+        pnlPct,
+        realizedGain: position.realizedGain,
+        manualValue: manual,
+        valueSource: manual !== null ? 'manual' : 'invested',
+        estimatedValue: null,
+        referenceDate: null,
+        fixedIncomeQuotas: null,
+        lastAdjust,
+        adjustCorrections,
+      };
+    }
+
+    // Fundo legado (operações sem cotas) ou sem operações: valor manual / aportes
+    const currentValue = manual ?? Math.max(0, position.invested);
+    const pnl = currentValue - position.invested;
+    const pnlPct = position.invested > 0 ? (pnl / position.invested) * 100 : 0;
+    return {
+      position,
+      quantity: 0,
+      averagePrice: 0,
+      currentPrice: 0,
+      hasMarketPrice: false,
+      invested: position.invested,
+      currentValue,
+      pnl,
+      pnlPct,
+      realizedGain: 0,
+      manualValue: manual,
+      valueSource: manual !== null ? 'manual' : 'invested',
+      estimatedValue: null,
+      referenceDate: null,
+      fixedIncomeQuotas: null,
+      lastAdjust,
+      adjustCorrections,
+    };
+  }
+
+  // Renda fixa: estimativa automática (quando configurada) ou valor manual
+  const manual = readManualValue(asset);
+  const estimateRaw = options.fixedIncomeEstimate;
+  const estimate =
+    typeof estimateRaw === 'number' && isFinite(estimateRaw) && estimateRaw >= 0 ? estimateRaw : null;
+  const quotaRaw = options.fixedIncomeQuotas;
+  const fixedIncomeQuotas =
+    quotaRaw &&
+    Number.isFinite(quotaRaw.quantity) &&
+    quotaRaw.quantity >= 0 &&
+    Number.isFinite(quotaRaw.currentQuota) &&
+    quotaRaw.currentQuota > 0
+      ? quotaRaw
+      : null;
+  const investedBase = Math.max(0, position.invested);
+  const currentValue = manual ?? estimate ?? investedBase;
+  const pnl = currentValue - investedBase;
+  const pnlPct = investedBase > 0 ? (pnl / investedBase) * 100 : 0;
+  return {
+    position,
+    quantity: fixedIncomeQuotas ? fixedIncomeQuotas.quantity : 0,
+    averagePrice:
+      fixedIncomeQuotas && fixedIncomeQuotas.quantity > 0
+        ? investedBase / fixedIncomeQuotas.quantity
+        : 0,
+    currentPrice: fixedIncomeQuotas ? fixedIncomeQuotas.currentQuota : 0,
+    hasMarketPrice: false,
+    invested: investedBase,
+    currentValue,
+    pnl,
+    pnlPct,
+    realizedGain: 0,
+    manualValue: manual,
+    valueSource: manual !== null ? 'manual' : estimate !== null ? 'fixed_estimate' : 'invested',
+    estimatedValue: estimate,
+    referenceDate: null,
+    fixedIncomeQuotas,
+    lastAdjust,
+    adjustCorrections,
+  };
+}
+
+export interface PortfolioSummary {
+  invested: number;
+  currentValue: number;
+  pnl: number;
+  pnlPct: number;
+  byType: Array<{
+    type: InvestmentType;
+    invested: number;
+    currentValue: number;
+    pnl: number;
+    pnlPct: number;
+    share: number;
+  }>;
+}
+
+export function summarizePortfolio(
+  assets: Investment[],
+  metricsByAsset: Map<string, AssetMetrics>
+): PortfolioSummary {
+  let invested = 0;
+  let currentValue = 0;
+  const byTypeTotals = new Map<InvestmentType, { invested: number; currentValue: number }>();
+
+  for (const asset of assets) {
+    const metrics = metricsByAsset.get(asset.id);
+    if (!metrics) continue;
+    invested += metrics.invested;
+    currentValue += metrics.currentValue;
+    const entry = byTypeTotals.get(asset.type) || { invested: 0, currentValue: 0 };
+    entry.invested += metrics.invested;
+    entry.currentValue += metrics.currentValue;
+    byTypeTotals.set(asset.type, entry);
+  }
+
+  const pnl = currentValue - invested;
+  const pnlPct = invested > 0 ? (pnl / invested) * 100 : 0;
+
+  const byType = INVESTMENT_TYPE_ORDER.map((type) => {
+    const entry = byTypeTotals.get(type);
+    if (!entry) return null;
+    const typePnl = entry.currentValue - entry.invested;
+    return {
+      type,
+      invested: entry.invested,
+      currentValue: entry.currentValue,
+      pnl: typePnl,
+      pnlPct: entry.invested > 0 ? (typePnl / entry.invested) * 100 : 0,
+      share: currentValue > 0 ? (entry.currentValue / currentValue) * 100 : 0,
+    };
+  }).filter(Boolean) as PortfolioSummary['byType'];
+
+  return { invested, currentValue, pnl, pnlPct, byType };
+}
