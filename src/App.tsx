@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, Component, useRef } from 'react';
+import React, { useState, useEffect, useMemo, Component, useRef, Suspense } from 'react';
 import { normalizeDescription, suggestCategory } from './services/categorySuggestion';
 import { calculateDueDate } from './services/dueDate';
 import {
@@ -188,18 +188,27 @@ import {
 import { format, startOfMonth, endOfMonth, subMonths, isWithinInterval, parseISO, addMonths, setDate, startOfDay, endOfDay, addDays, addWeeks, addYears, subDays, isAfter, eachDayOfInterval, isSameDay, isBefore, isToday, isYesterday } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { motion, AnimatePresence } from 'motion/react';
-import Papa from 'papaparse';
-import * as XLSX from 'xlsx';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
-import FaturaImportModal from './components/FaturaImportModal';
-import InvestmentsView from './components/InvestmentsView';
+import { parseSpreadsheet, downloadSpreadsheetTemplate } from './services/spreadsheet';
 import { useBodyScrollLock } from './hooks/useBodyScrollLock';
 import { useSheetDrag } from './hooks/useSheetDrag';
 import { useIsMobile } from './hooks/useIsMobile';
 import { hashGroupId, filterDuplicates, transactionKey } from './services/faturaDedup';
 import { buildFaturaSchedule } from './services/faturaSchedule';
+
+// Telas pesadas fora do bundle inicial: só baixam quando abertas.
+const FaturaImportModal = React.lazy(() => import('./components/FaturaImportModal'));
+const InvestmentsView = React.lazy(() => import('./components/InvestmentsView'));
+
+function LazyFallback() {
+  return (
+    <div className="flex items-center justify-center py-16">
+      <Loader2 className="w-8 h-8 animate-spin text-indigo-600 dark:text-indigo-400" />
+    </div>
+  );
+}
 
 // Utility for Tailwind classes
 function cn(...inputs: ClassValue[]) {
@@ -3076,11 +3085,13 @@ function AppContent() {
         </div>
       </>
     ) : activeView === 'investments' ? (
-      <InvestmentsView
-        userId={user.uid}
-        formatCurrency={formatCurrency}
-        isPrivateMode={isPrivateMode}
-      />
+      <Suspense fallback={<LazyFallback />}>
+        <InvestmentsView
+          userId={user.uid}
+          formatCurrency={formatCurrency}
+          isPrivateMode={isPrivateMode}
+        />
+      </Suspense>
     ) : (
       <div className="space-y-6">
         {/* Sub-tabs for Credit vs Debit Auditor */}
@@ -3405,6 +3416,7 @@ function AppContent() {
                   </button>
                 </div>
                 
+                <Suspense fallback={<LazyFallback />}>
                 <FaturaImportModal
                   accounts={accounts}
                   categories={faturaCategories}
@@ -3414,6 +3426,7 @@ function AppContent() {
                   onClose={() => setShowFaturaModal(false)}
                   onImport={handleImportFatura}
                 />
+                </Suspense>
               </div>
             </motion.div>
           </div>
@@ -6989,7 +7002,7 @@ function ImportModal({ accounts, categories, onImport, onCancel }: {
   const [isProcessing, setIsProcessing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const downloadTemplate = () => {
+  const downloadTemplate = async () => {
     const templateData = [
       {
         data: format(new Date(), 'yyyy-MM-dd'),
@@ -7009,10 +7022,7 @@ function ImportModal({ accounts, categories, onImport, onCancel }: {
       }
     ];
 
-    const worksheet = XLSX.utils.json_to_sheet(templateData);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Template");
-    XLSX.writeFile(workbook, "modelo_importacao_financeira.xlsx");
+    await downloadSpreadsheetTemplate(templateData, "modelo_importacao_financeira.xlsx");
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -7028,10 +7038,11 @@ function ImportModal({ accounts, categories, onImport, onCancel }: {
     setError(null);
     const reader = new FileReader();
 
-    reader.onload = (e) => {
+    reader.onload = async (e) => {
       try {
         const data = e.target?.result;
         if (file.name.endsWith('.csv')) {
+          const Papa = (await import('papaparse')).default;
           Papa.parse(data as string, {
             header: true,
             skipEmptyLines: true,
@@ -7045,10 +7056,7 @@ function ImportModal({ accounts, categories, onImport, onCancel }: {
             }
           });
         } else {
-          const workbook = XLSX.read(data, { type: 'array', cellDates: true });
-          const sheetName = workbook.SheetNames[0];
-          const worksheet = workbook.Sheets[sheetName];
-          const jsonData = XLSX.utils.sheet_to_json(worksheet, { defval: "" });
+          const jsonData = await parseSpreadsheet(data as ArrayBuffer);
           setPreview(jsonData);
           setIsProcessing(false);
         }
