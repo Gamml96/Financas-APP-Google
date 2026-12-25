@@ -85,7 +85,10 @@ Authorization: Bearer vidi_<keyId>_<secret>
 | `transactions:delete` | Excluir lançamentos (inclusive parcelas futuras de um grupo) |
 | `transactions:read` | Consultar lançamentos |
 | `accounts:read` | Listar contas (necessário para descobrir o `accountId`) |
+| `accounts:write` / `accounts:update` / `accounts:delete` | Criar / editar / excluir contas (excluir só sem lançamentos) |
 | `categories:read` | Listar categorias válidas |
+| `categories:write` / `categories:update` / `categories:delete` | Criar / editar / excluir categorias (excluir só sem lançamentos) |
+| `investments:read` / `investments:write` / `investments:update` / `investments:delete` | Consultar e gerenciar investimentos e operações |
 
 Ao criar a chave, o padrão é `transactions:write` + `accounts:read` + `categories:read`. Os escopos `transactions:update` e `transactions:delete` são **opcionais** e precisam ser marcados à parte: uma chave de bot criada só para lançar não consegue alterar nem apagar o histórico. É possível ter até **10 chaves ativas** por usuário.
 
@@ -97,7 +100,16 @@ Ao criar a chave, o padrão é `transactions:write` + `accounts:read` + `categor
 | `GET` | `/` | público (índice com as rotas) |
 | `GET` | `/me` | autenticado |
 | `GET` | `/accounts` | `accounts:read` |
+| `POST` | `/accounts` | `accounts:write` |
+| `GET` | `/accounts/:id` | `accounts:read` |
+| `PATCH` | `/accounts/:id` | `accounts:update` |
+| `DELETE` | `/accounts/:id` | `accounts:delete` |
 | `GET` | `/categories` | `categories:read` |
+| `POST` | `/categories` | `categories:write` |
+| `GET` | `/categories/:id` | `categories:read` |
+| `PATCH` | `/categories/:id` | `categories:update` |
+| `DELETE` | `/categories/:id` | `categories:delete` |
+| `GET` | `/summary?month=YYYY-MM` | `transactions:read` |
 | `POST` | `/transactions` | `transactions:write` |
 | `GET` | `/transactions` | `transactions:read` |
 | `GET` | `/transactions/:id` | `transactions:read` |
@@ -130,7 +142,8 @@ Campos aceitos:
 | `amount` | number | **Obrigatório**, maior que zero (parcela, não o total) |
 | `accountId` | string | **Obrigatório**, precisa pertencer ao dono da chave |
 | `type` | string | `expense` (padrão) ou `income` |
-| `category` | string | Padrão `Outros` |
+| `category` | string | Padrão `Outros`; precisa existir (customizada ou padrão) e ser do tipo do lançamento, senão `400 invalid-category`. A comparação ignora acento/caixa e grava o nome cadastrado |
+| `allowNewCategory` | boolean | `true` pula a validação de categoria (fluxo de categoria ainda não criada) |
 | `description` | string | Padrão igual à categoria; máx. 200 caracteres |
 | `paymentType` | string | `credit` ou `debit`; padrão `credit` em conta de crédito/híbrida, senão `debit` |
 | `date` | string | `YYYY-MM-DD` no fuso `America/Sao_Paulo`; padrão hoje |
@@ -272,7 +285,8 @@ curl "https://financas-app-google.vercel.app/api/v1/transactions?limit=20&from=2
 |---|---|
 | `limit` | 1 a 200 (padrão 50) |
 | `cursor` | Valor de `nextCursor` da página anterior |
-| `from` / `to` | `YYYY-MM-DD`, inclusivos, no fuso de São Paulo |
+| `from` / `to` | `YYYY-MM-DD`, inclusivos, no fuso de São Paulo (data do lançamento) |
+| `dueFrom` / `dueTo` | `YYYY-MM-DD`, inclusivos (data de **vencimento**) |
 | `accountId` | Filtra por conta |
 | `type` | `expense` ou `income` |
 
@@ -281,6 +295,21 @@ Resposta:
 ```json
 { "ok": true, "transactions": [], "nextCursor": "eyJtcyI6...", "hasMore": true }
 ```
+
+### Resumo mensal
+
+```bash
+curl "https://financas-app-google.vercel.app/api/v1/summary?month=2026-11" \
+  -H "Authorization: Bearer <redacted>"
+```
+
+`month` é `YYYY-MM` (padrão: mês atual em São Paulo). A resposta traz `totals` (receitas, despesas, saldo e contagem **pela data do lançamento**), `byCategory`, `byAccount` e `due` — os **vencimentos** do mês (fatura de crédito lançada no mês anterior entra em `due`), também com `byAccount`. Escopo: `transactions:read`.
+
+### Contas e categorias (CRUD)
+
+- **Contas**: `POST /accounts` com `name` (obrigatório), `type` (`checking` padrão, `savings`, `credit`, `hybrid`), `color`, `closingDay`/`dueDay` (1–31; padrão 5/15 em crédito/híbrida), `initialBalance`, `isFavorite`, `favoritePaymentType`. Nome duplicado responde `409 duplicate-account`. `PATCH` edita os mesmos campos (trocar o `type` de conta com lançamentos responde `409 account-in-use`). `DELETE` só exclui conta **sem lançamentos** (senão `409 account-in-use`) — nunca apaga lançamentos em cascata.
+- **Categorias**: `POST /categories` com `name` (obrigatório), `type` (`expense` padrão, `income`, `both`), `color`, `icon`, `parentId` (subcategoria de um nível). Nome duplicado — inclusive contra as categorias padrão — responde `409 duplicate-category`. `PATCH` renomeia propagando o novo nome para os lançamentos (`renamedTransactions` na resposta). `DELETE` só exclui categoria **sem lançamentos** (senão `409 category-in-use`); subcategorias perdem o pai. Categorias padrão não têm `id` e não são editáveis/excluíveis.
+- Os escopos de escrita são novos: uma chave antiga não ganha acesso a essas rotas — recrie a chave em Ajustes marcando os escopos desejados.
 
 ### Limites e erros
 
@@ -297,11 +326,11 @@ Erros seguem o formato:
 
 | HTTP | Códigos comuns |
 |---|---|
-| `400` | `invalid-request`, `invalid-json`, `invalid-account` |
+| `400` | `invalid-request`, `invalid-json`, `invalid-account`, `invalid-category` |
 | `401` | `missing-credentials`, `invalid-key`, `invalid-token` |
 | `403` | `insufficient-scope`, `forbidden`, `session-required` |
 | `404` | `not-found` |
-| `409` | `idempotency-in-progress`, `key-limit-reached` |
+| `409` | `idempotency-in-progress`, `key-limit-reached`, `duplicate-account`, `duplicate-category`, `account-in-use`, `category-in-use` |
 | `413` | `payload-too-large` |
 | `429` | `rate-limited` |
 | `500`/`503` | `server-misconfigured`, `auth-unavailable`, `internal-error` |

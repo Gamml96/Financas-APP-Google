@@ -19,7 +19,13 @@ export const API_SCOPES = [
   { id: 'investments:update', label: 'Editar investimentos e operações', description: 'Permite alterar dados do investimento, valor manual e lançamentos.' },
   { id: 'investments:delete', label: 'Excluir investimentos e operações', description: 'Permite apagar operações e investimentos (com todo o histórico).' },
   { id: 'accounts:read', label: 'Ler contas', description: 'Necessário para descobrir o accountId.' },
+  { id: 'accounts:write', label: 'Criar contas', description: 'Permite cadastrar novas contas/cartões.' },
+  { id: 'accounts:update', label: 'Editar contas', description: 'Permite alterar nome, cor, fechamento e vencimento das contas.' },
+  { id: 'accounts:delete', label: 'Excluir contas', description: 'Permite apagar contas sem lançamentos.' },
   { id: 'categories:read', label: 'Ler categorias', description: 'Permite escolher uma categoria válida.' },
+  { id: 'categories:write', label: 'Criar categorias', description: 'Permite cadastrar novas categorias.' },
+  { id: 'categories:update', label: 'Editar categorias', description: 'Permite alterar e renomear categorias (renomear atualiza os lançamentos).' },
+  { id: 'categories:delete', label: 'Excluir categorias', description: 'Permite apagar categorias sem lançamentos.' },
 ] as const;
 
 export const DEFAULT_API_SCOPES = [

@@ -71,6 +71,15 @@ import {
   type InvestmentType,
   type PortfolioSummary,
 } from './_lib/investments.js';
+import {
+  hasDuplicateName,
+  parseMonthInput,
+  summarizeMonth,
+  validateAccountInput,
+  validateCategory,
+  validateCategoryInput,
+  type KnownCategory,
+} from './_lib/apiV11.js';
 
 export const config = { maxDuration: 45 };
 
@@ -96,7 +105,13 @@ const ALL_SCOPES = [
   'investments:update',
   'investments:delete',
   'accounts:read',
+  'accounts:write',
+  'accounts:update',
+  'accounts:delete',
   'categories:read',
+  'categories:write',
+  'categories:update',
+  'categories:delete',
 ] as const;
 
 type Scope = (typeof ALL_SCOPES)[number];
@@ -666,6 +681,22 @@ function serializeAccount(id: string, data: Record<string, any>) {
     closingDay: data.closingDay ?? null,
     dueDay: data.dueDay ?? null,
     isCredit: data.type === 'credit' || data.type === 'hybrid',
+    balance: Number(data.balance) || 0,
+    initialBalance: Number(data.initialBalance) || 0,
+    isFavorite: data.isFavorite === true,
+    favoritePaymentType: data.favoritePaymentType ?? null,
+  };
+}
+
+function serializeCategory(id: string | null, data: Record<string, any>) {
+  return {
+    id,
+    name: String(data.name || ''),
+    type: data.type || 'expense',
+    color: data.color || null,
+    icon: data.icon || null,
+    parentId: data.parentId ?? null,
+    source: id ? ('custom' as const) : ('default' as const),
   };
 }
 
@@ -683,8 +714,17 @@ function handleIndex(res: VercelResponse): void {
         'GET  /api/v1/health',
         'GET  /api/v1/me',
         'GET  /api/v1/accounts',
+        'POST /api/v1/accounts',
+        'GET  /api/v1/accounts/:id',
+        'PATCH /api/v1/accounts/:id',
+        'DELETE /api/v1/accounts/:id',
         'GET  /api/v1/categories',
-        'GET  /api/v1/transactions?limit=50&cursor=...&from=YYYY-MM-DD&to=YYYY-MM-DD&accountId=...&type=expense',
+        'POST /api/v1/categories',
+        'GET  /api/v1/categories/:id',
+        'PATCH /api/v1/categories/:id',
+        'DELETE /api/v1/categories/:id',
+        'GET  /api/v1/summary?month=YYYY-MM',
+        'GET  /api/v1/transactions?limit=50&cursor=...&from=YYYY-MM-DD&to=YYYY-MM-DD&dueFrom=YYYY-MM-DD&dueTo=YYYY-MM-DD&accountId=...&type=expense',
         'POST /api/v1/transactions',
         'GET  /api/v1/transactions/:id',
         'PATCH /api/v1/transactions/:id?scope=single|future',
@@ -743,42 +783,476 @@ async function handleMe(db: Firestore, auth: AuthInfo, res: VercelResponse): Pro
   ok(res, 200, body);
 }
 
+async function loadAccounts(db: Firestore, uid: string) {
+  const snap = await db.collection('accounts').where('userId', '==', uid).get();
+  return snap.docs.map((doc) => ({ id: doc.id, ref: doc.ref, data: doc.data() }));
+}
+
+async function loadCustomCategories(db: Firestore, uid: string) {
+  const snap = await db.collection('categories').where('userId', '==', uid).get();
+  return snap.docs.map((doc) => ({ id: doc.id, ref: doc.ref, data: doc.data() }));
+}
+
+/** Categorias conhecidas: customizadas + padrões não sobrescritos. */
+async function loadKnownCategories(
+  db: Firestore,
+  uid: string
+): Promise<{ custom: Awaited<ReturnType<typeof loadCustomCategories>>; known: KnownCategory[] }> {
+  const custom = await loadCustomCategories(db, uid);
+  const seen = new Set(custom.map((c) => String(c.data.name || '')));
+  const known: KnownCategory[] = [
+    ...DEFAULT_CATEGORIES.filter((c) => !seen.has(c.name)),
+    ...custom.map((c) => ({
+      name: String(c.data.name || ''),
+      type: (c.data.type || 'expense') as KnownCategory['type'],
+    })),
+  ];
+  return { custom, known };
+}
+
 async function handleAccounts(db: Firestore, auth: AuthInfo, res: VercelResponse): Promise<void> {
   requireScope(auth, 'accounts:read');
-  const snap = await db.collection('accounts').where('userId', '==', auth.uid).get();
-  const accounts = snap.docs
-    .map((doc) => serializeAccount(doc.id, doc.data()))
+  const accounts = (await loadAccounts(db, auth.uid))
+    .map((acc) => serializeAccount(acc.id, acc.data))
     .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
   ok(res, 200, { accounts });
 }
 
+async function loadOwnedAccount(db: Firestore, auth: AuthInfo, id: string) {
+  const snap = await db.collection('accounts').doc(id).get();
+  if (!snap.exists) throw new ApiError(404, 'not-found', 'Conta não encontrada.');
+  const data = snap.data() || {};
+  if (data.userId !== auth.uid) throw new ApiError(404, 'not-found', 'Conta não encontrada.');
+  return { ref: snap.ref, data };
+}
+
+async function unsetOtherFavorites(
+  db: Firestore,
+  uid: string,
+  exceptId: string | null
+): Promise<void> {
+  const accounts = await loadAccounts(db, uid);
+  const others = accounts.filter(
+    (acc) => acc.id !== exceptId && acc.data.isFavorite === true
+  );
+  if (others.length === 0) return;
+  const batch = db.batch();
+  for (const acc of others) batch.update(acc.ref, { isFavorite: false });
+  await batch.commit();
+}
+
+async function countTransactionsWhere(
+  db: Firestore,
+  uid: string,
+  field: 'accountId' | 'category',
+  value: string
+): Promise<number> {
+  const snap = await db
+    .collection('transactions')
+    .where('userId', '==', uid)
+    .where(field, '==', value)
+    .count()
+    .get();
+  return snap.data().count;
+}
+
+async function handleCreateAccount(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'accounts:write');
+  const parsed = validateAccountInput(readBody(req), false);
+  if (parsed.ok === false) throw new ApiError(400, 'invalid-request', parsed.message);
+  const input = parsed.value;
+
+  const existing = await loadAccounts(db, auth.uid);
+  if (hasDuplicateName(input.name as string, existing.map((a) => String(a.data.name || '')))) {
+    throw new ApiError(409, 'duplicate-account', `Já existe uma conta chamada "${input.name}".`);
+  }
+
+  const isCredit = input.type === 'credit' || input.type === 'hybrid';
+  const initialBalance = input.initialBalance ?? 0;
+  const payload: Record<string, any> = {
+    userId: auth.uid,
+    name: input.name,
+    type: input.type,
+    color: input.color || '#6366f1',
+    balance: initialBalance,
+    initialBalance,
+    initialBalanceDate: Timestamp.now(),
+    isFavorite: input.isFavorite === true,
+    createdAt: Timestamp.now(),
+    source: 'api',
+  };
+  if (isCredit) {
+    // Mesmos padrões do formulário do app.
+    payload.closingDay = input.closingDay ?? 5;
+    payload.dueDay = input.dueDay ?? 15;
+  } else {
+    if (input.closingDay !== undefined) payload.closingDay = input.closingDay;
+    if (input.dueDay !== undefined) payload.dueDay = input.dueDay;
+  }
+  if (input.favoritePaymentType) payload.favoritePaymentType = input.favoritePaymentType;
+
+  if (payload.isFavorite) await unsetOtherFavorites(db, auth.uid, null);
+  const ref = await db.collection('accounts').add(payload);
+  ok(res, 201, { account: serializeAccount(ref.id, payload) });
+}
+
+async function handleGetAccount(
+  db: Firestore,
+  auth: AuthInfo,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'accounts:read');
+  const { data } = await loadOwnedAccount(db, auth, id);
+  ok(res, 200, { account: serializeAccount(id, data) });
+}
+
+async function handleUpdateAccount(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'accounts:update');
+  const { ref, data: current } = await loadOwnedAccount(db, auth, id);
+  const parsed = validateAccountInput(readBody(req), true);
+  if (parsed.ok === false) throw new ApiError(400, 'invalid-request', parsed.message);
+  const input = parsed.value;
+
+  if (input.name !== undefined) {
+    const existing = await loadAccounts(db, auth.uid);
+    const others = existing
+      .filter((a) => a.id !== id)
+      .map((a) => String(a.data.name || ''));
+    if (hasDuplicateName(input.name, others)) {
+      throw new ApiError(409, 'duplicate-account', `Já existe uma conta chamada "${input.name}".`);
+    }
+  }
+
+  // Trocar o tipo de uma conta com histórico quebra a regra de vencimento
+  // dos lançamentos de crédito; exige conta sem lançamentos.
+  if (input.type !== undefined && input.type !== current.type) {
+    const count = await countTransactionsWhere(db, auth.uid, 'accountId', id);
+    if (count > 0) {
+      throw new ApiError(
+        409,
+        'account-in-use',
+        'Não é possível trocar o tipo de uma conta com lançamentos.',
+        { transactions: count }
+      );
+    }
+  }
+
+  const changes: Record<string, any> = { ...input, updatedAt: Timestamp.now() };
+  if (input.isFavorite === true) await unsetOtherFavorites(db, auth.uid, id);
+  await ref.update(changes);
+  ok(res, 200, { account: serializeAccount(id, { ...current, ...changes }) });
+}
+
+async function handleDeleteAccount(
+  db: Firestore,
+  auth: AuthInfo,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'accounts:delete');
+  const { ref } = await loadOwnedAccount(db, auth, id);
+  // Nunca apagar em cascata: conta com lançamentos não é excluída.
+  const count = await countTransactionsWhere(db, auth.uid, 'accountId', id);
+  if (count > 0) {
+    throw new ApiError(
+      409,
+      'account-in-use',
+      'Esta conta tem lançamentos e não pode ser excluída. Mova ou exclua os lançamentos antes.',
+      { transactions: count }
+    );
+  }
+  await ref.delete();
+  ok(res, 200, { deleted: 1, ids: [id] });
+}
+
 async function handleCategories(db: Firestore, auth: AuthInfo, res: VercelResponse): Promise<void> {
   requireScope(auth, 'categories:read');
-  const snap = await db.collection('categories').where('userId', '==', auth.uid).get();
-  const custom = snap.docs.map((doc) => {
-    const data = doc.data();
-    return {
-      name: String(data.name || ''),
-      type: data.type || 'expense',
-      color: data.color || null,
-      source: 'custom' as const,
-    };
+  const { custom } = await loadKnownCategories(db, auth.uid);
+  const seen = new Set(custom.map((c) => String(c.data.name || '')));
+  const defaults = DEFAULT_CATEGORIES.filter((c) => !seen.has(c.name)).map((c) =>
+    serializeCategory(null, c)
+  );
+  const categories = [
+    ...defaults,
+    ...custom.map((c) => serializeCategory(c.id, c.data)),
+  ];
+  ok(res, 200, { categories });
+}
+
+async function loadOwnedCategory(db: Firestore, auth: AuthInfo, id: string) {
+  const snap = await db.collection('categories').doc(id).get();
+  if (!snap.exists) throw new ApiError(404, 'not-found', 'Categoria não encontrada.');
+  const data = snap.data() || {};
+  if (data.userId !== auth.uid) throw new ApiError(404, 'not-found', 'Categoria não encontrada.');
+  return { ref: snap.ref, data };
+}
+
+async function assertValidParent(
+  db: Firestore,
+  auth: AuthInfo,
+  parentId: string,
+  selfId: string | null
+): Promise<void> {
+  if (selfId && parentId === selfId) {
+    throw new ApiError(400, 'invalid-request', 'Uma categoria não pode ser pai de si mesma.');
+  }
+  const { data } = await loadOwnedCategory(db, auth, parentId);
+  if (data.parentId) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      'A categoria pai já é uma subcategoria; só há um nível de subcategorias.'
+    );
+  }
+}
+
+async function handleCreateCategory(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'categories:write');
+  const parsed = validateCategoryInput(readBody(req), false);
+  if (parsed.ok === false) throw new ApiError(400, 'invalid-request', parsed.message);
+  const input = parsed.value;
+
+  const { known } = await loadKnownCategories(db, auth.uid);
+  if (hasDuplicateName(input.name as string, known.map((c) => c.name))) {
+    throw new ApiError(
+      409,
+      'duplicate-category',
+      `Já existe uma categoria chamada "${input.name}".`
+    );
+  }
+  if (input.parentId) await assertValidParent(db, auth, input.parentId, null);
+
+  const payload: Record<string, any> = {
+    userId: auth.uid,
+    name: input.name,
+    type: input.type,
+    color: input.color || '#6366f1',
+    icon: input.icon || 'Tag',
+    parentId: input.parentId ?? null,
+    createdAt: Timestamp.now(),
+    source: 'api',
+  };
+  const ref = await db.collection('categories').add(payload);
+  ok(res, 201, { category: serializeCategory(ref.id, payload) });
+}
+
+async function handleGetCategory(
+  db: Firestore,
+  auth: AuthInfo,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'categories:read');
+  const { data } = await loadOwnedCategory(db, auth, id);
+  ok(res, 200, { category: serializeCategory(id, data) });
+}
+
+async function handleUpdateCategory(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'categories:update');
+  const { ref, data: current } = await loadOwnedCategory(db, auth, id);
+  const parsed = validateCategoryInput(readBody(req), true);
+  if (parsed.ok === false) throw new ApiError(400, 'invalid-request', parsed.message);
+  const input = parsed.value;
+
+  const oldName = String(current.name || '');
+  const renaming = input.name !== undefined && input.name !== oldName;
+  if (renaming) {
+    const { known } = await loadKnownCategories(db, auth.uid);
+    const others = known.map((c) => c.name).filter((name) => name !== oldName);
+    if (hasDuplicateName(input.name as string, others)) {
+      throw new ApiError(
+        409,
+        'duplicate-category',
+        `Já existe uma categoria chamada "${input.name}".`
+      );
+    }
+  }
+  if (input.parentId) await assertValidParent(db, auth, input.parentId, id);
+
+  const changes: Record<string, any> = { ...input, updatedAt: Timestamp.now() };
+  await ref.update(changes);
+
+  // Lançamentos guardam a categoria pelo nome: renomear propaga para o
+  // histórico, senão os lançamentos ficariam com um nome órfão.
+  let renamedTransactions = 0;
+  if (renaming) {
+    const snap = await db
+      .collection('transactions')
+      .where('userId', '==', auth.uid)
+      .where('category', '==', oldName)
+      .get();
+    for (let index = 0; index < snap.docs.length; index += 400) {
+      const batch = db.batch();
+      for (const doc of snap.docs.slice(index, index + 400)) {
+        batch.update(doc.ref, { category: input.name });
+      }
+      await batch.commit();
+    }
+    renamedTransactions = snap.size;
+  }
+
+  ok(res, 200, {
+    category: serializeCategory(id, { ...current, ...changes }),
+    renamedTransactions,
   });
+}
 
-  const seen = new Set(custom.map((c) => c.name));
-  const defaults = DEFAULT_CATEGORIES.filter((c) => !seen.has(c.name)).map((c) => ({
-    name: c.name,
-    type: c.type,
-    color: null,
-    source: 'default' as const,
-  }));
+async function handleDeleteCategory(
+  db: Firestore,
+  auth: AuthInfo,
+  id: string,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'categories:delete');
+  const { ref, data } = await loadOwnedCategory(db, auth, id);
+  // Nunca apagar em cascata: categoria em uso não é excluída.
+  const count = await countTransactionsWhere(
+    db,
+    auth.uid,
+    'category',
+    String(data.name || '')
+  );
+  if (count > 0) {
+    throw new ApiError(
+      409,
+      'category-in-use',
+      'Esta categoria tem lançamentos e não pode ser excluída. Recategorize os lançamentos antes.',
+      { transactions: count }
+    );
+  }
 
-  ok(res, 200, { categories: [...defaults, ...custom] });
+  // Subcategorias perdem o pai (mesma regra do app).
+  const custom = await loadCustomCategories(db, auth.uid);
+  const batch = db.batch();
+  for (const sub of custom.filter((c) => c.data.parentId === id)) {
+    batch.update(sub.ref, { parentId: null });
+  }
+  batch.delete(ref);
+  await batch.commit();
+  ok(res, 200, { deleted: 1, ids: [id] });
+}
+
+/**
+ * Resumo mensal: totais por data do lançamento + vencimentos do mês.
+ *
+ * Uma única consulta por `date` (janela de 4 meses para alcançar faturas
+ * lançadas antes e vencendo no mês) reaproveita o índice já usado pela
+ * listagem — nenhum índice composto novo é necessário.
+ */
+async function handleSummary(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'transactions:read');
+
+  const monthRaw = typeof req.query.month === 'string' ? req.query.month : '';
+  const fallback = new Intl.DateTimeFormat('en-CA', {
+    timeZone: TZ,
+    year: 'numeric',
+    month: '2-digit',
+  })
+    .format(new Date())
+    .slice(0, 7);
+  const range = parseMonthInput(monthRaw || fallback);
+  if (!range) {
+    throw new ApiError(400, 'invalid-request', '"month" deve ser YYYY-MM.');
+  }
+
+  const startMs = startOfDaySP(parseDateInput(range.firstDay, 'month')).getTime();
+  const endMs = endOfDaySP(parseDateInput(range.lastDay, 'month')).getTime();
+
+  const maxScan = 5000;
+  const snap = await db
+    .collection('transactions')
+    .where('userId', '==', auth.uid)
+    .where('date', '>=', Timestamp.fromDate(startOfDaySP(parseDateInput(range.windowFirstDay, 'month'))))
+    .where('date', '<=', Timestamp.fromMillis(endMs))
+    .orderBy('date', 'desc')
+    .limit(maxScan + 1)
+    .get();
+  const truncated = snap.size > maxScan;
+
+  const accounts = await loadAccounts(db, auth.uid);
+  const accountNames = new Map(accounts.map((a) => [a.id, String(a.data.name || '')]));
+
+  const summary = summarizeMonth(
+    snap.docs.slice(0, maxScan).map((doc) => {
+      const data = doc.data();
+      const date = timestampToDate(data.date);
+      const dueDate = timestampToDate(data.dueDate);
+      return {
+        type: String(data.type || 'expense'),
+        amount: Number(data.amount) || 0,
+        category: String(data.category || ''),
+        accountId: String(data.accountId || ''),
+        dateMs: date ? date.getTime() : null,
+        dueDateMs: dueDate ? dueDate.getTime() : null,
+      };
+    }),
+    accountNames,
+    startMs,
+    endMs
+  );
+
+  ok(res, 200, { month: range.month, truncated, ...summary });
 }
 
 // ---------------------------------------------------------------------------
 // Rotas: transações
 // ---------------------------------------------------------------------------
+
+/**
+ * Valida a categoria contra as conhecidas (customizadas + padrões).
+ * Devolve o nome canônico cadastrado. `allowNewCategory: true` no corpo
+ * pula a validação para o fluxo legítimo de categoria ainda não criada.
+ */
+async function assertKnownCategory(
+  db: Firestore,
+  auth: AuthInfo,
+  body: Record<string, unknown>,
+  category: string,
+  type: 'expense' | 'income'
+): Promise<string> {
+  if (body.allowNewCategory === true) return category;
+  const { known } = await loadKnownCategories(db, auth.uid);
+  const result = validateCategory(category, type, known);
+  if (result.ok === false) {
+    throw new ApiError(
+      400,
+      'invalid-category',
+      result.reason === 'unknown'
+        ? `Categoria "${category}" não existe. Crie a categoria antes ou envie "allowNewCategory": true.`
+        : `Categoria "${category}" não é do tipo "${type}".`,
+      { category, type, knownCategories: result.known }
+    );
+  }
+  return result.canonical;
+}
 
 async function handleCreateTransaction(
   db: Firestore,
@@ -809,7 +1283,7 @@ async function handleCreateTransaction(
     throw new ApiError(403, 'forbidden', 'Esta conta não pertence ao usuário da chave.');
   }
 
-  const category = readString(body, 'category', { max: 60, fallback: 'Outros' });
+  let category = readString(body, 'category', { max: 60, fallback: 'Outros' });
   const description = readString(body, 'description', { max: 200, fallback: category });
   const externalId = readString(body, 'externalId', { max: 100, fallback: '' });
 
@@ -858,6 +1332,8 @@ async function handleCreateTransaction(
       return;
     }
   }
+
+  category = await assertKnownCategory(db, auth, body, category, type);
 
   // Idempotência por header: reserva antes de criar para evitar corrida.
   const idempotencyKey = firstHeader(req.headers['idempotency-key']).trim();
@@ -980,6 +1456,18 @@ async function handleListTransactions(
   const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : '';
   const type = typeof req.query.type === 'string' ? req.query.type : '';
 
+  // Filtro por vencimento: aplicado em memória sobre a mesma varredura dos
+  // filtros accountId/type, sem exigir índice composto novo no Firestore.
+  const dueFromRaw = typeof req.query.dueFrom === 'string' ? req.query.dueFrom : '';
+  const dueToRaw = typeof req.query.dueTo === 'string' ? req.query.dueTo : '';
+  const dueFromMs = dueFromRaw
+    ? startOfDaySP(parseDateInput(dueFromRaw, 'dueFrom')).getTime()
+    : null;
+  const dueToMs = dueToRaw ? endOfDaySP(parseDateInput(dueToRaw, 'dueTo')).getTime() : null;
+  if (dueFromMs !== null && dueToMs !== null && dueFromMs > dueToMs) {
+    throw new ApiError(400, 'invalid-request', '"dueFrom" deve ser anterior a "dueTo".');
+  }
+
   let baseQuery: Query = db.collection('transactions').where('userId', '==', auth.uid);
 
   const fromRaw = typeof req.query.from === 'string' ? req.query.from : '';
@@ -1033,6 +1521,13 @@ async function handleListTransactions(
       const data = doc.data();
       if (accountId && data.accountId !== accountId) continue;
       if (type && data.type !== type) continue;
+      if (dueFromMs !== null || dueToMs !== null) {
+        const due = timestampToDate(data.dueDate);
+        if (!due) continue;
+        const dueMs = due.getTime();
+        if (dueFromMs !== null && dueMs < dueFromMs) continue;
+        if (dueToMs !== null && dueMs > dueToMs) continue;
+      }
       items.push({ id: doc.id, data });
       if (items.length === limit) {
         stopped = doc;
@@ -1258,6 +1753,11 @@ async function handleUpdateTransaction(
     throw new ApiError(400, 'invalid-request', 'Informe ao menos um campo para atualizar.');
   }
 
+  if (category !== undefined) {
+    const effectiveType = (changes.type ?? current.type ?? 'expense') as 'expense' | 'income';
+    changes.category = await assertKnownCategory(db, auth, body, category, effectiveType);
+  }
+
   const audit: Record<string, any> = {
     updatedAt: Timestamp.now(),
     updatedVia: auth.keyId ? 'api' : 'session',
@@ -1372,9 +1872,9 @@ async function handleUpdateTransaction(
     });
   }
 
-  if (category !== undefined && category !== String(current.category || '')) {
+  if (category !== undefined && changes.category !== String(current.category || '')) {
     const source = description ?? String(current.description || '');
-    await learnCategory(db, auth.uid, source, category).catch(() => undefined);
+    await learnCategory(db, auth.uid, source, changes.category).catch(() => undefined);
   }
 
   ok(res, 200, {
@@ -3148,13 +3648,54 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    if (resource === 'accounts' && method === 'GET') {
-      await handleAccounts(db, auth, res);
-      return;
+    if (resource === 'accounts') {
+      if (method === 'GET' && !id) {
+        await handleAccounts(db, auth, res);
+        return;
+      }
+      if (method === 'POST' && !id) {
+        await handleCreateAccount(db, auth, req, res);
+        return;
+      }
+      if (method === 'GET' && id) {
+        await handleGetAccount(db, auth, id, res);
+        return;
+      }
+      if (method === 'PATCH' && id) {
+        await handleUpdateAccount(db, auth, req, id, res);
+        return;
+      }
+      if (method === 'DELETE' && id) {
+        await handleDeleteAccount(db, auth, id, res);
+        return;
+      }
     }
 
-    if (resource === 'categories' && method === 'GET') {
-      await handleCategories(db, auth, res);
+    if (resource === 'categories') {
+      if (method === 'GET' && !id) {
+        await handleCategories(db, auth, res);
+        return;
+      }
+      if (method === 'POST' && !id) {
+        await handleCreateCategory(db, auth, req, res);
+        return;
+      }
+      if (method === 'GET' && id) {
+        await handleGetCategory(db, auth, id, res);
+        return;
+      }
+      if (method === 'PATCH' && id) {
+        await handleUpdateCategory(db, auth, req, id, res);
+        return;
+      }
+      if (method === 'DELETE' && id) {
+        await handleDeleteCategory(db, auth, id, res);
+        return;
+      }
+    }
+
+    if (resource === 'summary' && method === 'GET' && !id) {
+      await handleSummary(db, auth, req, res);
       return;
     }
 
