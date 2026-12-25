@@ -21,3 +21,8 @@ fatura-raw.txt
 # Ícones gerados no prebuild
 public/icon-192.png
 public/icon-512.png
+
+# Backups e restores locais (dados financeiros — nunca commitar)
+backups/
+*.backup.json
+restore-output/

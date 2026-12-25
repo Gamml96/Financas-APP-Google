@@ -993,4 +993,21 @@ R: Não, a menos que você mesmo revogue. Tokens são vitalícios enquanto ativo
 
 ---
 
+---
+
+## Desenvolvimento: CI, testes e backup
+
+- **CI** (`.github/workflows/ci.yml`): a cada push/PR roda `npm ci`,
+  typecheck, testes e build no Node 22. Sem secrets e sem deploy —
+  deploy continua manual, a partir do GitHub (nunca de clone local).
+- **Testes**: `npm test` (Vitest) cobre a lógica pura — parser de
+  fatura (BTG/C6/Nubank), deduplicação de importação, cálculo de
+  vencimento pelo ciclo do cartão, posição/P&L de investimentos e
+  backup/restore. Fixtures são sintéticas; nenhum teste acessa rede
+  ou dados reais.
+- **Backup/restore**: `npm run backup` gera um backup fiel do
+  Firestore e `npm run restore` restaura com dry-run por padrão.
+  Passo a passo, limites e o formato legado estão em
+  [`docs/backup-restore.md`](docs/backup-restore.md).
+
 *Documento mantido junto com o código-fonte em `api/v1.ts`. Última atualização: novembro de 2026.*
