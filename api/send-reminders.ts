@@ -24,7 +24,9 @@ export const config = { maxDuration: 60 };
 
 const TZ = 'America/Sao_Paulo';
 const DEFAULT_DB_ID = 'ai-studio-8f364394-09b6-4d90-aa4f-30e9ff874962';
-const APP_ICON = 'https://i.postimg.cc/FsxNpV4m/Gemini-Generated-Image-h73zf3h73zf3h73z-(1).png';
+// Ícone local (public/icon-512.png); push precisa de URL absoluta,
+// então o uso monta `${origin}${APP_ICON_PATH}`.
+const APP_ICON_PATH = '/icon-512.png';
 const BADGE_ICON = '/badge-96.png';
 const SNOOZE_MINUTES = 60;
 const SNOOZE_TOKEN_TTL_MS = 48 * 60 * 60 * 1000;
@@ -111,9 +113,10 @@ function buildSnoozeUrl(origin: string, uid: string, minutes: number = SNOOZE_MI
 function isAuthorized(req: VercelRequest): boolean {
   const secret = process.env.REMINDER_CRON_SECRET;
   if (!secret) return false;
+  // Só header: segredo em query string vaza em log de proxy/histórico.
+  // O workflow do GitHub Actions já chama com Authorization: Bearer.
   const header = req.headers.authorization || '';
-  const querySecret = typeof req.query.secret === 'string' ? req.query.secret : '';
-  return header === `Bearer ${secret}` || querySecret === secret;
+  return header === `Bearer ${secret}`;
 }
 
 function getZonedParts(date: Date, timeZone: string) {
@@ -297,7 +300,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       body: 'Se você recebeu isso, as notificações com o app fechado estão funcionando!',
       url: '/',
       tag: 'vidi-test',
-      icon: APP_ICON,
+      icon: `${origin}${APP_ICON_PATH}`,
       badge: BADGE_ICON,
       actions: [
         { action: 'snooze', title: 'Lembrar em 1h' },
@@ -500,7 +503,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       body,
       url: '/',
       tag: `vidi-bills-${today}`,
-      icon: APP_ICON,
+      icon: `${origin}${APP_ICON_PATH}`,
       badge: BADGE_ICON,
       actions: [
         { action: 'snooze', title: 'Lembrar em 1h' },

@@ -1,73 +1,6 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // ===============================================================
-    // Assumed Data Model
-    // ===============================================================
-    //
-    // Collection: users
-    // Fields:
-    //   - uid: string (required)
-    //   - displayName: string (optional)
-    //   - email: string (required, email format)
-    //   - photoURL: string (optional, url format)
-    //   - currency: string (optional)
-    //   - totalBalance: number (optional)
-    //   - createdAt: timestamp (optional)
-    //   - role: string (optional, 'admin' or 'user')
-    //
-    // Collection: transactions
-    // Fields:
-    //   - userId: string (required, owner)
-    //   - amount: number (required, positive)
-    //   - type: string (required, 'income' or 'expense')
-    //   - category: string (required)
-    //   - description: string (optional)
-    //   - date: timestamp (required)
-    //   - dueDate: timestamp (optional)
-    //   - createdAt: timestamp (required)
-    //   - installment: number (optional)
-    //   - totalInstallments: number (optional)
-    //   - groupId: string (optional)
-    //   - isRecurring: boolean (optional)
-    //   - frequency: string (optional)
-    //   - paymentType: string (optional)
-    //   - accountId: string (required)
-    //
-    // Collection: accounts
-    // Fields:
-    //   - userId: string (required, owner)
-    //   - name: string (required)
-    //   - type: string (required)
-    //   - balance: number (required)
-    //   - initialBalance: number (optional)
-    //   - initialBalanceDate: timestamp (optional)
-    //   - closingDay: number (optional)
-    //   - dueDay: number (optional)
-    //   - color: string (required)
-    //   - createdAt: timestamp (required)
-    //
-    // Collection: categories
-    // Fields:
-    //   - userId: string (optional, null for default)
-    //   - name: string (required)
-    //   - icon: string (required)
-    //   - color: string (required)
-    //   - type: string (required, 'income', 'expense', or 'both')
-    //   - parentId: string (optional, ID of parent category)
-    //
-    // Collection: budgets
-    // Fields:
-    //   - userId: string (required, owner)
-    //   - category: string (required)
-    //   - amount: number (required, positive)
-    //   - month: string (required, YYYY-MM)
-    //
-    // ===============================================================
-
-    // ===============================================================
-    // Helper Functions
-    // ===============================================================
     function isAuthenticated() {
       return request.auth != null;
     }
@@ -76,93 +9,162 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
-    function isDocOwner() {
-      return isAuthenticated() && request.auth.uid == resource.data.get('userId', '');
-    }
-
-    function isNewDocOwner() {
-      return isAuthenticated() && request.auth.uid == request.resource.data.get('userId', '');
-    }
-
     function isAdmin() {
       return isAuthenticated() &&
-        (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user') == 'admin' ||
-          (request.auth.token.email == "gamml1996@gmail.com" && request.auth.token.email_verified == true));
+        'email' in request.auth.token &&
+        request.auth.token.email.lower() in [
+          'gamml1996@gmail.com',
+          'gabrielmmleite96@gmail.com',
+          'hunteraidle96@gmail.com'
+        ];
+    }
+
+    function isAllowedUser() {
+      return isAuthenticated() &&
+        'email' in request.auth.token &&
+        request.auth.token.email != null &&
+        exists(/databases/$(database)/documents/allowed_users/$(request.auth.token.email.lower()));
     }
 
     function isAuthorized() {
-      return isAuthenticated();
+      return isAdmin() || isAllowedUser();
     }
 
-    function isValidEmail(email) {
-      return email is string && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    function isDocOwner() {
+      return isAuthenticated() && resource.data.userId == request.auth.uid;
     }
 
-    function isValidUrl(url) {
-      return url is string && (url.matches("^https://.*") || url.matches("^http://.*"));
+    function isNewDocOwner() {
+      return isAuthenticated() && request.resource.data.userId == request.auth.uid;
     }
 
-    function hasRequiredFields(fields) {
-      return request.resource.data.keys().hasAll(fields);
-    }
-
-    // ===============================================================
-    // Domain Validators
-    // ===============================================================
     function isValidUser(data) {
-      return data.uid is string && data.uid == request.auth.uid &&
-             data.email is string && isValidEmail(data.email) &&
-             (!('photoURL' in data) || data.photoURL == null || isValidUrl(data.photoURL)) &&
-             (!('totalBalance' in data) || data.totalBalance is number);
-    }
-
-    function isValidTransaction(data) {
-      return data.userId is string && data.userId == request.auth.uid &&
-             data.amount is number && data.amount >= 0 &&
-             data.type in ['income', 'expense'] &&
-             data.category is string && data.category.size() > 0 &&
-             data.date is timestamp &&
-             data.accountId is string;
+      return data.email is string && data.email.size() > 0 &&
+        (!('displayName' in data) || data.displayName == null || data.displayName is string) &&
+        (!('photoURL' in data) || data.photoURL == null || data.photoURL is string) &&
+        (!('role' in data) || data.role in ['admin', 'user']) &&
+        (!('lastLogin' in data) || data.lastLogin == null || data.lastLogin is timestamp) &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp);
     }
 
     function isValidAccount(data) {
       return data.userId is string && data.userId == request.auth.uid &&
-             data.name is string && data.name.size() > 0 &&
-             data.type is string &&
-             data.balance is number &&
-             data.color is string;
+        data.name is string && data.name.size() > 0 &&
+        data.type in ['checking', 'savings', 'credit_card', 'investment', 'cash', 'wallet'] &&
+        data.balance is number &&
+        (!('initialBalance' in data) || data.initialBalance == null || data.initialBalance is number) &&
+        (!('color' in data) || data.color == null || data.color is string) &&
+        (!('icon' in data) || data.icon == null || data.icon is string) &&
+        (!('limit' in data) || data.limit == null || data.limit is number) &&
+        (!('closingDay' in data) || data.closingDay == null || (data.closingDay is int && data.closingDay >= 1 && data.closingDay <= 31)) &&
+        (!('dueDay' in data) || data.dueDay == null || (data.dueDay is int && data.dueDay >= 1 && data.dueDay <= 31)) &&
+        (!('includeInTotal' in data) || data.includeInTotal == null || data.includeInTotal is bool) &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp) &&
+        (!('order' in data) || data.order == null || data.order is number);
+    }
+
+    function isValidTransaction(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+        data.accountId is string && data.accountId.size() > 0 &&
+        data.amount is number && data.amount != 0 &&
+        data.type in ['income', 'expense', 'transfer'] &&
+        data.date is timestamp &&
+        (!('description' in data) || data.description == null || data.description is string) &&
+        (!('categoryId' in data) || data.categoryId == null || data.categoryId is string) &&
+        (!('categoryName' in data) || data.categoryName == null || data.categoryName is string) &&
+        (!('isRecurring' in data) || data.isRecurring == null || data.isRecurring is bool) &&
+        (!('installments' in data) || data.installments == null || data.installments is int) &&
+        (!('installmentId' in data) || data.installmentId == null || data.installmentId is string) &&
+        (!('installmentNumber' in data) || data.installmentNumber == null || data.installmentNumber is int) &&
+        (!('totalInstallments' in data) || data.totalInstallments == null || data.totalInstallments is int) &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
+        (!('destinationAccountId' in data) || data.destinationAccountId == null || data.destinationAccountId is string) &&
+        (!('creditCardInvoiceMonth' in data) || data.creditCardInvoiceMonth == null || (data.creditCardInvoiceMonth is string && data.creditCardInvoiceMonth.matches('^[0-9]{4}-[0-9]{2}$'))) &&
+        (!('paid' in data) || data.paid == null || data.paid is bool) &&
+        (!('tags' in data) || data.tags == null || data.tags is list);
     }
 
     function isValidCategory(data) {
-      return data.name is string && data.name.size() > 0 &&
-             data.icon is string && data.color is string &&
-             data.type in ['income', 'expense', 'both'] &&
-             (!('userId' in data) || data.userId == request.auth.uid || data.userId == null) &&
-             (!('parentId' in data) || data.parentId is string || data.parentId == null);
+      return data.userId is string && data.userId == request.auth.uid &&
+        data.name is string && data.name.size() > 0 &&
+        data.type in ['income', 'expense'] &&
+        (!('color' in data) || data.color == null || data.color is string) &&
+        (!('icon' in data) || data.icon == null || data.icon is string) &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
+        (!('order' in data) || data.order == null || data.order is number);
     }
 
     function isValidBudget(data) {
       return data.userId is string && data.userId == request.auth.uid &&
-             data.category is string && data.category.size() > 0 &&
-             data.amount is number && data.amount >= 0 &&
-             data.month is string && data.month.matches("^\\d{4}-\\d{2}$");
+        data.categoryId is string && data.categoryId.size() > 0 &&
+        data.limit is number && data.limit >= 0 &&
+        data.month is string && data.month.matches('^[0-9]{4}-[0-9]{2}$') &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp);
     }
 
-    // ===============================================================
-    // Rules
-    // ===============================================================
+    function optNum(data, field) {
+      return !(field in data) || data[field] == null || data[field] is number;
+    }
+    function optStr(data, field) {
+      return !(field in data) || data[field] == null || data[field] is string;
+    }
+    function optBool(data, field) {
+      return !(field in data) || data[field] == null || data[field] is bool;
+    }
+    function optTs(data, field) {
+      return !(field in data) || data[field] == null || data[field] is timestamp;
+    }
 
-    // Users collection
+    function isValidFixedIncomeConfig(data) {
+      return data is map &&
+        optStr(data, 'kind') && optNum(data, 'rate') && optStr(data, 'rateType') &&
+        optStr(data, 'indexer') && optNum(data, 'indexerPercent') &&
+        optStr(data, 'issuer') && optStr(data, 'applicationDate') &&
+        optStr(data, 'maturityDate') && optNum(data, 'taxRate') &&
+        optBool(data, 'taxExempt') && optStr(data, 'liquidity') &&
+        optNum(data, 'minAmount') && optNum(data, 'graceDays') &&
+        optStr(data, 'notes');
+    }
+
+    function isValidInvestment(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+        data.name is string && data.name.size() > 0 &&
+        data.type in ['stock', 'fii', 'etf', 'fund', 'fixed_income', 'crypto', 'other'] &&
+        optNum(data, 'quantity') && optNum(data, 'averagePrice') &&
+        optNum(data, 'currentPrice') && optNum(data, 'investedAmount') &&
+        optNum(data, 'currentValue') &&
+        optStr(data, 'ticker') && optStr(data, 'cnpj') &&
+        optStr(data, 'accountId') && optStr(data, 'color') &&
+        optStr(data, 'icon') && optStr(data, 'notes') &&
+        optBool(data, 'includeInTotal') && optNum(data, 'order') &&
+        optTs(data, 'createdAt') && optTs(data, 'updatedAt') &&
+        optStr(data, 'assetClass') && optStr(data, 'segment') &&
+        optStr(data, 'strategy') && optStr(data, 'fundType') &&
+        optStr(data, 'managementType') &&
+        (!('fixedIncome' in data) || data.fixedIncome == null || isValidFixedIncomeConfig(data.fixedIncome));
+    }
+
+    function isValidInvestmentOperation(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+        data.investmentId is string && data.investmentId.size() > 0 &&
+        data.type in ['buy', 'sell'] &&
+        data.quantity is number && data.quantity >= 0 &&
+        data.unitPrice is number && data.unitPrice >= 0 &&
+        data.amount is number && data.amount >= 0 &&
+        data.date is timestamp &&
+        (!('quotaDate' in data) || data.quotaDate == null || (data.quotaDate is string && data.quotaDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
+    }
+
     match /users/{userId} {
       allow read: if (isOwner(userId) || isAdmin()) && isAuthorized();
-      allow create: if isOwner(userId) && isValidUser(request.resource.data) && 
-                    (!('role' in request.resource.data) || request.resource.data.role == 'user' || isAdmin());
-      allow update: if isOwner(userId) && isValidUser(request.resource.data) && 
-                    (!('role' in request.resource.data) || request.resource.data.role == resource.data.get('role', 'user') || isAdmin());
+      allow create: if isOwner(userId) && isValidUser(request.resource.data) &&
+        (!('role' in request.resource.data) || request.resource.data.role == 'user' || isAdmin());
+      allow update: if isOwner(userId) && isValidUser(request.resource.data) &&
+        (!('role' in request.resource.data) || request.resource.data.role == resource.data.get('role', 'user') || isAdmin());
       allow delete: if isAdmin();
     }
 
-    // Accounts collection
     match /accounts/{accountId} {
       allow read: if isAuthorized() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
       allow create: if isAuthorized() && request.resource.data.userId == request.auth.uid && isValidAccount(request.resource.data);
@@ -170,7 +172,6 @@ service cloud.firestore {
       allow delete: if isAuthorized() && (resource.data.userId == request.auth.uid || isAdmin());
     }
 
-    // Transactions collection
     match /transactions/{transactionId} {
       allow read: if isAuthorized() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
       allow create: if isAuthorized() && isNewDocOwner() && isValidTransaction(request.resource.data);
@@ -178,7 +179,6 @@ service cloud.firestore {
       allow delete: if isAuthorized() && (isDocOwner() || isAdmin());
     }
 
-    // Categories collection
     match /categories/{categoryId} {
       allow read: if isAuthorized() && (resource == null || resource.data.userId == request.auth.uid || resource.data.userId == null || isAdmin());
       allow create: if isAuthorized() && isValidCategory(request.resource.data);
@@ -186,7 +186,6 @@ service cloud.firestore {
       allow delete: if isAuthorized() && (resource.data.userId == request.auth.uid || isAdmin());
     }
 
-    // Budgets collection
     match /budgets/{budgetId} {
       allow read: if isAuthorized() && (isDocOwner() || isAdmin());
       allow create: if isAuthorized() && isNewDocOwner() && isValidBudget(request.resource.data);
@@ -194,13 +193,38 @@ service cloud.firestore {
       allow delete: if isAuthorized() && (isDocOwner() || isAdmin());
     }
 
-    // Allowed Users collection (Whitelist)
+    match /investments/{investmentId} {
+      allow read: if isAuthorized() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isAuthorized() && isNewDocOwner() && isValidInvestment(request.resource.data);
+      allow update: if isAuthorized() && (isDocOwner() || isAdmin()) && isNewDocOwner() && isValidInvestment(request.resource.data);
+      allow delete: if isAuthorized() && (isDocOwner() || isAdmin());
+    }
+
+    match /investmentOperations/{operationId} {
+      allow read: if isAuthorized() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isAuthorized() && isNewDocOwner() && isValidInvestmentOperation(request.resource.data);
+      allow update: if isAuthorized() && (isDocOwner() || isAdmin()) && isNewDocOwner() && isValidInvestmentOperation(request.resource.data);
+      allow delete: if isAuthorized() && (isDocOwner() || isAdmin());
+    }
+
+    // Leitura restrita: get só do próprio e-mail (checagem de acesso do
+    // cliente) ou admin; list (enumeração) só admin. Escrita só admin.
     match /allowed_users/{email} {
-      allow read: if isAuthenticated();
+      allow get: if isAdmin() ||
+        (isAuthenticated() && 'email' in request.auth.token &&
+         request.auth.token.email != null &&
+         request.auth.token.email.lower() == email);
+      allow list: if isAdmin();
       allow write: if isAdmin();
     }
 
-    // Default deny
+    // Preferências/aprendizado do usuário (ex.: categoryMappings).
+    // Sem validação de campos: o cliente grava com merge e o formato
+    // pode crescer; o isolamento é por uid + whitelist.
+    match /userSettings/{userId} {
+      allow read, write: if isOwner(userId) && isAuthorized();
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

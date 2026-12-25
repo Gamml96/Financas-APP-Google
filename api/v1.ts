@@ -45,6 +45,8 @@ const TZ = 'America/Sao_Paulo';
 const DEFAULT_DB_ID = 'ai-studio-8f364394-09b6-4d90-aa4f-30e9ff874962';
 
 const API_VERSION = '1';
+// Mesmo admin hardcoded do app (App.tsx) e das firestore.rules.
+const ADMIN_EMAIL = 'gamml1996@gmail.com';
 const KEY_REGEX = /^vidi_([a-f0-9]{16})_([A-Za-z0-9_-]{43})$/;
 const MAX_KEYS_PER_USER = 10;
 const DEFAULT_RATE_LIMIT = 60;
@@ -234,7 +236,10 @@ function base64UrlToBuffer(value: string): Buffer {
   return Buffer.from(value.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
 }
 
-async function verifyFirebaseIdToken(token: string, projectId: string): Promise<{ uid: string }> {
+async function verifyFirebaseIdToken(
+  token: string,
+  projectId: string
+): Promise<{ uid: string; email: string; emailVerified: boolean }> {
   const invalid = () => new ApiError(401, 'invalid-token', 'Sessão inválida ou expirada.');
 
   const parts = token.split('.');
@@ -279,7 +284,11 @@ async function verifyFirebaseIdToken(token: string, projectId: string): Promise<
   if (typeof payload.iat !== 'number' || payload.iat > nowSeconds + CLOCK_SKEW_SECONDS) throw invalid();
   if (typeof payload.sub !== 'string' || payload.sub.length === 0) throw invalid();
 
-  return { uid: payload.sub };
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email.toLowerCase() : '',
+    emailVerified: payload.email_verified === true,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -477,6 +486,19 @@ async function authenticate(req: VercelRequest, db: Firestore): Promise<AuthInfo
 
   try {
     const session = await verifyFirebaseIdToken(token, getAdmin().projectId);
+    // Whitelist também na API: sessão de conta Google fora de
+    // allowed_users não entra (nem para criar chave de API).
+    // Chaves vidi_ já emitidas não passam por aqui e seguem valendo.
+    if (session.email !== ADMIN_EMAIL) {
+      // Sem exigir email_verified: produção não exige nas regras e
+      // usuários atuais podem ter e-mail não verificado.
+      const allowed =
+        session.email.length > 0 &&
+        (await db.collection('allowed_users').doc(session.email).get()).exists;
+      if (!allowed) {
+        throw new ApiError(403, 'not-allowed', 'Esta conta não está autorizada a usar o Vidi.');
+      }
+    }
     return { uid: session.uid, kind: 'session', scopes: [...ALL_SCOPES] };
   } catch (error) {
     if (error instanceof ApiError) throw error;

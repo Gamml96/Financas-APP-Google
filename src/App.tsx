@@ -236,7 +236,7 @@ const safeStorage = {
   }
 };
 
-const APP_ICON = "https://i.postimg.cc/FsxNpV4m/Gemini-Generated-Image-h73zf3h73zf3h73z-(1).png";
+const APP_ICON = "/icon-512.png";
 const ADMIN_EMAIL = "gamml1996@gmail.com";
 
 const FINANCIAL_TIPS = [
@@ -450,7 +450,7 @@ export default function App() {
 function Logo({ className, iconClassName }: { className?: string, iconClassName?: string }) {
   return (
     <div className={cn("flex items-center justify-center", className)}>
-      <img src="https://i.postimg.cc/FsxNpV4m/Gemini-Generated-Image-h73zf3h73zf3h73z-(1).png" alt="Vidi Logo" className={cn("w-full h-full object-contain", iconClassName)} />
+      <img src="/icon-512.png" alt="Vidi Logo" className={cn("w-full h-full object-contain", iconClassName)} />
     </div>
   );
 }
