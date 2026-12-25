@@ -124,8 +124,8 @@ function getCacheDb() {
       });
     }
     return getFirestore(getApps()[0], process.env.FIRESTORE_DATABASE_ID || DEFAULT_DB_ID);
-  } catch (error: any) {
-    console.warn('[cvm] cache Firestore indisponível:', error?.message || error);
+  } catch (error) {
+    console.warn('[cvm] cache Firestore indisponível:', (error instanceof Error ? error.message : undefined) || error);
     return null;
   }
 }
@@ -319,18 +319,18 @@ async function readMonthCacheFromFirestore(
     const snaps = await db.getAll(...refs);
     for (const snap of snaps) {
       if (!snap.exists) continue;
-      const data = snap.data() as Record<string, any> | undefined;
+      const data = snap.data() as Record<string, unknown> | undefined;
       if (!data || data.month !== month) continue;
-      const cnpj = normalizeCnpjDigits(data.cnpj);
+      const cnpj = normalizeCnpjDigits(String(data.cnpj ?? ''));
       if (!cnpj) continue;
-      const fetchedAtRaw = data.fetchedAt;
+      const fetchedAtRaw = data.fetchedAt as { toMillis?: unknown; seconds?: unknown } | undefined;
       const fetchedAt = typeof fetchedAtRaw?.toMillis === 'function'
-        ? Number(fetchedAtRaw.toMillis())
+        ? Number((fetchedAtRaw.toMillis as () => number)())
         : Number(fetchedAtRaw?.seconds || 0) * 1000 || Number(data.fetchedAtMs || 0);
       out.set(cnpj, { series: normalizeStoredSeries(data.series), fetchedAt });
     }
-  } catch (error: any) {
-    console.warn('[cvm] leitura do cache Firestore falhou:', error?.message || error);
+  } catch (error) {
+    console.warn('[cvm] leitura do cache Firestore falhou:', (error instanceof Error ? error.message : undefined) || error);
   }
   return out;
 }
@@ -360,8 +360,8 @@ async function writeMonthCacheToFirestore(
       });
     }
     await batch.commit();
-  } catch (error: any) {
-    console.warn('[cvm] gravação do cache Firestore falhou:', error?.message || error);
+  } catch (error) {
+    console.warn('[cvm] gravação do cache Firestore falhou:', (error instanceof Error ? error.message : undefined) || error);
   }
 }
 
@@ -413,10 +413,10 @@ async function getMonthSeries(
   let csv: string;
   try {
     csv = await loadMonthCsv(month);
-  } catch (error: any) {
+  } catch (error) {
     // Mês ainda não publicado pela CVM (ex.: virada de mês): trata como série
     // vazia para que a busca continue nos meses anteriores.
-    if (String(error?.message || '').includes('cvm-http-404')) {
+    if (String((error instanceof Error ? error.message : undefined) || '').includes('cvm-http-404')) {
       for (const cnpj of stillMissing) {
         const empty: MonthSeriesResult = { series: [], fetchedAt: now, stale: true };
         result.set(cnpj, empty);

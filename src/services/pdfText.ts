@@ -61,11 +61,12 @@ export async function extractPdfPages(file: File, password?: string): Promise<st
   let pdf;
   try {
     pdf = await loadingTask.promise;
-  } catch (err: any) {
+  } catch (err) {
     // pdf.js sinaliza senha ausente/errada com PasswordException.
-    if (err?.name === 'PasswordException' || err?.constructor?.name === 'PasswordException') {
+    const pdfErr = err as { name?: unknown; code?: unknown; constructor?: { name?: unknown } } | null;
+    if (pdfErr?.name === 'PasswordException' || pdfErr?.constructor?.name === 'PasswordException') {
       // code 2 = INCORRECT_PASSWORD
-      throw new PdfPasswordError(err?.code === 2 || Boolean(password));
+      throw new PdfPasswordError(pdfErr?.code === 2 || Boolean(password));
     }
     throw err;
   }

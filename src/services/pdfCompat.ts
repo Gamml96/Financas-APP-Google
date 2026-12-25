@@ -15,9 +15,10 @@
  * abaixo valem.
  */
 
-type AnyObject = Record<string, any>;
+type AnyObject = Record<string, unknown>;
+type Proto = Record<string, unknown>;
 
-function define(obj: any, key: string | symbol, value: unknown): void {
+function define(obj: object, key: string | symbol, value: unknown): void {
   try {
     Object.defineProperty(obj, key, {
       value,
@@ -26,23 +27,23 @@ function define(obj: any, key: string | symbol, value: unknown): void {
       enumerable: false,
     });
   } catch {
-    obj[key] = value;
+    (obj as Record<string | symbol, unknown>)[key] = value;
   }
 }
 
 function installArrayAt(): void {
-  const proto = Array.prototype as any;
+  const proto = Array.prototype as unknown as Proto;
   if (typeof proto.at !== 'function') {
-    define(proto, 'at', function at(index: number) {
+    define(proto, 'at', function at(this: ArrayLike<unknown>, index: number) {
       const length = this.length >>> 0;
       let k = Math.trunc(index) || 0;
       if (k < 0) k += length;
       return k < 0 || k >= length ? undefined : this[k];
     });
   }
-  const strProto = String.prototype as any;
+  const strProto = String.prototype as unknown as Proto;
   if (typeof strProto.at !== 'function') {
-    define(strProto, 'at', function at(index: number) {
+    define(strProto, 'at', function at(this: string, index: number) {
       const value = String(this);
       const length = value.length;
       let k = Math.trunc(index) || 0;
@@ -53,9 +54,9 @@ function installArrayAt(): void {
 }
 
 function installArraySearch(): void {
-  const proto = Array.prototype as any;
+  const proto = Array.prototype as unknown as Proto;
   if (typeof proto.findLast !== 'function') {
-    define(proto, 'findLast', function findLast(predicate: any, thisArg?: any) {
+    define(proto, 'findLast', function findLast(this: unknown[], predicate: (value: unknown, index: number, array: unknown[]) => unknown, thisArg?: unknown) {
       for (let i = this.length - 1; i >= 0; i--) {
         if (predicate.call(thisArg, this[i], i, this)) return this[i];
       }
@@ -63,7 +64,7 @@ function installArraySearch(): void {
     });
   }
   if (typeof proto.findLastIndex !== 'function') {
-    define(proto, 'findLastIndex', function findLastIndex(predicate: any, thisArg?: any) {
+    define(proto, 'findLastIndex', function findLastIndex(this: unknown[], predicate: (value: unknown, index: number, array: unknown[]) => unknown, thisArg?: unknown) {
       for (let i = this.length - 1; i >= 0; i--) {
         if (predicate.call(thisArg, this[i], i, this)) return i;
       }
@@ -73,19 +74,19 @@ function installArraySearch(): void {
 }
 
 function installArrayCopying(): void {
-  const proto = Array.prototype as any;
+  const proto = Array.prototype as unknown as Proto;
   if (typeof proto.toReversed !== 'function') {
-    define(proto, 'toReversed', function toReversed() {
+    define(proto, 'toReversed', function toReversed(this: unknown[]) {
       return Array.prototype.slice.call(this).reverse();
     });
   }
   if (typeof proto.toSorted !== 'function') {
-    define(proto, 'toSorted', function toSorted(compareFn?: any) {
+    define(proto, 'toSorted', function toSorted(this: unknown[], compareFn?: (a: unknown, b: unknown) => number) {
       return Array.prototype.slice.call(this).sort(compareFn);
     });
   }
   if (typeof proto.toSpliced !== 'function') {
-    define(proto, 'toSpliced', function toSpliced(start: number, deleteCount?: number, ...items: any[]) {
+    define(proto, 'toSpliced', function toSpliced(this: unknown[], start: number, deleteCount?: number, ...items: unknown[]) {
       const copy = Array.prototype.slice.call(this);
       if (arguments.length <= 1) copy.splice(start);
       else copy.splice(start, deleteCount as number, ...items);
@@ -93,7 +94,7 @@ function installArrayCopying(): void {
     });
   }
   if (typeof proto.with !== 'function') {
-    define(proto, 'with', function withAt(index: number, value: any) {
+    define(proto, 'with', function withAt(this: unknown[], index: number, value: unknown) {
       const copy = Array.prototype.slice.call(this);
       let k = Math.trunc(index) || 0;
       if (k < 0) k += copy.length;
@@ -105,13 +106,13 @@ function installArrayCopying(): void {
 }
 
 function installObjectStatics(): void {
-  const O = Object as any;
+  const O = Object as unknown as Proto;
   if (typeof O.hasOwn !== 'function') {
-    define(O, 'hasOwn', (obj: any, key: PropertyKey) => Object.prototype.hasOwnProperty.call(obj, key));
+    define(O, 'hasOwn', (obj: object, key: PropertyKey) => Object.prototype.hasOwnProperty.call(obj, key));
   }
   if (typeof O.groupBy !== 'function') {
-    define(O, 'groupBy', (items: Iterable<any>, callback: any) => {
-      const result: AnyObject = Object.create(null);
+    define(O, 'groupBy', (items: Iterable<unknown>, callback: (item: unknown, index: number) => PropertyKey) => {
+      const result: Record<PropertyKey, unknown[]> = Object.create(null);
       let index = 0;
       for (const item of items) {
         const key = callback(item, index++);
@@ -123,7 +124,7 @@ function installObjectStatics(): void {
 }
 
 function installPromiseStatics(): void {
-  const P = Promise as any;
+  const P = Promise as unknown as Proto;
   if (typeof P.withResolvers !== 'function') {
     define(P, 'withResolvers', function withResolvers<T>() {
       let resolve!: (value: T | PromiseLike<T>) => void;
@@ -136,89 +137,89 @@ function installPromiseStatics(): void {
     });
   }
   if (typeof P.try !== 'function') {
-    define(P, 'try', function promiseTry<T>(callback: (...args: any[]) => T, ...args: any[]) {
+    define(P, 'try', function promiseTry<T>(callback: (...args: unknown[]) => T, ...args: unknown[]) {
       return new Promise<T>((resolve) => resolve(callback(...args)));
     });
   }
 }
 
 function installCollections(): void {
-  const mapProto = Map.prototype as any;
+  const mapProto = Map.prototype as unknown as Proto;
   if (typeof mapProto.getOrInsert !== 'function') {
-    define(mapProto, 'getOrInsert', function getOrInsert(key: any, value: any) {
+    define(mapProto, 'getOrInsert', function getOrInsert(this: Map<unknown, unknown>, key: unknown, value: unknown) {
       if (this.has(key)) return this.get(key);
       this.set(key, value);
       return value;
     });
   }
   if (typeof mapProto.getOrInsertComputed !== 'function') {
-    define(mapProto, 'getOrInsertComputed', function getOrInsertComputed(key: any, callback: any) {
+    define(mapProto, 'getOrInsertComputed', function getOrInsertComputed(this: Map<unknown, unknown>, key: unknown, callback: (key: unknown) => unknown) {
       if (this.has(key)) return this.get(key);
       const value = callback(key);
       this.set(key, value);
       return value;
     });
   }
-  const weakProto = WeakMap.prototype as any;
+  const weakProto = WeakMap.prototype as unknown as Proto;
   if (typeof weakProto.getOrInsert !== 'function') {
-    define(weakProto, 'getOrInsert', function getOrInsert(key: any, value: any) {
+    define(weakProto, 'getOrInsert', function getOrInsert(this: WeakMap<object, unknown>, key: object, value: unknown) {
       if (this.has(key)) return this.get(key);
       this.set(key, value);
       return value;
     });
   }
   if (typeof weakProto.getOrInsertComputed !== 'function') {
-    define(weakProto, 'getOrInsertComputed', function getOrInsertComputed(key: any, callback: any) {
+    define(weakProto, 'getOrInsertComputed', function getOrInsertComputed(this: WeakMap<object, unknown>, key: object, callback: (key: object) => unknown) {
       if (this.has(key)) return this.get(key);
       const value = callback(key);
       this.set(key, value);
       return value;
     });
   }
-  const setProto = Set.prototype as any;
+  const setProto = Set.prototype as unknown as Proto;
   if (typeof setProto.union !== 'function') {
-    define(setProto, 'union', function union(other: Set<any>) {
+    define(setProto, 'union', function union(this: Set<unknown>, other: Set<unknown>) {
       const out = new Set(this);
       for (const value of other) out.add(value);
       return out;
     });
   }
   if (typeof setProto.intersection !== 'function') {
-    define(setProto, 'intersection', function intersection(other: Set<any>) {
-      const out = new Set<any>();
+    define(setProto, 'intersection', function intersection(this: Set<unknown>, other: Set<unknown>) {
+      const out = new Set<unknown>();
       for (const value of this) if (other.has(value)) out.add(value);
       return out;
     });
   }
   if (typeof setProto.difference !== 'function') {
-    define(setProto, 'difference', function difference(other: Set<any>) {
-      const out = new Set<any>();
+    define(setProto, 'difference', function difference(this: Set<unknown>, other: Set<unknown>) {
+      const out = new Set<unknown>();
       for (const value of this) if (!other.has(value)) out.add(value);
       return out;
     });
   }
   if (typeof setProto.symmetricDifference !== 'function') {
-    define(setProto, 'symmetricDifference', function symmetricDifference(other: Set<any>) {
-      const out = new Set<any>();
+    define(setProto, 'symmetricDifference', function symmetricDifference(this: Set<unknown>, other: Set<unknown>) {
+      const out = new Set<unknown>();
       for (const value of this) if (!other.has(value)) out.add(value);
       for (const value of other) if (!this.has(value)) out.add(value);
       return out;
     });
   }
   if (typeof setProto.isSubsetOf !== 'function') {
-    define(setProto, 'isSubsetOf', function isSubsetOf(other: Set<any>) {
+    define(setProto, 'isSubsetOf', function isSubsetOf(this: Set<unknown>, other: Set<unknown>) {
       for (const value of this) if (!other.has(value)) return false;
       return true;
     });
   }
   if (typeof setProto.isSupersetOf !== 'function') {
-    define(setProto, 'isSupersetOf', function isSupersetOf(other: Set<any>) {
+    define(setProto, 'isSupersetOf', function isSupersetOf(this: Set<unknown>, other: Set<unknown>) {
       for (const value of other) if (!this.has(value)) return false;
       return true;
     });
   }
   if (typeof setProto.isDisjointFrom !== 'function') {
-    define(setProto, 'isDisjointFrom', function isDisjointFrom(other: Set<any>) {
+    define(setProto, 'isDisjointFrom', function isDisjointFrom(this: Set<unknown>, other: Set<unknown>) {
       for (const value of this) if (other.has(value)) return false;
       return true;
     });
@@ -226,7 +227,7 @@ function installCollections(): void {
 }
 
 function installUrlAndMath(): void {
-  const U = URL as any;
+  const U = URL as unknown as Proto;
   if (typeof U.parse !== 'function') {
     define(U, 'parse', (url: string, base?: string) => {
       try {
@@ -236,7 +237,7 @@ function installUrlAndMath(): void {
       }
     });
   }
-  const M = Math as any;
+  const M = Math as unknown as Proto;
   if (typeof M.sumPrecise !== 'function') {
     define(M, 'sumPrecise', (values: Iterable<number>) => {
       let total = 0;
@@ -253,9 +254,9 @@ function installUrlAndMath(): void {
  * "undefined is not a function (near '...i of e...')".
  */
 function installReadableStreamAsyncIterator(): void {
-  const g = globalThis as AnyObject;
-  const ReadableStreamCtor = g.ReadableStream;
-  const asyncSymbol = (Symbol as any).asyncIterator;
+  const g = globalThis as unknown as AnyObject;
+  const ReadableStreamCtor = g.ReadableStream as { prototype: Record<symbol, unknown> } | undefined;
+  const asyncSymbol = (Symbol as unknown as Record<string, unknown>).asyncIterator;
   if (
     !ReadableStreamCtor ||
     typeof asyncSymbol !== 'symbol' ||
@@ -264,7 +265,7 @@ function installReadableStreamAsyncIterator(): void {
     return;
   }
 
-  define(ReadableStreamCtor.prototype, asyncSymbol, function asyncIterator() {
+  define(ReadableStreamCtor.prototype, asyncSymbol, function asyncIterator(this: ReadableStream<unknown>) {
     const reader = this.getReader();
     return {
       next() {
@@ -290,14 +291,14 @@ function installReadableStreamAsyncIterator(): void {
 }
 
 /** Cópia profunda simples para navegadores sem `structuredClone`. */
-function cloneFallback(value: any, seen: Map<any, any>): any {
+function cloneFallback(value: unknown, seen: Map<object, unknown>): unknown {
   if (value === null || typeof value !== 'object') return value;
   if (seen.has(value)) return seen.get(value);
 
   if (value instanceof ArrayBuffer) return value.slice(0);
   if (ArrayBuffer.isView(value)) {
     const buffer = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
-    return new (value.constructor as any)(buffer);
+    return new (value.constructor as new (buffer: ArrayBuffer) => unknown)(buffer);
   }
   if (value instanceof Date) return new Date(value.getTime());
   if (value instanceof RegExp) return new RegExp(value.source, value.flags);
@@ -314,14 +315,14 @@ function cloneFallback(value: any, seen: Map<any, any>): any {
     return out;
   }
   if (Array.isArray(value)) {
-    const out: any[] = [];
+    const out: unknown[] = [];
     seen.set(value, out);
     for (const v of value) out.push(cloneFallback(v, seen));
     return out;
   }
   const out = Object.create(Object.getPrototypeOf(value));
   seen.set(value, out);
-  for (const key of Object.keys(value)) out[key] = cloneFallback(value[key], seen);
+  for (const key of Object.keys(value)) out[key] = cloneFallback((value as Record<string, unknown>)[key], seen);
   return out;
 }
 
@@ -330,17 +331,17 @@ function cloneFallback(value: any, seen: Map<any, any>): any {
  * thread principal (porque o Web Worker teria as mesmas APIs ausentes).
  */
 export function installPdfPolyfills(): { needsMainThreadWorker: boolean } {
-  const g = globalThis as AnyObject;
-  const asyncSymbol = (Symbol as any).asyncIterator;
-  const hasWithResolvers = typeof g.Promise?.withResolvers === 'function';
-  const hasAt = typeof (Array.prototype as any).at === 'function';
-  const hasFindLast = typeof (Array.prototype as any).findLast === 'function';
-  const hasHasOwn = typeof (Object as any).hasOwn === 'function';
+  const g = globalThis as unknown as AnyObject;
+  const asyncSymbol = (Symbol as unknown as Record<string, unknown>).asyncIterator;
+  const hasWithResolvers = typeof (g.Promise as Proto | undefined)?.withResolvers === 'function';
+  const hasAt = typeof (Array.prototype as unknown as Proto).at === 'function';
+  const hasFindLast = typeof (Array.prototype as unknown as Proto).findLast === 'function';
+  const hasHasOwn = typeof (Object as unknown as Proto).hasOwn === 'function';
   const hasStructuredClone = typeof g.structuredClone === 'function';
   const hasStreamAsyncIterator =
     !g.ReadableStream ||
     typeof asyncSymbol !== 'symbol' ||
-    typeof g.ReadableStream.prototype[asyncSymbol] === 'function';
+    typeof (g.ReadableStream as { prototype: Record<symbol, unknown> }).prototype[asyncSymbol] === 'function';
 
   const needsMainThreadWorker =
     !hasWithResolvers ||
@@ -360,7 +361,7 @@ export function installPdfPolyfills(): { needsMainThreadWorker: boolean } {
   installReadableStreamAsyncIterator();
 
   if (!hasStructuredClone) {
-    define(g, 'structuredClone', (value: any) => cloneFallback(value, new Map()));
+    define(g, 'structuredClone', (value: unknown) => cloneFallback(value, new Map()));
   }
 
   return { needsMainThreadWorker };

@@ -74,7 +74,7 @@ describe('isDuplicate / markImported / filterDuplicates', () => {
       amount: 100,
       installment: 1,
       totalInstallments: 3,
-    } as any);
+    });
     // Próxima fatura traz a parcela 2/3 com valor levemente ajustado
     expect(
       isDuplicate(groups, byDate, tx({ date: '2026-09-12', amount: 100.4, installmentNumber: 2, installmentTotal: 3 }))

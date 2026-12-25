@@ -35,10 +35,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(405).json({ error: 'method-not-allowed' });
   }
 
-  const singleParam = firstString(req.query.cnpj as any);
-  const batchParam = firstString(req.query.cnpjs as any);
-  const dateParam = firstString(req.query.date as any).trim();
-  const subclass = firstString(req.query.subclass as any).trim() || null;
+  const singleParam = firstString(req.query.cnpj);
+  const batchParam = firstString(req.query.cnpjs);
+  const dateParam = firstString(req.query.date).trim();
+  const subclass = firstString(req.query.subclass).trim() || null;
 
   const todayIso = brazilTodayIso();
 
@@ -68,7 +68,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     try {
       const quotes = await getLatestFundQuotes(list, subclass);
-      const found: Record<string, any> = {};
+      const found: Record<string, unknown> = {};
       const errors: string[] = [];
       for (const cnpj of list) {
         if (quotes[cnpj]) found[cnpj] = quotes[cnpj];
@@ -76,8 +76,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
       res.setHeader('Cache-Control', 'public, s-maxage=1800, stale-while-revalidate=3600');
       return res.status(200).json({ quotes: found, errors, fetchedAt: new Date().toISOString() });
-    } catch (error: any) {
-      console.error('[fund-quote] falha ao consultar CVM:', error?.message || error);
+    } catch (error) {
+      console.error('[fund-quote] falha ao consultar CVM:', (error instanceof Error ? error.message : undefined) || error);
       return res.status(502).json({ error: 'cvm-unavailable' });
     }
   }
@@ -102,8 +102,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       errors: [],
       fetchedAt: new Date().toISOString(),
     });
-  } catch (error: any) {
-    console.error('[fund-quote] falha ao consultar CVM:', error?.message || error);
+  } catch (error) {
+    console.error('[fund-quote] falha ao consultar CVM:', (error instanceof Error ? error.message : undefined) || error);
     return res.status(502).json({ error: 'cvm-unavailable' });
   }
 }

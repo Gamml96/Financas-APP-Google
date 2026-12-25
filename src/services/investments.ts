@@ -29,7 +29,7 @@ export interface Investment {
   type: InvestmentType;
   /** Valor atual total (R$) para fundos e renda fixa — usado como fallback/override manual */
   manualValue?: number;
-  manualValueAt?: any;
+  manualValueAt?: unknown;
   /** CNPJ da classe do fundo (14 dígitos, sem máscara) */
   fundCnpj?: string;
   /** ID da subclasse de cotas, quando o fundo tiver mais de uma */
@@ -37,8 +37,8 @@ export interface Investment {
   /** Configuração de rentabilidade da renda fixa (pré ou pós-fixada) */
   fixedIncome?: FixedIncomeConfig;
   notes?: string;
-  createdAt?: any;
-  updatedAt?: any;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface InvestmentOperation {
@@ -46,7 +46,7 @@ export interface InvestmentOperation {
   userId: string;
   investmentId: string;
   type: InvestmentOperationType;
-  date: any;
+  date: unknown;
   /** Quantidade de unidades/cotas (fundos: cotas convertidas pela cota da data) */
   quantity: number;
   /** Preço por unidade/cota (fundos: valor da cota usado na conversão) */
@@ -61,7 +61,7 @@ export interface InvestmentOperation {
   correctionValue?: number;
   /** Ajuste: quantas unidades/cotas foram corrigidas */
   correctionQuantity?: number;
-  createdAt?: any;
+  createdAt?: unknown;
 }
 
 export const INVESTMENT_TYPE_ORDER: InvestmentType[] = ['stock', 'fii', 'etf', 'fund', 'fixed_income'];
@@ -136,17 +136,20 @@ export function isTickerInvestment(type: InvestmentType): boolean {
 }
 
 /** Converte Timestamp do Firestore / Date / string em Date (sem quebrar). */
-export function toDate(value: any): Date {
+export function toDate(value: unknown): Date {
   if (!value) return new Date(0);
   if (value instanceof Date) return value;
-  if (typeof value?.toDate === 'function') return value.toDate();
-  if (typeof value?.seconds === 'number') return new Date(value.seconds * 1000);
-  const parsed = new Date(value);
+  if (typeof value === 'object') {
+    const ts = value as { toDate?: unknown; seconds?: unknown };
+    if (typeof ts.toDate === 'function') return (ts.toDate as () => Date)();
+    if (typeof ts.seconds === 'number') return new Date(ts.seconds * 1000);
+  }
+  const parsed = new Date(value as string | number);
   return isNaN(parsed.getTime()) ? new Date(0) : parsed;
 }
 
 /** Data local no formato YYYY-MM-DD (para input type="date"). */
-export function toIsoDate(value: any): string {
+export function toIsoDate(value: unknown): string {
   const d = toDate(value);
   if (!d.getTime()) return '';
   const y = d.getFullYear();

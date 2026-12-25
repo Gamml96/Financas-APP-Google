@@ -28,8 +28,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const results = await searchFunds(query, 20);
     res.setHeader('Cache-Control', 'public, s-maxage=86400, stale-while-revalidate=604800');
     return res.status(200).json({ results, fetchedAt: new Date().toISOString() });
-  } catch (error: any) {
-    console.error('[fund-search] falha ao consultar CVM:', error?.message || error);
+  } catch (error) {
+    console.error('[fund-search] falha ao consultar CVM:', (error instanceof Error ? error.message : undefined) || error);
     return res.status(502).json({ error: 'cvm-unavailable' });
   }
 }

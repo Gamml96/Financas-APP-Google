@@ -168,7 +168,7 @@ function detectBank(text: string): 'btg' | 'c6' | 'nubank' | 'mercadopago' {
 }
 
 function parseHeaderBTG(text: string): Omit<ParsedFatura, 'transactions' | 'warnings' | 'bankName'> & { bankName: string } {
-  const info: any = { bankName: 'BTG Pactual', totals: {} };
+  const info: Omit<ParsedFatura, 'transactions' | 'warnings'> = { bankName: 'BTG Pactual', totals: {} };
 
   const faturaMatch = text.match(/fatura de\s+([A-Za-zçÇãÃéÉêÊ]+)\s+de\s+(\d{4})/i);
   if (faturaMatch) {
@@ -209,7 +209,7 @@ function parseHeaderBTG(text: string): Omit<ParsedFatura, 'transactions' | 'warn
 }
 
 function parseHeaderC6(text: string): Omit<ParsedFatura, 'transactions' | 'warnings' | 'bankName'> & { bankName: string } {
-  const info: any = { bankName: 'C6 Bank', totals: {} };
+  const info: Omit<ParsedFatura, 'transactions' | 'warnings'> = { bankName: 'C6 Bank', totals: {} };
 
   const vencIso = text.match(/Vencimento:\s*(\d{2})\/(\d{2})\/(\d{4})/);
   if (vencIso) {
@@ -268,7 +268,7 @@ function parseHeaderC6(text: string): Omit<ParsedFatura, 'transactions' | 'warni
 }
 
 function parseHeaderMercadoPago(text: string): Omit<ParsedFatura, 'transactions' | 'warnings' | 'bankName'> & { bankName: string } {
-  const info: any = { bankName: 'Mercado Pago', totals: {} };
+  const info: Omit<ParsedFatura, 'transactions' | 'warnings'> = { bankName: 'Mercado Pago', totals: {} };
 
   // "Vence em \n 14/04/2026" ou "Vencimento: 14/04/2026"
   const vencMatch = text.match(/(?:Vence em|Vencimento:)\s*(\d{2})\/(\d{2})\/(\d{4})/i);
@@ -307,7 +307,7 @@ function parseHeaderMercadoPago(text: string): Omit<ParsedFatura, 'transactions'
 }
 
 export function parseHeaderNubank(text: string): Omit<ParsedFatura, 'transactions' | 'warnings' | 'bankName'> & { bankName: string } {
-  const info: any = { bankName: 'Nubank', totals: {} };
+  const info: Omit<ParsedFatura, 'transactions' | 'warnings'> = { bankName: 'Nubank', totals: {} };
 
   // "Data de vencimento: 03 NOV 2026"
   const vencMatch = text.match(/Data de vencimento:\s*(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})/i);

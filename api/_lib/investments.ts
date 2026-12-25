@@ -57,14 +57,14 @@ export interface Investment {
   ticker?: string | null;
   type: InvestmentType;
   manualValue?: number | null;
-  manualValueAt?: any;
+  manualValueAt?: unknown;
   fundCnpj?: string | null;
   fundSubclass?: string | null;
   fixedIncome?: FixedIncomeConfig | null;
   notes?: string | null;
   externalId?: string | null;
-  createdAt?: any;
-  updatedAt?: any;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface InvestmentOperation {
@@ -72,7 +72,7 @@ export interface InvestmentOperation {
   userId: string;
   investmentId: string;
   type: InvestmentOperationType;
-  date: any;
+  date: unknown;
   quantity: number;
   unitPrice: number;
   amount: number;
@@ -84,8 +84,8 @@ export interface InvestmentOperation {
   correctionValue?: number | null;
   /** Ajuste: quantas unidades/cotas foram corrigidas */
   correctionQuantity?: number | null;
-  createdAt?: any;
-  updatedAt?: any;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export function isTickerInvestment(type: string): boolean {
@@ -109,12 +109,15 @@ export function round8(value: number): number {
 }
 
 /** Converte Timestamp do Firestore / Date / string em Date (sem quebrar). */
-export function toDate(value: any): Date {
+export function toDate(value: unknown): Date {
   if (!value) return new Date(0);
   if (value instanceof Date) return value;
-  if (typeof value?.toDate === 'function') return value.toDate();
-  if (typeof value?.seconds === 'number') return new Date(value.seconds * 1000);
-  const parsed = new Date(value);
+  if (typeof value === 'object') {
+    const ts = value as { toDate?: unknown; seconds?: unknown };
+    if (typeof ts.toDate === 'function') return (ts.toDate as () => Date)();
+    if (typeof ts.seconds === 'number') return new Date(ts.seconds * 1000);
+  }
+  const parsed = new Date(value as string | number);
   return isNaN(parsed.getTime()) ? new Date(0) : parsed;
 }
 
@@ -126,7 +129,7 @@ const SP_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
 });
 
 /** Data no calendário de São Paulo (YYYY-MM-DD), sem depender do TZ do servidor. */
-export function toIsoDateSP(value: any): string {
+export function toIsoDateSP(value: unknown): string {
   const date = toDate(value);
   if (!date.getTime()) return '';
   const parts = SP_DATE_FORMATTER.formatToParts(date);
@@ -553,15 +556,18 @@ export function estimateFixedIncomeQuotas(
 
   let totalQuotas = anchorInfo ? anchorInfo.anchor.value / baseQuota : 0;
   for (const entry of entries) {
-    const quotaAtDate =
-      baseQuota * growthFactor(config, baseDate, entry.effectiveDate, indices);
-    if (quotaAtDate === null || !Number.isFinite(quotaAtDate) || quotaAtDate <= 0) return null;
+    const factor = growthFactor(config, baseDate, entry.effectiveDate, indices);
+    if (factor === null) return null;
+    const quotaAtDate = baseQuota * factor;
+    if (!Number.isFinite(quotaAtDate) || quotaAtDate <= 0) return null;
     const quotas = entry.amount / quotaAtDate;
     totalQuotas += entry.type === 'sell' ? -quotas : quotas;
   }
 
-  const currentQuota = baseQuota * growthFactor(config, baseDate, todayIso, indices);
-  if (currentQuota === null || !Number.isFinite(currentQuota) || currentQuota <= 0) return null;
+  const currentFactor = growthFactor(config, baseDate, todayIso, indices);
+  if (currentFactor === null) return null;
+  const currentQuota = baseQuota * currentFactor;
+  if (!Number.isFinite(currentQuota) || currentQuota <= 0) return null;
 
   return {
     quantity: Math.max(0, totalQuotas),
@@ -1087,7 +1093,7 @@ export interface TickerQuote {
 const TICKER_RE = /^[A-Z0-9]{2,12}$/;
 const QUOTE_TIMEOUT_MS = 7000;
 
-async function fetchJson(url: string, timeoutMs = QUOTE_TIMEOUT_MS, bearerToken?: string): Promise<any | null> {
+async function fetchJson(url: string, timeoutMs = QUOTE_TIMEOUT_MS, bearerToken?: string): Promise<Record<string, unknown> | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -1111,7 +1117,8 @@ async function fetchYahooQuote(ticker: string): Promise<TickerQuote | null> {
   const data = await fetchJson(
     `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1d`
   );
-  const meta = data?.chart?.result?.[0]?.meta;
+  const chart = data?.chart as { result?: Array<{ meta?: Record<string, unknown> }> } | undefined;
+  const meta = chart?.result?.[0]?.meta;
   const price = Number(meta?.regularMarketPrice);
   if (!meta || !Number.isFinite(price) || price <= 0) return null;
   const marketTime = Number(meta.regularMarketTime);
@@ -1133,12 +1140,12 @@ async function fetchBrapiQuote(ticker: string): Promise<TickerQuote | null> {
     QUOTE_TIMEOUT_MS,
     token
   );
-  const item = data?.results?.[0];
+  const item = (data?.results as Array<Record<string, unknown>> | undefined)?.[0];
   const price = Number(item?.regularMarketPrice);
   if (!item || !Number.isFinite(price) || price <= 0) return null;
   let updatedAt: string | null = null;
   if (item.regularMarketTime) {
-    const parsed = new Date(item.regularMarketTime);
+    const parsed = new Date(item.regularMarketTime as string | number);
     updatedAt = isNaN(parsed.getTime()) ? null : parsed.toISOString();
   }
   return {
