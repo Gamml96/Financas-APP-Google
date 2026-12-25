@@ -1924,8 +1924,8 @@ function InvestmentDetailModal({
                           >
                             {isAdjust
                               ? operation.adjustMode === 'initial'
-                                ? 'Ajuste inicial'
-                                : 'Ajuste'
+                                ? 'Redefinir posição'
+                                : 'Corrigir quantidade'
                               : isBuy
                                 ? info.buyLabel
                                 : info.sellLabel}
