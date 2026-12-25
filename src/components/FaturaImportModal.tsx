@@ -59,7 +59,6 @@ interface FaturaImportModalProps {
   /** Callback ao fechar o modal */
   onClose: () => void;
   /** Se true, mostra botão "Ver JSON" em vez de importar */
-  isTestMode?: boolean;
 }
 
 type Step = 'select' | 'password' | 'processing' | 'account' | 'preview' | 'done' | 'error';
@@ -71,7 +70,7 @@ const PROCESSING_STEPS = [
   'Conferindo os totais da fatura...',
 ];
 
-export default function FaturaImportModal({ onClose, onImport, accounts, categories = [], learnedCategories = {}, onLearnCategory, isTestMode = false }: FaturaImportModalProps) {
+export default function FaturaImportModal({ onClose, onImport, accounts, categories = [], learnedCategories = {}, onLearnCategory }: FaturaImportModalProps) {
   const [step, setStep] = useState<Step>('select');
   const [file, setFile] = useState<File | null>(null);
   const [result, setResult] = useState<FaturaResult | null>(null);
@@ -989,7 +988,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
                 Importando...
               </>
             ) : (
-              isTestMode ? 'Mostrar JSON extraído' : 'Importar lançamentos'
+              'Importar lançamentos'
             )}
           </button>
         )}
