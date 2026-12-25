@@ -104,10 +104,10 @@ describe('validateBackup / summarizeBackup', () => {
 
   it('rejeita formato errado, coleção desconhecida e id duplicado', () => {
     expect(validateBackup({ format: 'outro', version: 1, uid: 'x', collections: {} }).length).toBeGreaterThan(0);
-    const desconhecida = structuredClone(SYNTHETIC_BACKUP) as any;
+    const desconhecida = structuredClone(SYNTHETIC_BACKUP) as typeof SYNTHETIC_BACKUP & { collections: Record<string, unknown[]> };
     desconhecida.collections.apiKeys = [];
     expect(validateBackup(desconhecida).some((e: string) => e.includes('apiKeys'))).toBe(true);
-    const duplicado = structuredClone(SYNTHETIC_BACKUP) as any;
+    const duplicado = structuredClone(SYNTHETIC_BACKUP);
     duplicado.collections.transactions.push(duplicado.collections.transactions[0]);
     expect(validateBackup(duplicado).some((e: string) => e.includes('duplicado'))).toBe(true);
   });

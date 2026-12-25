@@ -116,7 +116,7 @@ export async function fetchQuotes(
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  let data: { quotes?: Record<string, any> };
+  let data: { quotes?: Record<string, Record<string, unknown>> };
   try {
     const response = await fetch(`/api/quotes?tickers=${encodeURIComponent(toFetch.join(','))}`, {
       headers: { Accept: 'application/json' },

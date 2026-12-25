@@ -95,8 +95,9 @@ function writeCache(cache: Record<string, CachedFundQuote>): void {
   }
 }
 
-function normalizeQuote(raw: any, fallbackCnpj: string): FundQuote | null {
-  if (!raw) return null;
+function normalizeQuote(rawInput: unknown, fallbackCnpj: string): FundQuote | null {
+  if (!rawInput || typeof rawInput !== 'object') return null;
+  const raw = rawInput as Record<string, unknown>;
   const quota = Number(raw.quota);
   const date = String(raw.date || '');
   const cnpj = normalizeCnpj(raw.cnpj || fallbackCnpj);
@@ -109,11 +110,14 @@ function normalizeQuote(raw: any, fallbackCnpj: string): FundQuote | null {
     ...(Array.isArray(raw.subclasses)
       ? {
           subclasses: raw.subclasses
-            .map((item: any) => ({
-              id: item?.id === null || item?.id === undefined ? null : String(item.id),
-              quota: Number(item?.quota),
-            }))
-            .filter((item: any) => Number.isFinite(item.quota) && item.quota > 0),
+            .map((item) => {
+              const sub = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+              return {
+                id: sub.id === null || sub.id === undefined ? null : String(sub.id),
+                quota: Number(sub.quota),
+              };
+            })
+            .filter((item) => Number.isFinite(item.quota) && item.quota > 0),
         }
       : {}),
     ...(raw.requestedDate ? { requestedDate: String(raw.requestedDate) } : {}),
@@ -145,7 +149,7 @@ export function loadCachedFundQuotes(targets: FundQuoteTarget[]): Record<string,
   return out;
 }
 
-async function requestJson(url: string, timeoutMs: number): Promise<{ status: number; data: any }> {
+async function requestJson(url: string, timeoutMs: number): Promise<{ status: number; data: { quotes?: Record<string, unknown>; results?: unknown[] } | null }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -153,7 +157,7 @@ async function requestJson(url: string, timeoutMs: number): Promise<{ status: nu
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     });
-    let data: any = null;
+    let data: { quotes?: Record<string, unknown>; results?: unknown[] } | null = null;
     try {
       data = await response.json();
     } catch {
@@ -348,10 +352,13 @@ export async function searchFundsByName(query: string): Promise<FundSearchResult
   if (status !== 200) throw new Error(`Falha na busca de fundos (${status})`);
   if (!Array.isArray(data?.results)) return [];
   return data.results
-    .map((item: any) => ({
-      cnpj: normalizeCnpj(item?.cnpj),
-      name: String(item?.name || '').trim(),
-      type: String(item?.type || '').trim(),
-    }))
+    .map((item) => {
+      const row = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      return {
+        cnpj: normalizeCnpj(row.cnpj as string),
+        name: String(row.name || '').trim(),
+        type: String(row.type || '').trim(),
+      };
+    })
     .filter((item: FundSearchResult) => item.cnpj.length === 14 && item.name.length > 0);
 }

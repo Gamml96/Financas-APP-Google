@@ -6,14 +6,15 @@ import { FaturaTransaction } from './faturaService';
  * quanto transa����es jǭ salvas no Firestore (installment/totalInstallments).
  */
 export interface DedupTransaction {
-  date?: any;
+  date?: unknown;
   description?: string;
-  amount?: any;
+  category?: string;
+  type?: string;
+  amount?: number | string;
   installment?: number;
   totalInstallments?: number;
   installmentNumber?: number;
   installmentTotal?: number;
-  [key: string]: any;
 }
 
 /** Normaliza o par (parcela atual, total de parcelas) dos dois formatos usados no app. */
@@ -36,10 +37,13 @@ export function toDateKey(value: unknown): string {
     date = new Date(value.length === 10 ? `${value}T00:00:00` : value);
   } else if (value instanceof Date) {
     date = value;
-  } else if (typeof (value as any).toDate === 'function') {
-    date = (value as any).toDate();
-  } else if (typeof (value as any).seconds === 'number') {
-    date = new Date((value as any).seconds * 1000);
+  } else if (typeof value === 'object') {
+    const ts = value as { toDate?: unknown; seconds?: unknown };
+    if (typeof ts.toDate === 'function') {
+      date = (ts.toDate as () => Date)();
+    } else if (typeof ts.seconds === 'number') {
+      date = new Date(ts.seconds * 1000);
+    }
   }
 
   if (!date || isNaN(date.getTime())) return '';

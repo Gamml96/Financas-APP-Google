@@ -129,7 +129,7 @@ function readInitialInvestmentsViewMode(): InvestmentsViewMode {
   }
 }
 
-function formatDateBR(value: any): string {
+function formatDateBR(value: unknown): string {
   const d = toDate(value);
   if (!d.getTime()) return '—';
   return d.toLocaleDateString('pt-BR');
@@ -621,7 +621,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       } else {
         const assetRef = doc(collection(db, 'investments'));
         const batch = writeBatch(db);
-        const assetData: Record<string, any> = {
+        const assetData: Record<string, unknown> = {
           userId,
           name: payload.name,
           type: payload.type,
@@ -1506,8 +1506,8 @@ function InvestmentDetailModal({
     try {
       await onUpdateManualValue(Math.round(parsed * 100) / 100);
       setManualSaved(true);
-    } catch (error: any) {
-      setManualError(error?.message || 'Não foi possível salvar o valor atual.');
+    } catch (error) {
+      setManualError((error instanceof Error ? error.message : undefined) || 'Não foi possível salvar o valor atual.');
     } finally {
       setSavingManual(false);
     }
@@ -1521,8 +1521,8 @@ function InvestmentDetailModal({
       await onUpdateManualValue(null);
       setManualInput('');
       setManualSaved(true);
-    } catch (error: any) {
-      setManualError(error?.message || 'Não foi possível voltar ao valor automático.');
+    } catch (error) {
+      setManualError((error instanceof Error ? error.message : undefined) || 'Não foi possível voltar ao valor automático.');
     } finally {
       setSavingManual(false);
     }
@@ -1819,7 +1819,7 @@ function InvestmentDetailModal({
                   Voltar à estimativa automática
                 </button>
               )}
-              {asset.manualValueAt && (
+              {Boolean(asset.manualValueAt) && (
                 <p className="text-[11px] text-slate-400 dark:text-slate-500">
                   Última atualização: {formatDateBR(asset.manualValueAt)}
                 </p>

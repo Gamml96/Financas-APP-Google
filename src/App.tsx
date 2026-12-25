@@ -367,7 +367,7 @@ interface ErrorBoundaryProps {
 
 interface ErrorBoundaryState {
   hasError: boolean;
-  error: any;
+  error: Error | null;
 }
 
 class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
@@ -376,11 +376,11 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
     this.state = { hasError: false, error: null };
   }
 
-  static getDerivedStateFromError(error: any) {
+  static getDerivedStateFromError(error: Error) {
     return { hasError: true, error };
   }
 
-  componentDidCatch(error: any, errorInfo: any) {
+  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
     console.error("ErrorBoundary caught an error", error, errorInfo);
   }
 
@@ -433,7 +433,7 @@ function Logo({ className, iconClassName }: { className?: string, iconClassName?
 
 function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories, onSettings, onInvoices, onBudgets, onInvestments }: {
   activeView: string,
-  setActiveView: (v: any) => void,
+  setActiveView: (v: 'dashboard' | 'invoices' | 'debit_audit' | 'investments') => void,
   onAdd: () => void,
   onAccounts: () => void,
   onCategories: () => void,
@@ -2648,7 +2648,7 @@ function AppContent() {
                         color: theme === 'dark' ? '#f8fafc' : '#1e293b'
                       }}
                       itemStyle={{ color: theme === 'dark' ? '#f8fafc' : '#1e293b' }}
-                      formatter={(value: number) => [formatCurrency(value), 'Saldo']}
+                      formatter={(value) => [formatCurrency(Number(value)), 'Saldo']}
                     />
                     <Area 
                       type="monotone" 
@@ -2765,7 +2765,7 @@ function AppContent() {
                     <div className="flex-1 h-10">
                       <select
                         value={paymentTypeFilter}
-                        onChange={(e) => setPaymentTypeFilter(e.target.value as any)}
+                        onChange={(e) => setPaymentTypeFilter(e.target.value as 'all' | 'credit' | 'debit')}
                         className="w-full h-full px-2 sm:px-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-[10px] sm:text-xs outline-none focus:ring-2 focus:ring-indigo-500/20 text-slate-700 dark:text-slate-300 cursor-pointer"
                       >
                         <option value="all">Pagamentos</option>
@@ -2915,10 +2915,10 @@ function AppContent() {
                         width={100}
                       />
                       <Tooltip 
-                        formatter={(value: number) => {
+                        formatter={(value) => {
                           const total = categoryData.reduce((acc, curr) => acc + curr.value, 0);
-                          const percent = ((value / total) * 100).toFixed(1);
-                          return [`${formatCurrency(value)} (${percent}%)`, 'Valor'];
+                          const percent = ((Number(value) / total) * 100).toFixed(1);
+                          return [`${formatCurrency(Number(value))} (${percent}%)`, 'Valor'];
                         }}
                         contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
                         cursor={{ fill: '#f8fafc', opacity: 0.1 }}
@@ -2978,10 +2978,10 @@ function AppContent() {
                           ))}
                         </Pie>
                         <Tooltip 
-                          formatter={(value: number) => {
+                          formatter={(value) => {
                             const total = categoryData.reduce((acc, curr) => acc + curr.value, 0);
-                            const percent = ((value / total) * 100).toFixed(1);
-                            return [`${formatCurrency(value)} (${percent}%)`, 'Valor'];
+                            const percent = ((Number(value) / total) * 100).toFixed(1);
+                            return [`${formatCurrency(Number(value))} (${percent}%)`, 'Valor'];
                           }}
                           contentStyle={{ 
                             backgroundColor: '#1e293b', 
@@ -3826,8 +3826,8 @@ function LoginView({ onLogin }: { onLogin: () => void }) {
     setError(null);
     try {
       await onLogin();
-    } catch (e: any) {
-      setError(e.message || 'Erro ao logar com o Google');
+    } catch (e) {
+      setError((e instanceof Error ? e.message : undefined) || 'Erro ao logar com o Google');
     }
   };
 
@@ -4186,8 +4186,8 @@ function ApiKeysManager() {
     setError('');
     try {
       setKeys(await listApiKeys());
-    } catch (err: any) {
-      setError(err?.message || 'Não foi possível carregar as chaves.');
+    } catch (err) {
+      setError((err instanceof Error ? err.message : undefined) || 'Não foi possível carregar as chaves.');
     } finally {
       setLoading(false);
     }
@@ -4214,8 +4214,8 @@ function ApiKeysManager() {
       setCreated(result);
       setLabel('');
       await load();
-    } catch (err: any) {
-      setError(err?.message || 'Não foi possível criar a chave.');
+    } catch (err) {
+      setError((err instanceof Error ? err.message : undefined) || 'Não foi possível criar a chave.');
     } finally {
       setBusy(false);
     }
@@ -4231,8 +4231,8 @@ function ApiKeysManager() {
       await revokeApiKey(key.id);
       if (created?.key.id === key.id) setCreated(null);
       await load();
-    } catch (err: any) {
-      setError(err?.message || 'Não foi possível revogar a chave.');
+    } catch (err) {
+      setError((err instanceof Error ? err.message : undefined) || 'Não foi possível revogar a chave.');
     } finally {
       setBusy(false);
     }
@@ -4545,7 +4545,7 @@ function SummaryCard({ title, amount, icon, color, trend, alertOnNegative = fals
 
 // Category Icon Helper
 function CategoryIcon({ iconName, className }: { iconName: string, className?: string }) {
-  const icons: Record<string, any> = {
+  const icons: Record<string, React.ComponentType<{ className?: string }>> = {
     DollarSign,
     Utensils,
     Home,
@@ -5715,7 +5715,7 @@ function TransactionForm({ onSubmit, onCancel, categories: allCategories, accoun
           splits: formData.isSplit ? finalSplits : null,
           updateFuture
         });
-      } catch (err: any) {
+      } catch (err) {
         setError("Ocorreu um erro ao salvar a transação. Por favor, tente novamente.");
         console.error(err);
       } finally {
@@ -7060,8 +7060,8 @@ function ImportModal({ accounts, categories, onImport, onCancel }: {
           setPreview(jsonData);
           setIsProcessing(false);
         }
-      } catch (err: any) {
-        setError("Erro ao ler arquivo: " + err.message);
+      } catch (err) {
+        setError("Erro ao ler arquivo: " + (err instanceof Error ? err.message : String(err)));
         setIsProcessing(false);
       }
     };
@@ -7171,12 +7171,12 @@ function ImportModal({ accounts, categories, onImport, onCancel }: {
       });
 
       await onImport(mappedTransactions);
-    } catch (err: any) {
-      let displayError = err.message;
+    } catch (err) {
+      let displayError = err instanceof Error ? err.message : String(err);
       try {
         // Try to parse if it's a Firestore JSON error
-        const parsed = JSON.parse(err.message);
-        displayError = parsed.error || err.message;
+        const parsed = JSON.parse(displayError);
+        displayError = parsed.error || displayError;
       } catch (e) {
         // Not JSON, use original message
       }

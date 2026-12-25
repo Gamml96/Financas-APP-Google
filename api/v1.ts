@@ -33,6 +33,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { cert, getApps, initializeApp } from 'firebase-admin/app';
 import { Timestamp, getFirestore } from 'firebase-admin/firestore';
 import type {
+  DocumentData,
   DocumentReference,
   Firestore,
   Query,
@@ -238,7 +239,7 @@ function getAdmin(): Admin {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
   if (!raw) throw new ApiError(500, 'server-misconfigured', 'Servidor sem credencial do Firebase.');
 
-  let serviceAccount: Record<string, any>;
+  let serviceAccount: Record<string, unknown>;
   try {
     serviceAccount = JSON.parse(raw);
   } catch {
@@ -247,7 +248,7 @@ function getAdmin(): Admin {
 
   const projectId = String(serviceAccount.project_id || '');
   if (!getApps().length) {
-    initializeApp({ credential: cert(serviceAccount as any), projectId });
+    initializeApp({ credential: cert(serviceAccount as Parameters<typeof cert>[0]), projectId });
   }
 
   cachedAdmin = {
@@ -304,7 +305,15 @@ async function verifyFirebaseIdToken(
   const [headerPart, payloadPart, signaturePart] = parts;
 
   let header: { alg?: string; kid?: string };
-  let payload: Record<string, any>;
+  let payload: {
+    aud?: unknown;
+    iss?: unknown;
+    exp?: unknown;
+    iat?: unknown;
+    sub?: unknown;
+    email?: unknown;
+    email_verified?: unknown;
+  };
   try {
     header = JSON.parse(base64UrlToBuffer(headerPart).toString('utf8'));
     payload = JSON.parse(base64UrlToBuffer(payloadPart).toString('utf8'));
@@ -652,7 +661,7 @@ function tsToIso(value: unknown): string | null {
   return null;
 }
 
-function serializeTransaction(id: string, data: Record<string, any>) {
+function serializeTransaction(id: string, data: DocumentData) {
   return {
     id,
     accountId: data.accountId || null,
@@ -672,7 +681,7 @@ function serializeTransaction(id: string, data: Record<string, any>) {
   };
 }
 
-function serializeAccount(id: string, data: Record<string, any>) {
+function serializeAccount(id: string, data: DocumentData) {
   return {
     id,
     name: data.name || '',
@@ -688,7 +697,7 @@ function serializeAccount(id: string, data: Record<string, any>) {
   };
 }
 
-function serializeCategory(id: string | null, data: Record<string, any>) {
+function serializeCategory(id: string | null, data: DocumentData) {
   return {
     id,
     name: String(data.name || ''),
@@ -874,7 +883,7 @@ async function handleCreateAccount(
 
   const isCredit = input.type === 'credit' || input.type === 'hybrid';
   const initialBalance = input.initialBalance ?? 0;
-  const payload: Record<string, any> = {
+  const payload: DocumentData = {
     userId: auth.uid,
     name: input.name,
     type: input.type,
@@ -949,7 +958,7 @@ async function handleUpdateAccount(
     }
   }
 
-  const changes: Record<string, any> = { ...input, updatedAt: Timestamp.now() };
+  const changes: DocumentData = { ...input, updatedAt: Timestamp.now() };
   if (input.isFavorite === true) await unsetOtherFavorites(db, auth.uid, id);
   await ref.update(changes);
   ok(res, 200, { account: serializeAccount(id, { ...current, ...changes }) });
@@ -1039,7 +1048,7 @@ async function handleCreateCategory(
   }
   if (input.parentId) await assertValidParent(db, auth, input.parentId, null);
 
-  const payload: Record<string, any> = {
+  const payload: DocumentData = {
     userId: auth.uid,
     name: input.name,
     type: input.type,
@@ -1092,7 +1101,7 @@ async function handleUpdateCategory(
   }
   if (input.parentId) await assertValidParent(db, auth, input.parentId, id);
 
-  const changes: Record<string, any> = { ...input, updatedAt: Timestamp.now() };
+  const changes: DocumentData = { ...input, updatedAt: Timestamp.now() };
   await ref.update(changes);
 
   // Lançamentos guardam a categoria pelo nome: renomear propaga para o
@@ -1382,11 +1391,11 @@ async function handleCreateTransaction(
   const groupId = installments > 1 ? randomBytes(12).toString('hex') : null;
   const collection = db.collection('transactions');
   const batch = db.batch();
-  const refs: Array<{ id: string; payload: Record<string, any> }> = [];
+  const refs: Array<{ id: string; payload: DocumentData }> = [];
 
   for (let index = 0; index < installments; index += 1) {
     const docRef = collection.doc();
-    const payload: Record<string, any> = {
+    const payload: DocumentData = {
       userId: auth.uid,
       accountId,
       amount,
@@ -1501,7 +1510,7 @@ async function handleListTransactions(
   // a consulta em blocos até juntar `limit` itens que casem com os filtros.
   const pageSize = Math.min(Math.max(limit, 50), 300);
   const maxScan = 2000;
-  const items: Array<{ id: string; data: Record<string, any> }> = [];
+  const items: Array<{ id: string; data: DocumentData }> = [];
 
   let cursorDoc: QueryDocumentSnapshot | null = null;
   let hasMore = false;
@@ -1662,7 +1671,7 @@ async function handleUpdateTransaction(
   const body = readBody(req);
   const has = (field: string) => body[field] !== undefined;
 
-  const changes: Record<string, any> = {};
+  const changes: DocumentData = {};
 
   if (has('amount')) {
     const amount = Number(body.amount);
@@ -1711,7 +1720,7 @@ async function handleUpdateTransaction(
 
   // Conta: se mudou, precisa existir e pertencer ao dono da chave.
   let accountId = String(current.accountId || '');
-  let account: Record<string, any> | null = null;
+  let account: DocumentData | null = null;
   if (has('accountId')) {
     accountId = optionalString(body, 'accountId', { max: 200, min: 1 }) as string;
     const accountSnap = await db.collection('accounts').doc(accountId).get();
@@ -1758,15 +1767,15 @@ async function handleUpdateTransaction(
     changes.category = await assertKnownCategory(db, auth, body, category, effectiveType);
   }
 
-  const audit: Record<string, any> = {
+  const audit: DocumentData = {
     updatedAt: Timestamp.now(),
     updatedVia: auth.keyId ? 'api' : 'session',
   };
 
-  let updated: Array<{ id: string; data: Record<string, any> }> = [];
+  let updated: Array<{ id: string; data: DocumentData }> = [];
 
   if (scope === 'single') {
-    const payload: Record<string, any> = { ...changes, ...audit };
+    const payload: DocumentData = { ...changes, ...audit };
     if (newDate) payload.date = normalizeInstant(newDate);
     if (explicitDueDate) {
       payload.dueDate = normalizeInstant(explicitDueDate);
@@ -1801,20 +1810,20 @@ async function handleUpdateTransaction(
       const txDate = timestampToDate(doc.data().date);
       return txDate !== null && startOfDaySP(txDate).getTime() >= currentDayStart;
     });
-    if (!targets.some((doc) => doc.id === id)) targets.push(snap as any);
+    if (!targets.some((doc) => doc.id === id)) targets.push(snap as QueryDocumentSnapshot);
 
     const offset = newDate
       ? startOfDaySP(newDate).getTime() - startOfDaySP(currentDate).getTime()
       : 0;
     const dateChanged = offset !== 0;
 
-    const writes: Array<{ ref: DocumentReference; payload: Record<string, any> }> = [];
+    const writes: Array<{ ref: DocumentReference; payload: DocumentData }> = [];
 
     for (const doc of targets) {
       const tx = doc.data() || {};
       const isCurrent = doc.id === id;
       const originalDate = timestampToDate(tx.date) || currentDate;
-      const payload: Record<string, any> = { ...changes, ...audit };
+      const payload: DocumentData = { ...changes, ...audit };
 
       let txNewDate = originalDate;
       if (isCurrent) {
@@ -1942,7 +1951,7 @@ async function handleDeleteTransaction(
     const txDate = timestampToDate(data.date);
     return txDate !== null && startOfDaySP(txDate).getTime() >= currentDayStart;
   });
-  if (!targets.some((doc) => doc.id === id)) targets.push(snap as any);
+  if (!targets.some((doc) => doc.id === id)) targets.push(snap as QueryDocumentSnapshot);
 
   const ids = targets.map((doc) => doc.id);
   for (let index = 0; index < targets.length; index += 400) {
@@ -2159,7 +2168,7 @@ function readNotesField(body: Record<string, unknown>): {
   return { provided: true, value: trimmed || null };
 }
 
-function hydrateInvestment(id: string, data: Record<string, any>): InvestmentRecord {
+function hydrateInvestment(id: string, data: DocumentData): InvestmentRecord {
   const rawType = data.type;
   const type: InvestmentType = (INVESTMENT_TYPES as readonly string[]).includes(rawType)
     ? (rawType as InvestmentType)
@@ -2182,7 +2191,7 @@ function hydrateInvestment(id: string, data: Record<string, any>): InvestmentRec
   };
 }
 
-function hydrateOperation(id: string, data: Record<string, any>): OperationRecord {
+function hydrateOperation(id: string, data: DocumentData): OperationRecord {
   const rawType = data.type;
   const type = rawType === 'sell' ? 'sell' : rawType === 'adjust' ? 'adjust' : 'buy';
   return {
@@ -3053,7 +3062,7 @@ async function handleCreateInvestment(
 
     const now = Timestamp.now();
     const assetRef = db.collection('investments').doc();
-    const assetData: Record<string, any> = {
+    const assetData: DocumentData = {
       userId: auth.uid,
       name,
       type,
@@ -3078,7 +3087,7 @@ async function handleCreateInvestment(
     let initialOpRecord: OperationRecord | null = null;
     if (initialDraft) {
       const opRef = db.collection('investmentOperations').doc();
-      const opData: Record<string, any> = {
+      const opData: DocumentData = {
         userId: auth.uid,
         investmentId: assetRef.id,
         type: initialDraft.type,
@@ -3123,7 +3132,7 @@ async function handleUpdateInvestment(
   const current = await loadOwnedInvestment(db, auth.uid, id);
   const operations = await loadAssetOperations(db, auth.uid, id);
   const body = readBody(req);
-  const updates: Record<string, any> = {};
+  const updates: DocumentData = {};
   const now = Timestamp.now();
 
   if (hasOwnField(body, 'name')) {
@@ -3324,7 +3333,7 @@ async function handleCreateInvestmentOperation(
 
     const now = Timestamp.now();
     const opRef = db.collection('investmentOperations').doc();
-    const opData: Record<string, any> = {
+    const opData: DocumentData = {
       userId: auth.uid,
       investmentId: id,
       type: draft.type,
@@ -3397,7 +3406,7 @@ async function handleUpdateInvestmentOperation(
   await assertSellAllowed(asset, existingOps, editing, draft);
 
   const now = Timestamp.now();
-  const updates: Record<string, any> = {
+  const updates: DocumentData = {
     type: draft.type,
     quantity: draft.quantity,
     unitPrice: draft.unitPrice,

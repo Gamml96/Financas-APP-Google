@@ -152,14 +152,14 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
       }
 
       setStep('account');
-    } catch (err: any) {
+    } catch (err) {
       // Fatura protegida: pede a senha em vez de mostrar erro
-      if (err?.name === 'PdfPasswordError') {
-        setPasswordIncorrect(Boolean(err.incorrect));
+      if (err instanceof Error && err.name === 'PdfPasswordError') {
+        setPasswordIncorrect(Boolean((err as Error & { incorrect?: unknown }).incorrect));
         setStep('password');
         return;
       }
-      setError(err?.message || String(err));
+      setError((err instanceof Error ? err.message : undefined) || String(err));
       setStep('error');
     }
   };
@@ -282,8 +282,8 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
       });
       setSummary(importSummary);
       setStep('done');
-    } catch (err: any) {
-      setError('Erro ao importar: ' + (err?.message || String(err)));
+    } catch (err) {
+      setError('Erro ao importar: ' + ((err instanceof Error ? err.message : undefined) || String(err)));
       setStep('error');
     } finally {
       setIsImporting(false);
@@ -666,7 +666,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
                     "border-t border-slate-50 dark:border-slate-800 transition-colors",
                     isEditing ? "bg-indigo-50/50 dark:bg-indigo-900/20" : "hover:bg-slate-50 dark:hover:bg-slate-800/50"
                   )}>
-                    {!isEditing ? (
+                    {!isEditing || !editForm ? (
                       <div className="group flex items-start gap-3 p-3 border-b border-slate-100 dark:border-slate-800 last:border-b-0 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
                         <div className="text-xs text-slate-400 dark:text-slate-500 w-20 flex-shrink-0 pt-0.5">{tx.date}</div>
                         <div className="flex-1 min-w-0">
@@ -725,7 +725,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
                             <input
                               type="date"
                               value={editForm.date}
-                              onChange={(e) => setEditForm({ ...editForm, date: e.target.value })}
+                              onChange={(e) => setEditForm((prev) => (prev ? { ...prev, date: e.target.value } : prev))}
                               className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                             />
                           </div>
@@ -735,7 +735,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
                               type="number"
                               step="0.01"
                               value={editForm.amount}
-                              onChange={(e) => setEditForm({ ...editForm, amount: e.target.value })}
+                              onChange={(e) => setEditForm((prev) => (prev ? { ...prev, amount: e.target.value } : prev))}
                               className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                             />
                           </div>
@@ -745,7 +745,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
                           <input
                             type="text"
                             value={editForm.description}
-                            onChange={(e) => setEditForm({ ...editForm, description: e.target.value })}
+                            onChange={(e) => setEditForm((prev) => (prev ? { ...prev, description: e.target.value } : prev))}
                             className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                           />
                         </div>
@@ -754,7 +754,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
                             <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-1">Categoria</label>
                             <select
                               value={editForm.category}
-                              onChange={(e) => setEditForm({ ...editForm, category: e.target.value })}
+                              onChange={(e) => setEditForm((prev) => (prev ? { ...prev, category: e.target.value } : prev))}
                               className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                             >
                               {categoryOptions.map((cat) => (
@@ -766,7 +766,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
                             <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-1">Tipo</label>
                             <select
                               value={editForm.type}
-                              onChange={(e) => setEditForm({ ...editForm, type: e.target.value as any })}
+                              onChange={(e) => setEditForm((prev) => (prev ? { ...prev, type: e.target.value as 'purchase' | 'fee' | 'refund' } : prev))}
                               className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                             >
                               <option value="purchase">Compra</option>
@@ -782,11 +782,15 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
                               value={`${editForm.installmentNumber ?? ''}/${editForm.installmentTotal ?? ''}`}
                               onChange={(e) => {
                                 const [n, m] = e.target.value.split('/');
-                                setEditForm({
-                                  ...editForm,
-                                  installmentNumber: n ? parseInt(n) : undefined,
-                                  installmentTotal: m ? parseInt(m) : undefined,
-                                });
+                                setEditForm((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        installmentNumber: n ? parseInt(n) : undefined,
+                                        installmentTotal: m ? parseInt(m) : undefined,
+                                      }
+                                    : prev
+                                );
                               }}
                               className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                             />

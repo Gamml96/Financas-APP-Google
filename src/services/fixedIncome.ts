@@ -459,15 +459,18 @@ export function estimateFixedIncomeQuotas(
 
   let totalQuotas = anchorInfo ? anchorInfo.anchor.value / baseQuota : 0;
   for (const entry of entries) {
-    const quotaAtDate =
-      baseQuota * growthFactor(config, baseDate, entry.effectiveDate, indices);
-    if (quotaAtDate === null || !Number.isFinite(quotaAtDate) || quotaAtDate <= 0) return null;
+    const factor = growthFactor(config, baseDate, entry.effectiveDate, indices);
+    if (factor === null) return null;
+    const quotaAtDate = baseQuota * factor;
+    if (!Number.isFinite(quotaAtDate) || quotaAtDate <= 0) return null;
     const quotas = entry.amount / quotaAtDate;
     totalQuotas += entry.type === 'sell' ? -quotas : quotas;
   }
 
-  const currentQuota = baseQuota * growthFactor(config, baseDate, todayIso, indices);
-  if (currentQuota === null || !Number.isFinite(currentQuota) || currentQuota <= 0) return null;
+  const currentFactor = growthFactor(config, baseDate, todayIso, indices);
+  if (currentFactor === null) return null;
+  const currentQuota = baseQuota * currentFactor;
+  if (!Number.isFinite(currentQuota) || currentQuota <= 0) return null;
 
   return {
     quantity: Math.max(0, totalQuotas),
@@ -507,12 +510,13 @@ function parseSeries(raw: unknown): Array<[string, number]> {
   return out;
 }
 
-function parseIndicesPayload(raw: any): IndicesData {
+function parseIndicesPayload(raw: unknown): IndicesData {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   return {
-    cdi: parseSeries(raw?.cdi),
-    selic: parseSeries(raw?.selic),
-    ipca: parseSeries(raw?.ipca),
-    fetchedAt: typeof raw?.fetchedAt === 'string' ? raw.fetchedAt : undefined,
+    cdi: parseSeries(obj.cdi),
+    selic: parseSeries(obj.selic),
+    ipca: parseSeries(obj.ipca),
+    fetchedAt: typeof obj.fetchedAt === 'string' ? obj.fetchedAt : undefined,
   };
 }
 

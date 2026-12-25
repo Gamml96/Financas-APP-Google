@@ -405,8 +405,8 @@ export function InvestmentAssetModal({
         initialOperation
       );
       onClose();
-    } catch (err: any) {
-      setError(err?.message || 'Não foi possível salvar o investimento. Tente novamente.');
+    } catch (err) {
+      setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar o investimento. Tente novamente.');
       setSaving(false);
     }
   };
@@ -1173,8 +1173,8 @@ export function InvestmentOperationModal({
             adjustMode,
           });
           onClose();
-        } catch (err: any) {
-          setError(err?.message || 'Não foi possível salvar a conferência. Tente novamente.');
+        } catch (err) {
+          setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar a conferência. Tente novamente.');
           setSaving(false);
         }
         return;
@@ -1197,8 +1197,8 @@ export function InvestmentOperationModal({
           adjustMode,
         });
         onClose();
-      } catch (err: any) {
-        setError(err?.message || 'Não foi possível salvar a conferência. Tente novamente.');
+      } catch (err) {
+        setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar a conferência. Tente novamente.');
         setSaving(false);
       }
       return;
@@ -1232,8 +1232,8 @@ export function InvestmentOperationModal({
           amount: roundedAmount,
         });
         onClose();
-      } catch (err: any) {
-        setError(err?.message || 'Não foi possível salvar a operação. Tente novamente.');
+      } catch (err) {
+        setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar a operação. Tente novamente.');
         setSaving(false);
       }
       return;
@@ -1268,8 +1268,8 @@ export function InvestmentOperationModal({
         amount: Math.round(parsedAmount * 100) / 100,
       });
       onClose();
-    } catch (err: any) {
-      setError(err?.message || 'Não foi possível salvar a operação. Tente novamente.');
+    } catch (err) {
+      setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar a operação. Tente novamente.');
       setSaving(false);
     }
   };
