@@ -25,6 +25,7 @@ import { filterDuplicates, hashGroupId, transactionKey } from './services/fatura
 import { buildFaturaSchedule } from './services/faturaSchedule';
 import { type FaturaTransaction } from './services/faturaService';
 import { invoiceKey, summarizeInvoices, toDateKey } from './services/invoicePayments';
+import { appliesToPaidStatus, defaultPaidForNewTx, effectiveBalanceDate, isOpen } from './services/paidStatus';
 import { type PushStatus, disablePush, enablePush, syncPush } from './services/pushNotifications';
 import { type Account, type AccountInput, type Budget, type Category, type CategoryInput, type Transaction, type TransactionFormData, type TransactionPayload, type UserProfile, type UserProfileUpdate } from './types';
 import { cn } from './utils/cn';
@@ -108,7 +109,7 @@ function AppContent() {
   const [listMode, setListMode] = useState<'detailed' | 'compact'>('compact');
   const [filterMonth, setFilterMonth] = useState(new Date());
   const [dateRange, setDateRange] = useState<{ start: string; end: string } | null>(null);
-  const [typeFilter, setTypeFilter] = useState<'all' | 'income' | 'expense'>('all');
+  const [typeFilter, setTypeFilter] = useState<'all' | 'income' | 'expense' | 'open'>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [paymentTypeFilter, setPaymentTypeFilter] = useState<'all' | 'credit' | 'debit'>('all');
   const [searchTerm, setSearchTerm] = useState('');
@@ -380,6 +381,8 @@ function AppContent() {
             dueDate,
           });
         } else {
+          // Débito já pago (marcado) não avisa; aberto e legado avisam.
+          if (tx.isPaid === true) continue;
           upcomingBills.push({
             id: tx.id,
             description: tx.description || '',
@@ -682,7 +685,9 @@ function AppContent() {
   const displayTransactions = useMemo(() => {
     let filtered = filteredTransactions;
     
-    if (typeFilter !== 'all') {
+    if (typeFilter === 'open') {
+      filtered = filtered.filter(tx => isOpen(tx));
+    } else if (typeFilter !== 'all') {
       filtered = filtered.filter(tx => tx.type === typeFilter);
     }
 
@@ -822,7 +827,7 @@ function AppContent() {
       const dueDate = tx.dueDate ? (tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : new Date(tx.dueDate!)) : null;
       const account = accounts.find(a => a.id === tx.accountId)?.name || 'N/A';
       const type = tx.type === 'income' ? 'Receita' : tx.type === 'expense' ? 'Despesa' : 'Transferência';
-      const status = tx.isPaid ? 'Pago' : (tx.type === 'income' ? 'Recebido' : 'Pendente');
+      const status = isOpen(tx) ? 'Aberta' : (tx.type === 'income' ? 'Recebido' : 'Pago');
       
       return [
         format(date, 'dd/MM/yyyy'),
@@ -873,12 +878,8 @@ function AppContent() {
       let currentAccBalance = Number(acc.initialBalance) || 0;
 
       transactions.filter(tx => tx.accountId === acc.id).forEach(tx => {
-        let txDate = tx.date instanceof Timestamp ? tx.date.toDate() : new Date(tx.date);
-        if (tx.paymentType === 'credit' && tx.dueDate) {
-          txDate = tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : new Date(tx.dueDate!);
-        }
-
-        if (isNaN(txDate.getTime())) return;
+        const txDate = effectiveBalanceDate(tx);
+        if (!txDate) return;
 
         if (isAfter(startOfDay(txDate), startOfDay(initialDate)) || isSameDay(txDate, initialDate)) {
           if (isBefore(startOfDay(txDate), today) || isSameDay(txDate, today)) {
@@ -983,14 +984,10 @@ function AppContent() {
 
         // Somar todas as transações desta conta que ocorreram entre a data inicial e o dia atual
         transactions.filter(tx => tx.accountId === acc.id).forEach(tx => {
-          let txDate = tx.date instanceof Timestamp ? tx.date.toDate() : new Date(tx.date);
-          
-          // Para cartões de crédito, usamos a data de vencimento para o fluxo de caixa
-          if (tx.paymentType === 'credit' && tx.dueDate) {
-            txDate = tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : new Date(tx.dueDate!);
-          }
-
-          if (isNaN(txDate.getTime())) return;
+          // Crédito: vencimento da fatura. Débito aberto: não mexe.
+          // Débito pago: data do pagamento (paidAt).
+          const txDate = effectiveBalanceDate(tx);
+          if (!txDate) return;
 
           if (isAfter(startOfDay(txDate), startOfDay(initialDate)) || isSameDay(txDate, initialDate)) {
             if (isBefore(startOfDay(txDate), startOfDay(day)) || isSameDay(txDate, day)) {
@@ -1024,7 +1021,7 @@ function AppContent() {
   const handleAddTransaction = async (data: TransactionFormData) => {
     if (!user) return;
     try {
-      const { installments, isRecurring, recurringMonths, frequency, toAccountId, ...baseData } = data;
+      const { installments, isRecurring, recurringMonths, frequency, toAccountId, isPaid: formIsPaid, paidAt: formPaidAt, ...baseData } = data;
       const numInstallments = parseInt(String(installments)) || 1;
       const numRecurring = isRecurring ? (parseInt(String(recurringMonths)) || 12) : 1;
       const totalIterations = Math.max(numInstallments, numRecurring);
@@ -1054,6 +1051,13 @@ function AppContent() {
         }
         
         let dueDate = currentDate;
+        if (data.paymentType !== 'credit' && data.dueDate) {
+          const parsedDueDate = parseISO(data.dueDate);
+          if (!isNaN(parsedDueDate.getTime())) {
+            const offset = startOfDay(parsedDueDate).getTime() - startOfDay(purchaseDate).getTime();
+            dueDate = new Date(startOfDay(currentDate).getTime() + offset);
+          }
+        }
         if (data.paymentType === 'credit') {
           if (i === 0 && data.dueDate) {
             const parsedDueDate = parseISO(data.dueDate);
@@ -1088,6 +1092,34 @@ function AppContent() {
           }
         }
 
+        // Marcação pago/aberta: explícita do formulário vale para a
+        // primeira ocorrência; as seguintes seguem o nascimento
+        // inteligente pela própria data/vencimento.
+        const paidDefault = defaultPaidForNewTx({
+          type: data.type,
+          paymentType: data.paymentType,
+          category: baseData.category,
+          date: currentDate,
+          dueDate,
+          invoiceAccountId: data.invoiceAccountId,
+        });
+        const explicitPaid = i === 0 && formIsPaid !== undefined ? formIsPaid : undefined;
+        const bornPaid = explicitPaid ?? paidDefault.isPaid;
+        const bornPaidAt = bornPaid
+          ? (explicitPaid && formPaidAt && !isNaN(parseISO(formPaidAt).getTime())
+              ? parseISO(formPaidAt)
+              : paidDefault.paidAt ?? currentDate)
+          : null;
+        const paidFields = appliesToPaidStatus({
+          type: data.type,
+          paymentType: data.paymentType,
+          category: baseData.category,
+          date: currentDate,
+          invoiceAccountId: data.invoiceAccountId,
+        })
+          ? { isPaid: bornPaid, paidAt: bornPaidAt ? Timestamp.fromDate(bornPaidAt) : null }
+          : {};
+
         if (data.type === 'transfer') {
           const transferGroupId = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2, 15);
           
@@ -1101,6 +1133,8 @@ function AppContent() {
             date: Timestamp.fromDate(currentDate),
             dueDate: Timestamp.fromDate(dueDate),
             groupId: totalIterations > 1 ? groupId : transferGroupId,
+            isPaid: true,
+            paidAt: Timestamp.fromDate(currentDate),
             description: baseData.description || `Transferência para ${accounts.find(a => a.id === toAccountId)?.name}`
           };
           if (isRecurring) {
@@ -1120,6 +1154,8 @@ function AppContent() {
             date: Timestamp.fromDate(currentDate),
             dueDate: Timestamp.fromDate(dueDate),
             groupId: totalIterations > 1 ? groupId : transferGroupId,
+            isPaid: true,
+            paidAt: Timestamp.fromDate(currentDate),
             description: baseData.description || `Transferência de ${accounts.find(a => a.id === baseData.accountId)?.name}`
           };
           if (isRecurring) {
@@ -1135,7 +1171,8 @@ function AppContent() {
             createdAt: Timestamp.now(),
             date: Timestamp.fromDate(currentDate),
             dueDate: Timestamp.fromDate(dueDate),
-            splits: currentSplits
+            splits: currentSplits,
+            ...paidFields
           };
 
           if (numInstallments > 1) {
@@ -1393,11 +1430,30 @@ function AppContent() {
   const handleUpdateTransaction = async (data: TransactionFormData) => {
     if (!user || !editingTransaction) return;
     try {
-      const { installments, updateFuture, ...baseData } = data;
+      const { installments, updateFuture, isPaid: formIsPaid, paidAt: formPaidAt, ...baseData } = data;
       const account = accounts.find(a => a.id === data.accountId);
       const purchaseDate = parseISO(data.date);
-      
+
+      // Marcação pago/aberta editada no formulário (só débito marcável).
+      const paidUpdate: TransactionPayload = {};
+      if (formIsPaid !== undefined && appliesToPaidStatus({
+        type: data.type,
+        paymentType: data.paymentType,
+        category: data.category,
+        date: purchaseDate,
+        invoiceAccountId: data.invoiceAccountId,
+      })) {
+        paidUpdate.isPaid = formIsPaid;
+        paidUpdate.paidAt = formIsPaid
+          ? Timestamp.fromDate(formPaidAt && !isNaN(parseISO(formPaidAt).getTime()) ? parseISO(formPaidAt) : purchaseDate)
+          : null;
+      }
+
       let dueDate = purchaseDate;
+      if (data.paymentType !== 'credit' && data.dueDate) {
+        const parsedDueDate = parseISO(data.dueDate);
+        if (!isNaN(parsedDueDate.getTime())) dueDate = parsedDueDate;
+      }
       if (data.paymentType === 'credit') {
         if (data.dueDate) {
           dueDate = parseISO(data.dueDate);
@@ -1458,6 +1514,8 @@ function AppContent() {
             updateData.date = Timestamp.fromDate(purchaseDate);
           }
 
+          if (isCurrent) Object.assign(updateData, paidUpdate);
+
           // Handle Due Date
           if (isCurrent) {
             updateData.dueDate = Timestamp.fromDate(dueDate);
@@ -1479,7 +1537,10 @@ function AppContent() {
                 }
               }
             } else if (dateChanged) {
-              updateData.dueDate = Timestamp.fromDate(newTxDate);
+              const txOriginalDueDate = tx.dueDate instanceof Timestamp
+                ? tx.dueDate.toDate()
+                : (typeof tx.dueDate === 'string' ? parseISO(tx.dueDate) : tx.dueDate ? new Date(tx.dueDate) : txOriginalDate);
+              updateData.dueDate = Timestamp.fromDate(new Date(txOriginalDueDate.getTime() + offset));
             }
           }
 
@@ -1512,6 +1573,7 @@ function AppContent() {
       } else {
         await updateDoc(doc(db, 'transactions', editingTransaction.id), {
           ...baseData,
+          ...paidUpdate,
           date: Timestamp.fromDate(purchaseDate),
           dueDate: Timestamp.fromDate(dueDate),
           splits: data.splits || null
@@ -1607,6 +1669,24 @@ function AppContent() {
       toastDeleted('Pagamento da fatura excluído.', snapshots);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, 'transactions-invoice-payment');
+    }
+  };
+
+  /** Marca cobrança aberta como paga/recebida (hoje) ou reabre. */
+  const handleTogglePaid = async (tx: Transaction) => {
+    try {
+      if (isOpen(tx)) {
+        await updateDoc(doc(db, 'transactions', tx.id), {
+          isPaid: true,
+          paidAt: Timestamp.fromDate(startOfDay(new Date())),
+        });
+        setToast({ message: tx.type === 'income' ? 'Marcado como recebido!' : 'Marcado como pago!', type: 'success' });
+      } else {
+        await updateDoc(doc(db, 'transactions', tx.id), { isPaid: false, paidAt: null });
+        setToast({ message: 'Cobrança reaberta.', type: 'success' });
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `transactions/${tx.id}`);
     }
   };
 
@@ -1766,7 +1846,8 @@ function AppContent() {
               >
                 {pushStatus === 'enabled' ? <Bell className="w-5 h-5" /> : <BellOff className="w-5 h-5" />}
                 {pushStatus === 'enabled' && transactions.some(tx => {
-                  if (tx.type !== 'expense' || !tx.dueDate) return false;
+                  if (tx.type !== 'expense' || !tx.dueDate || tx.category === 'Transferência') return false;
+                  if (tx.paymentType !== 'credit' && tx.isPaid === true) return false;
                   const dueDate = tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : new Date(tx.dueDate!);
                   const now = new Date();
                   const reminderDays = userProfile?.reminderDaysBefore !== undefined ? userProfile.reminderDaysBefore : 3;
@@ -2297,6 +2378,15 @@ function AppContent() {
                     >
                       Despesas
                     </button>
+                    <button
+                      onClick={() => setTypeFilter('open')}
+                      className={cn(
+                        "flex-1 text-[10px] font-bold rounded-lg transition-all",
+                        typeFilter === 'open' ? "bg-white dark:bg-slate-700 text-amber-600 dark:text-amber-400 shadow-sm" : "text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300"
+                      )}
+                    >
+                      Em aberto
+                    </button>
                   </div>
 
                   {/* Search Filter */}
@@ -2367,8 +2457,9 @@ function AppContent() {
                 allTransactions={transactions}
                 categories={allCategories}
                 accounts={accounts}
-                onDelete={handleDeleteTransaction} 
+                onDelete={handleDeleteTransaction}
                 onEdit={setEditingTransaction}
+                onTogglePaid={handleTogglePaid}
                 listMode={listMode}
                 formatValue={formatCurrency}
               />
@@ -2712,6 +2803,7 @@ function AppContent() {
             accounts={accounts} 
             onEdit={setEditingTransaction} 
             onDelete={handleDeleteTransaction}
+            onTogglePaid={handleTogglePaid}
             categories={allCategories}
             formatValue={formatCurrency}
           />
@@ -3192,7 +3284,8 @@ function AppContent() {
                   const startRange = startOfDay(now);
 
                   const upcomingBills = transactions.filter(tx => {
-                    if (tx.type !== 'expense' || !tx.dueDate) return false;
+                    if (tx.type !== 'expense' || !tx.dueDate || tx.category === 'Transferência') return false;
+                    if (tx.paymentType !== 'credit' && tx.isPaid === true) return false;
                     const dueDate = tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : new Date(tx.dueDate!);
                     return dueDate >= startRange && dueDate <= futureDate;
                   });

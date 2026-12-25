@@ -379,6 +379,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const amount = Number(data.amount) || 0;
     const accountId = typeof data.accountId === 'string' ? data.accountId : '';
     const isCredit = data.paymentType === 'credit' && Boolean(accountId);
+    // Débito já pago (marcado) não avisa; aberto e legado sem campo avisam.
+    if (!isCredit && data.isPaid === true) continue;
 
     let byKey = billsByUser.get(userId);
     if (!byKey) {

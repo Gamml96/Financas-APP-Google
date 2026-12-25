@@ -429,11 +429,12 @@ function InvoicePaymentSection({ cardAccountId, dueDate, summary, accounts, onRe
   );
 }
 
-export function DebitAuditView({ transactions, accounts, onEdit, onDelete, categories, formatValue }: { 
+export function DebitAuditView({ transactions, accounts, onEdit, onDelete, onTogglePaid, categories, formatValue }: { 
   transactions: Transaction[], 
   accounts: Account[], 
   onEdit: (tx: Transaction) => void, 
   onDelete: (id: string) => void,
+  onTogglePaid?: (tx: Transaction) => void,
   categories: Category[],
   formatValue: (v: number) => string
 }) {
@@ -636,8 +637,9 @@ export function DebitAuditView({ transactions, accounts, onEdit, onDelete, categ
                   tx={tx} 
                   categories={categories}
                   accounts={accounts}
-                  onEdit={onEdit} 
-                  onDelete={onDelete} 
+                  onEdit={onEdit}
+                  onDelete={onDelete}
+                  onTogglePaid={onTogglePaid}
                   formatValue={formatValue}
                 />
               ))}

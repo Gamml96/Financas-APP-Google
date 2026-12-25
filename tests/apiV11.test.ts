@@ -129,6 +129,17 @@ describe('summarizeMonth', () => {
     expect(summary.due.count).toBe(4);
   });
 
+  it('total em aberto soma só débito aberto vencendo no mês', () => {
+    const withOpen: SummaryTransaction[] = [
+      ...txs,
+      { type: 'expense', amount: 1435.69, category: 'Apartamento', accountId: 'a1', paymentType: 'debit', isPaid: false, dateMs: day(2), dueDateMs: day(10) },
+      { type: 'expense', amount: 80, category: 'Apartamento', accountId: 'a1', paymentType: 'debit', isPaid: true, dateMs: day(2), dueDateMs: day(10) },
+      { type: 'income', amount: 500, category: 'Salário', accountId: 'a1', paymentType: 'debit', isPaid: false, dateMs: day(2), dueDateMs: day(5) },
+    ];
+    const summary = summarizeMonth(withOpen, new Map([['a1', 'Conta A']]), start, end);
+    expect(summary.due.open).toEqual({ income: 500, expense: 1435.69, balance: -935.69, count: 2 });
+  });
+
   it('agrupa por categoria e por conta com nome', () => {
     const summary = summarizeMonth(txs, new Map([['a1', 'Conta A']]), start, end);
     const alimentacao = summary.byCategory.find((c) => c.category === 'Alimentação');
