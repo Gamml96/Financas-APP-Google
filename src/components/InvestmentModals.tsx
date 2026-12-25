@@ -1159,7 +1159,7 @@ export function InvestmentOperationModal({
         const hasValue = isFinite(parsedAmount) && parsedAmount > 0;
         const adjAmount = hasValue ? Math.round(parsedAmount * 100) / 100 : 0;
         if (adjustMode === 'initial' && !hasValue) {
-          setError('No modo "Posição inicial", informe também o valor na corretora.');
+          setError('Em "Redefinir posição", informe também o valor na corretora.');
           return;
         }
         setSaving(true);
@@ -1174,7 +1174,7 @@ export function InvestmentOperationModal({
           });
           onClose();
         } catch (err) {
-          setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar a conferência. Tente novamente.');
+          setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar o ajuste. Tente novamente.');
           setSaving(false);
         }
         return;
@@ -1198,7 +1198,7 @@ export function InvestmentOperationModal({
         });
         onClose();
       } catch (err) {
-        setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar a conferência. Tente novamente.');
+        setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar o ajuste. Tente novamente.');
         setSaving(false);
       }
       return;
@@ -1367,7 +1367,7 @@ export function InvestmentOperationModal({
           <div className="space-y-4 pt-2 pb-2">
             <div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mb-1">
-                <strong>Qual a diferença?</strong> — o Reconcile corrige seus números para bater com o extrato da corretora; o Initial recomeça a posição do zero.
+                <strong>Qual a diferença?</strong> — <strong>Corrigir quantidade</strong> acerta o número de cotas para bater com o extrato, sem mudar seu preço médio. <strong>Redefinir posição</strong> recomeça a posição com quantidade e custo novos.
               </p>
               <label className={labelClass}>Modo de ajuste</label>
               <div className="grid grid-cols-2 gap-2">
@@ -1381,9 +1381,9 @@ export function InvestmentOperationModal({
                       : 'border-slate-200 dark:border-slate-700'
                   )}
                 >
-                  <p className="text-sm font-bold text-indigo-600 dark:text-indigo-300">Reconcile</p>
+                  <p className="text-sm font-bold text-indigo-600 dark:text-indigo-300">Corrigir quantidade</p>
                   <p className="text-[10px] text-slate-500 mt-0.5">
-                    Seu número de cotas/quantidade será ajustado para bater com o que você vê no extrato do banco/corretora. O preço médio continua o mesmo.
+                    Ajusta o número de cotas para bater com o extrato do banco/corretora. Seu preço médio não muda.
                   </p>
                 </button>
                 <button
@@ -1396,9 +1396,9 @@ export function InvestmentOperationModal({
                       : 'border-slate-200 dark:border-slate-700'
                   )}
                 >
-                  <p className="text-sm font-bold text-violet-600 dark:text-violet-300">Initial</p>
+                  <p className="text-sm font-bold text-violet-600 dark:text-violet-300">Redefinir posição</p>
                   <p className="text-[10px] text-slate-500 mt-0.5">
-                    Define um novo início. A quantidade e o custo passam a ser exatamente o que você informar. Lançamentos anteriores são ignorados.
+                    Você informa quantidade e custo novos. O histórico anterior é ignorado no cálculo.
                   </p>
                 </button>
               </div>
