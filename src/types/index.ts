@@ -24,7 +24,10 @@ export interface Transaction {
   isRecurring?: boolean;
   frequency?: 'weekly' | 'monthly' | 'yearly';
   groupId?: string;
+  /** Débito: false = cobrança aberta (não mexe no saldo). Ausente = pago (legado). */
   isPaid?: boolean;
+  /** Data do pagamento/recebimento quando isPaid. */
+  paidAt?: DateField | null;
   /** Pagamento de fatura: conta do cartão cuja fatura foi paga. */
   invoiceAccountId?: string | null;
   /** Pagamento de fatura: vencimento da fatura paga, YYYY-MM-DD. */
@@ -111,6 +114,10 @@ export interface TransactionFormData {
   updateFuture?: boolean;
   invoiceAccountId?: string;
   invoiceDueDate?: string;
+  /** Débito: marcação explícita do formulário; undefined = padrão inteligente. */
+  isPaid?: boolean;
+  /** Data do pagamento (YYYY-MM-DD) quando isPaid. */
+  paidAt?: string;
 }
 
 /** Documento de transação montado para gravar no Firestore. */
@@ -127,6 +134,8 @@ export type TransactionPayload = Record<string, unknown> & {
   splits?: TransactionSplit[] | null;
   date?: Timestamp;
   dueDate?: Timestamp;
+  isPaid?: boolean;
+  paidAt?: Timestamp | null;
 };
 
 export type AccountInput = Omit<Account, 'id' | 'createdAt' | 'userId'>;

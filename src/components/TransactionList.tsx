@@ -2,22 +2,24 @@ import { Timestamp } from '../firebase';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { DEFAULT_CATEGORIES } from '../lib/appShared';
 import { invoiceKey, summarizeInvoices } from '../services/invoicePayments';
+import { isOpen, paidStatusLabel } from '../services/paidStatus';
 import { type Account, type Category, type ConsolidatedTransaction, type Transaction } from '../types';
 import { cn } from '../utils/cn';
 import { CategoryIcon } from './ui';
 import { format, isToday, isYesterday, parseISO } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
-import { Calendar, CreditCard, Edit, History, Layers, RefreshCcw, Tag, Trash2, Wallet } from 'lucide-react';
+import { Calendar, CheckCircle2, CreditCard, Edit, History, Layers, RefreshCcw, RotateCcw, Tag, Trash2, Wallet } from 'lucide-react';
 import { motion } from 'motion/react';
 import React from 'react';
 import { useMemo, useRef, useState } from 'react';
 
-export function TransactionItem({ tx, categories, accounts, onEdit, onDelete, isConsolidated, onToggleExpand, formatValue }: {
+export function TransactionItem({ tx, categories, accounts, onEdit, onDelete, onTogglePaid, isConsolidated, onToggleExpand, formatValue }: {
   tx: Transaction,
   categories: Category[],
   accounts: Account[],
   onEdit: (tx: Transaction) => void,
   onDelete: (id: string) => void,
+  onTogglePaid?: (tx: Transaction) => void,
   isConsolidated?: boolean,
   onToggleExpand?: () => void,
   formatValue: (v: number) => string
@@ -25,6 +27,8 @@ export function TransactionItem({ tx, categories, accounts, onEdit, onDelete, is
   const purchaseDate = tx.date instanceof Timestamp ? tx.date.toDate() : new Date(tx.date);
   const dueDate = tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : (tx.dueDate ? new Date(tx.dueDate) : null);
   const cat = categories.find(c => c.name === tx.category) || DEFAULT_CATEGORIES[7];
+  const open = !isConsolidated && isOpen(tx);
+  const paidLabel = isConsolidated ? null : paidStatusLabel(tx);
   const account = accounts.find(a => a.id === tx.accountId);
 
   // Swipe lateral no mobile: arrasta para a direita edita, para a esquerda exclui.
@@ -140,6 +144,16 @@ export function TransactionItem({ tx, categories, accounts, onEdit, onDelete, is
                   {tx.installment}/{tx.totalInstallments}
                 </span>
               )}
+              {paidLabel && (
+                <span className={cn(
+                  'text-[10px] font-bold px-1.5 py-0.5 rounded',
+                  paidLabel === 'Aberta'
+                    ? 'bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+                    : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+                )}>
+                  {paidLabel}
+                </span>
+              )}
               {isConsolidated && (tx as ConsolidatedTransaction).invoiceStatus && (tx as ConsolidatedTransaction).invoiceStatus !== 'aberta' && (
                 <span className={cn(
                   'text-[10px] font-bold px-1.5 py-0.5 rounded',
@@ -172,7 +186,7 @@ export function TransactionItem({ tx, categories, accounts, onEdit, onDelete, is
             <div className="flex items-center gap-1 shrink-0">
               <Calendar className="w-2.5 h-2.5 text-slate-400" />
               <span>{format(purchaseDate, 'dd/MM/yy', { locale: ptBR })}</span>
-              {tx.paymentType === 'credit' && dueDate && (
+              {dueDate && (tx.paymentType === 'credit' || open) && (
                 <span className="text-rose-500 dark:text-rose-400 font-medium ml-1">
                   (Venc. {format(dueDate, 'dd/MM')})
                 </span>
@@ -195,14 +209,30 @@ export function TransactionItem({ tx, categories, accounts, onEdit, onDelete, is
       <div className="flex items-center justify-between sm:justify-end gap-3 sm:gap-4 shrink-0 pl-13 sm:pl-0">
         <span className={cn(
           "font-bold text-lg sm:text-lg",
-          tx.type === 'income' ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"
+          open
+            ? "text-amber-600 dark:text-amber-400 italic"
+            : tx.type === 'income' ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"
         )}>
           {tx.type === 'income' ? '+' : '-'}{formatValue(tx.amount)}
         </span>
         
         {!isConsolidated && (
           <div className="flex items-center gap-1">
-            <button 
+            {onTogglePaid && paidLabel && (
+              <button
+                onClick={() => onTogglePaid(tx)}
+                className={cn(
+                  "p-2 rounded-lg transition-all",
+                  open
+                    ? "text-amber-500 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/30"
+                    : "text-slate-400 hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/30"
+                )}
+                title={open ? (tx.type === 'income' ? 'Marcar como recebido' : 'Marcar como pago') : 'Reabrir'}
+              >
+                {open ? <CheckCircle2 className="w-4 h-4" /> : <RotateCcw className="w-4 h-4" />}
+              </button>
+            )}
+            <button
               onClick={() => onEdit(tx)}
               className="p-2 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 rounded-lg transition-all"
               title="Editar"
@@ -225,7 +255,7 @@ export function TransactionItem({ tx, categories, accounts, onEdit, onDelete, is
 }
 
 
-export function TransactionList({ transactions, allTransactions, categories, accounts, onDelete, onEdit, listMode, formatValue }: { transactions: Transaction[], allTransactions?: Transaction[], categories: Category[], accounts: Account[], onDelete: (id: string) => void, onEdit: (tx: Transaction) => void, listMode: 'detailed' | 'compact', formatValue: (v: number) => string }) {
+export function TransactionList({ transactions, allTransactions, categories, accounts, onDelete, onEdit, onTogglePaid, listMode, formatValue }: { transactions: Transaction[], allTransactions?: Transaction[], categories: Category[], accounts: Account[], onDelete: (id: string) => void, onEdit: (tx: Transaction) => void, onTogglePaid?: (tx: Transaction) => void, listMode: 'detailed' | 'compact', formatValue: (v: number) => string }) {
   const [expandedConsolidated, setExpandedConsolidated] = useState<Set<string>>(new Set());
 
   const processedTransactions = useMemo(() => {
@@ -379,8 +409,9 @@ export function TransactionList({ transactions, allTransactions, categories, acc
                   tx={tx} 
                   categories={categories} 
                   accounts={accounts}
-                  onEdit={onEdit} 
+                  onEdit={onEdit}
                   onDelete={onDelete}
+                  onTogglePaid={onTogglePaid}
                   isConsolidated={(tx as ConsolidatedTransaction).isConsolidated}
                   onToggleExpand={() => (tx as ConsolidatedTransaction).isConsolidated && toggleExpand(tx.id)}
                   formatValue={formatValue}

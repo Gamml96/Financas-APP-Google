@@ -459,6 +459,31 @@ function readInvoiceLink(
   return { invoiceAccountId, invoiceDueDate };
 }
 
+/**
+ * Marcação pago/aberta de débito (isPaid/paidAt).
+ * Devolve o que foi enviado explicitamente; o padrão inteligente
+ * (data/vencimento futuro nasce aberto) é aplicado no handler.
+ */
+function readPaidInput(body: Record<string, unknown>): {
+  isPaid?: boolean;
+  paidAt?: Date | null;
+} {
+  const result: { isPaid?: boolean; paidAt?: Date | null } = {};
+  if (body.isPaid !== undefined) {
+    if (typeof body.isPaid !== 'boolean') {
+      throw new ApiError(400, 'invalid-request', '"isPaid" deve ser booleano.');
+    }
+    result.isPaid = body.isPaid;
+  }
+  if (body.paidAt !== undefined) {
+    result.paidAt =
+      body.paidAt === null || body.paidAt === ''
+        ? null
+        : parseDateInput(body.paidAt, 'paidAt');
+  }
+  return result;
+}
+
 /** Mesma regra usada pelo app (App.tsx: calculateDueDate). */
 function calculateDueDate(purchase: Date, closingDay: number, dueDay: number): Date {
   const buy = toCalendar(purchase);
@@ -707,6 +732,8 @@ function serializeTransaction(id: string, data: DocumentData) {
     groupId: data.groupId ?? null,
     invoiceAccountId: data.invoiceAccountId ?? null,
     invoiceDueDate: data.invoiceDueDate ?? null,
+    isPaid: typeof data.isPaid === 'boolean' ? data.isPaid : null,
+    paidAt: tsToIso(data.paidAt),
     externalId: data.externalId ?? null,
     source: data.source ?? null,
     createdAt: tsToIso(data.createdAt),
@@ -1254,6 +1281,7 @@ async function handleSummary(
         paymentType: String(data.paymentType || 'debit'),
         invoiceAccountId: typeof data.invoiceAccountId === 'string' ? data.invoiceAccountId : null,
         invoiceDueDate: typeof data.invoiceDueDate === 'string' ? data.invoiceDueDate : null,
+        isPaid: typeof data.isPaid === 'boolean' ? data.isPaid : null,
         dateMs: date ? date.getTime() : null,
         dueDateMs: dueDate ? dueDate.getTime() : null,
       };
@@ -1357,6 +1385,7 @@ async function handleCreateTransaction(
   }
 
   const invoiceLink = readInvoiceLink(body);
+  const paidInput = readPaidInput(body);
 
   const installments = body.installments === undefined ? 1 : Number(body.installments);
   if (!Number.isInteger(installments) || installments < 1 || installments > 48) {
@@ -1448,6 +1477,25 @@ async function handleCreateTransaction(
       source: 'api',
       apiKeyId: auth.keyId || null,
     };
+    // Pago/aberta: só débito marcável (transferência/pagamento de fatura
+    // já é o pagamento; crédito segue a fatura). Explícito vale para a
+    // primeira parcela; as demais nascem pelo padrão da própria data.
+    if (paymentType === 'debit' && category !== 'Transferência' && !invoiceLink) {
+      const txCalendar = addCalendarMonths(toCalendar(date), index);
+      const dueCalendar = addCalendarMonths(toCalendar(dueDate), index);
+      const todayCalendar = toCalendar(now);
+      const bornOpen = txCalendar > todayCalendar || dueCalendar > todayCalendar;
+      const explicit = index === 0 ? paidInput.isPaid : undefined;
+      const isPaid = explicit ?? !bornOpen;
+      payload.isPaid = isPaid;
+      payload.paidAt = isPaid
+        ? Timestamp.fromDate(
+            explicit && paidInput.paidAt
+              ? calendarToInstant(toCalendar(paidInput.paidAt))
+              : calendarToInstant(txCalendar)
+          )
+        : null;
+    }
     if (externalId) payload.externalId = externalId;
     if (invoiceLink) {
       payload.invoiceAccountId = invoiceLink.invoiceAccountId;
@@ -1759,6 +1807,20 @@ async function handleUpdateTransaction(
     }
   }
 
+  const paidInput = readPaidInput(body);
+  const paidChanges: DocumentData = {};
+  if (paidInput.isPaid === false || (paidInput.isPaid === undefined && paidInput.paidAt === null && has('paidAt'))) {
+    paidChanges.isPaid = false;
+    paidChanges.paidAt = null;
+  } else if (paidInput.isPaid === true || paidInput.paidAt) {
+    paidChanges.isPaid = true;
+    paidChanges.paidAt = Timestamp.fromDate(
+      paidInput.paidAt
+        ? calendarToInstant(toCalendar(paidInput.paidAt))
+        : calendarToInstant(toCalendar(new Date()))
+    );
+  }
+
   if (has('isRecurring')) {
     if (typeof body.isRecurring !== 'boolean') {
       throw new ApiError(400, 'invalid-request', '"isRecurring" deve ser booleano.');
@@ -1814,7 +1876,7 @@ async function handleUpdateTransaction(
       ? parseDateInput(body.dueDate, 'dueDate')
       : null;
 
-  if (Object.keys(changes).length === 0 && !newDate && !explicitDueDate) {
+  if (Object.keys(changes).length === 0 && Object.keys(paidChanges).length === 0 && !newDate && !explicitDueDate) {
     throw new ApiError(400, 'invalid-request', 'Informe ao menos um campo para atualizar.');
   }
 
@@ -1831,7 +1893,7 @@ async function handleUpdateTransaction(
   let updated: Array<{ id: string; data: DocumentData }> = [];
 
   if (scope === 'single') {
-    const payload: DocumentData = { ...changes, ...audit };
+    const payload: DocumentData = { ...changes, ...paidChanges, ...audit };
     if (newDate) payload.date = normalizeInstant(newDate);
     if (explicitDueDate) {
       payload.dueDate = normalizeInstant(explicitDueDate);
@@ -1879,7 +1941,7 @@ async function handleUpdateTransaction(
       const tx = doc.data() || {};
       const isCurrent = doc.id === id;
       const originalDate = timestampToDate(tx.date) || currentDate;
-      const payload: DocumentData = { ...changes, ...audit };
+      const payload: DocumentData = { ...changes, ...(isCurrent ? paidChanges : {}), ...audit };
 
       let txNewDate = originalDate;
       if (isCurrent) {

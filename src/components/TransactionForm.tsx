@@ -1,10 +1,11 @@
 import { Timestamp } from '../firebase';
 import { suggestCategory } from '../services/categorySuggestion';
 import { calculateDueDate } from '../services/dueDate';
+import { appliesToPaidStatus, defaultPaidForNewTx, effectiveBalanceDate } from '../services/paidStatus';
 import { type Account, type Category, type Transaction, type TransactionFormData } from '../types';
 import { cn } from '../utils/cn';
 import { addMonths, eachDayOfInterval, endOfMonth, format, isAfter, isBefore, isSameDay, parseISO, startOfDay, startOfMonth } from 'date-fns';
-import { AlertTriangle, ArrowRightLeft, Calendar, CreditCard, DollarSign, Edit, Layers, List, Plus, RefreshCcw, Sparkles, Tag, Trash2, Wallet } from 'lucide-react';
+import { AlertTriangle, ArrowRightLeft, Calendar, CheckCircle2, Clock, CreditCard, DollarSign, Edit, Layers, List, Plus, RefreshCcw, Sparkles, Tag, Trash2, Wallet } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
@@ -40,6 +41,15 @@ export function TransactionForm({ onSubmit, onCancel, categories: allCategories,
     dueDate: (() => {
       if (!initialData?.dueDate) return '';
       const d = initialData.dueDate instanceof Timestamp ? initialData.dueDate.toDate() : new Date(initialData.dueDate);
+      return isNaN(d.getTime()) ? '' : format(d, 'yyyy-MM-dd');
+    })(),
+    // undefined = não mexido: vale o padrão inteligente (novo) ou o
+    // estado atual (edição, incl. legado sem campo = pago).
+    isPaid: initialData ? initialData.isPaid : undefined as boolean | undefined,
+    paidAt: (() => {
+      const raw = initialData?.paidAt ?? initialData?.date;
+      if (!raw) return '';
+      const d = raw instanceof Timestamp ? raw.toDate() : new Date(raw as string);
       return isNaN(d.getTime()) ? '' : format(d, 'yyyy-MM-dd');
     })(),
     isSplit: initialData?.splits && initialData.splits.length > 0 ? true : false,
@@ -159,11 +169,8 @@ export function TransactionForm({ onSubmit, onCancel, categories: allCategories,
             setFormData(prev => ({ ...prev, dueDate: formattedCalculated }));
           }
         }
-      } else if (formData.paymentType !== 'credit') {
-        if (formData.dueDate !== '') {
-          setFormData(prev => ({ ...prev, dueDate: '' }));
-        }
       }
+      // Débito mantém o vencimento informado (boleto/cobrança futura).
     }
   }, [formData.date, formData.accountId, formData.paymentType, selectedAccount?.closingDay, selectedAccount?.dueDay]);
 
@@ -204,10 +211,8 @@ export function TransactionForm({ onSubmit, onCancel, categories: allCategories,
         transactions
           .filter(tx => tx.accountId === acc.id && tx.id !== initialData?.id)
           .forEach(tx => {
-            let txDate = tx.date instanceof Timestamp ? tx.date.toDate() : new Date(tx.date);
-            if (tx.paymentType === 'credit' && tx.dueDate) {
-              txDate = tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : new Date(tx.dueDate);
-            }
+            const txDate = effectiveBalanceDate(tx);
+            if (!txDate) return;
             if (isAfter(startOfDay(txDate), startOfDay(initialDate)) || isSameDay(txDate, initialDate)) {
               if (isBefore(startOfDay(txDate), startOfDay(day)) || isSameDay(txDate, day)) {
                 if (tx.type === 'income') currentAccBalance += Number(tx.amount);
@@ -246,6 +251,21 @@ export function TransactionForm({ onSubmit, onCancel, categories: allCategories,
 
     return firstNegative;
   }, [formData.amount, formData.date, formData.type, formData.accountId, formData.installments, formData.paymentType, accounts, transactions, initialData, selectedAccount]);
+
+  const paidApplicable = appliesToPaidStatus({
+    type: formData.type,
+    paymentType: formData.paymentType,
+    category: formData.category,
+    date: formData.date,
+  });
+  const defaultPaid = defaultPaidForNewTx({
+    type: formData.type,
+    paymentType: formData.paymentType,
+    category: formData.category,
+    date: parseISO(formData.date),
+    dueDate: formData.dueDate ? parseISO(formData.dueDate) : null,
+  }).isPaid;
+  const displayPaid = formData.isPaid ?? (initialData ? true : defaultPaid);
 
   if (accounts.length === 0) {
     return (
@@ -633,7 +653,7 @@ export function TransactionForm({ onSubmit, onCancel, categories: allCategories,
         </div>
 
         {/* Data e Vencimento */}
-        <div className={cn("grid gap-4", formData.paymentType === 'credit' ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1")}>
+        <div className={cn("grid gap-4", formData.type !== 'transfer' ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1")}>
           <div>
             <label className="flex items-center gap-2 text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
               <Calendar className="w-4 h-4 text-slate-400" />
@@ -647,11 +667,11 @@ export function TransactionForm({ onSubmit, onCancel, categories: allCategories,
               className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 dark:focus:ring-indigo-400 outline-none text-slate-900 dark:text-slate-100 transition-all"
             />
           </div>
-          {formData.paymentType === 'credit' && (
+          {formData.type !== 'transfer' && (
             <div className="p-3 bg-indigo-50/50 dark:bg-indigo-900/20 rounded-xl border border-indigo-100 dark:border-indigo-800/50">
               <label className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-400 mb-1.5">
                 <Calendar className="w-3 h-3" />
-                Vencimento da Fatura
+                {formData.paymentType === 'credit' ? 'Vencimento da Fatura' : 'Vencimento (opcional)'}
               </label>
               <input
                 type="date"
@@ -662,6 +682,58 @@ export function TransactionForm({ onSubmit, onCancel, categories: allCategories,
             </div>
           )}
         </div>
+
+        {/* Pago/Aberta (débito): cobrança futura nasce aberta e só mexe
+            no saldo quando marcada como paga. */}
+        {paidApplicable && (
+          <div className="p-4 bg-slate-50/50 dark:bg-slate-800/50 rounded-2xl border border-slate-100 dark:border-slate-800">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className={cn(
+                  "p-2 rounded-lg transition-colors",
+                  displayPaid ? "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400" : "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400"
+                )}>
+                  {displayPaid ? <CheckCircle2 className="w-4 h-4" /> : <Clock className="w-4 h-4" />}
+                </div>
+                <div className="flex flex-col">
+                  <span className="text-sm font-semibold text-slate-700 dark:text-slate-300">
+                    {displayPaid ? (formData.type === 'income' ? 'Recebida' : 'Paga') : 'Aberta'}
+                  </span>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    {displayPaid ? 'Já mexeu no saldo da conta' : 'Ainda não mexe no saldo'}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFormData({ ...formData, isPaid: !displayPaid })}
+                className={cn(
+                  "w-12 h-6 rounded-full transition-all relative",
+                  displayPaid ? "bg-emerald-600" : "bg-amber-500"
+                )}
+                title={displayPaid ? 'Marcar como aberta' : 'Marcar como paga'}
+              >
+                <div className={cn(
+                  "absolute top-1 w-4 h-4 bg-white rounded-full transition-all shadow-sm",
+                  displayPaid ? "right-1" : "left-1"
+                )} />
+              </button>
+            </div>
+            {displayPaid && (
+              <div className="mt-3">
+                <label className="block text-[10px] uppercase tracking-wider font-bold text-slate-400 dark:text-slate-500 mb-1">
+                  {formData.type === 'income' ? 'Data do recebimento' : 'Data do pagamento'}
+                </label>
+                <input
+                  type="date"
+                  value={formData.paidAt || formData.date}
+                  onChange={(e) => setFormData({ ...formData, paidAt: e.target.value, isPaid: true })}
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-sm outline-none focus:ring-2 focus:ring-indigo-500/20 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Toggles e Opções Extras */}
         <div className="space-y-3">

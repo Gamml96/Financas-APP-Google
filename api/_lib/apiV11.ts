@@ -102,6 +102,8 @@ export interface SummaryTransaction {
   /** Pagamento de fatura: conta do cartão e vencimento (YYYY-MM-DD). */
   invoiceAccountId?: string | null;
   invoiceDueDate?: string | null;
+  /** Débito: false = cobrança aberta. Ausente = pago (legado). */
+  isPaid?: boolean | null;
   /** Instante da data do lançamento (ms). */
   dateMs: number | null;
   /** Instante do vencimento (ms). */
@@ -122,6 +124,8 @@ export interface MonthlySummary {
   due: SummaryBucket & {
     byAccount: Array<SummaryBucket & { accountId: string; accountName: string | null }>;
     /** Faturas de crédito vencendo no mês, com pago/restante. */
+    /** Débitos abertos vencendo no mês (isPaid === false). */
+    open: SummaryBucket;
     invoices: Array<{
       accountId: string;
       accountName: string | null;
@@ -171,6 +175,7 @@ export function summarizeMonth(
   const categories = new Map<string, SummaryBucket>();
   const accounts = new Map<string, SummaryBucket>();
   const dueAccounts = new Map<string, SummaryBucket>();
+  const open = emptyBucket();
 
   const bucketFor = (map: Map<string, SummaryBucket>, key: string) => {
     let bucket = map.get(key);
@@ -190,6 +195,14 @@ export function summarizeMonth(
     if (tx.dueDateMs !== null && tx.dueDateMs >= startMs && tx.dueDateMs <= endMs) {
       addTo(due, tx);
       addTo(bucketFor(dueAccounts, tx.accountId || ''), tx);
+      if (
+        tx.isPaid === false &&
+        tx.paymentType !== 'credit' &&
+        tx.category !== 'Transferência' &&
+        !tx.invoiceAccountId
+      ) {
+        addTo(open, tx);
+      }
     }
   }
 
@@ -264,7 +277,7 @@ export function summarizeMonth(
       .map(([category, bucket]) => ({ category, ...finish(bucket) }))
       .sort((a, b) => b.expense - a.expense || b.income - a.income),
     byAccount: toAccountList(accounts),
-    due: { ...finish(due), byAccount: toAccountList(dueAccounts), invoices },
+    due: { ...finish(due), byAccount: toAccountList(dueAccounts), open: finish(open), invoices },
   };
 }
 
