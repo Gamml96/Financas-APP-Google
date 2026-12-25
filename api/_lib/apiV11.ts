@@ -98,6 +98,10 @@ export interface SummaryTransaction {
   amount: number;
   category: string;
   accountId: string;
+  paymentType?: string;
+  /** Pagamento de fatura: conta do cartão e vencimento (YYYY-MM-DD). */
+  invoiceAccountId?: string | null;
+  invoiceDueDate?: string | null;
   /** Instante da data do lançamento (ms). */
   dateMs: number | null;
   /** Instante do vencimento (ms). */
@@ -117,6 +121,16 @@ export interface MonthlySummary {
   byAccount: Array<SummaryBucket & { accountId: string; accountName: string | null }>;
   due: SummaryBucket & {
     byAccount: Array<SummaryBucket & { accountId: string; accountName: string | null }>;
+    /** Faturas de crédito vencendo no mês, com pago/restante. */
+    invoices: Array<{
+      accountId: string;
+      accountName: string | null;
+      dueDate: string;
+      total: number;
+      paid: number;
+      remaining: number;
+      status: 'aberta' | 'parcial' | 'paga';
+    }>;
   };
 }
 
@@ -188,13 +202,69 @@ export function summarizeMonth(
       }))
       .sort((a, b) => b.expense - a.expense || b.income - a.income);
 
+  // Faturas vencendo no mês: total do crédito por cartão+vencimento menos
+  // os pagamentos vinculados (perna de despesa da transferência). Pagamento
+  // lançado depois do fim do mês não está na janela de busca e não entra.
+  const invoiceMap = new Map<string, { accountId: string; dueDate: string; total: number; paid: number }>();
+  const invoiceFor = (accountId: string, dueDate: string) => {
+    const key = `${accountId}|${dueDate}`;
+    let entry = invoiceMap.get(key);
+    if (!entry) {
+      entry = { accountId, dueDate, total: 0, paid: 0 };
+      invoiceMap.set(key, entry);
+    }
+    return entry;
+  };
+  for (const tx of transactions) {
+    const amount = Number.isFinite(tx.amount) ? tx.amount : 0;
+    if (
+      tx.type === 'expense' &&
+      tx.category === 'Transferência' &&
+      tx.invoiceAccountId &&
+      tx.invoiceDueDate &&
+      /^\d{4}-\d{2}-\d{2}$/.test(tx.invoiceDueDate)
+    ) {
+      invoiceFor(tx.invoiceAccountId, tx.invoiceDueDate).paid += amount;
+    } else if (
+      tx.paymentType === 'credit' &&
+      tx.category !== 'Transferência' &&
+      tx.dueDateMs !== null &&
+      tx.dueDateMs >= startMs &&
+      tx.dueDateMs <= endMs
+    ) {
+      const dueDate = new Date(tx.dueDateMs).toISOString().slice(0, 10);
+      const entry = invoiceFor(tx.accountId || '', dueDate);
+      entry.total += tx.type === 'income' ? -amount : amount;
+    }
+  }
+  const invoices = [...invoiceMap.values()]
+    .filter((entry) => entry.dueDate >= new Date(startMs).toISOString().slice(0, 10) && entry.dueDate <= new Date(endMs - 3 * 60 * 60 * 1000).toISOString().slice(0, 10))
+    .map((entry) => {
+      const total = Math.round(entry.total * 100) / 100;
+      const paid = Math.round(entry.paid * 100) / 100;
+      const remaining = Math.round((total - paid) * 100) / 100;
+      return {
+        accountId: entry.accountId,
+        accountName: accountNames.get(entry.accountId) ?? null,
+        dueDate: entry.dueDate,
+        total,
+        paid,
+        remaining,
+        status: (paid <= 0 ? 'aberta' : remaining > 0.005 ? 'parcial' : 'paga') as
+          | 'aberta'
+          | 'parcial'
+          | 'paga',
+      };
+    })
+    .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+
   return {
     totals: finish(totals),
     byCategory: [...categories.entries()]
       .map(([category, bucket]) => ({ category, ...finish(bucket) }))
       .sort((a, b) => b.expense - a.expense || b.income - a.income),
     byAccount: toAccountList(accounts),
-    due: { ...finish(due), byAccount: toAccountList(dueAccounts) },
+    due: { ...finish(due), byAccount: toAccountList(dueAccounts), invoices },
   };
 }
 

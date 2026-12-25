@@ -25,6 +25,10 @@ export interface Transaction {
   frequency?: 'weekly' | 'monthly' | 'yearly';
   groupId?: string;
   isPaid?: boolean;
+  /** Pagamento de fatura: conta do cartão cuja fatura foi paga. */
+  invoiceAccountId?: string | null;
+  /** Pagamento de fatura: vencimento da fatura paga, YYYY-MM-DD. */
+  invoiceDueDate?: string | null;
   createdAt: DateField;
   splits?: TransactionSplit[] | null;
 }
@@ -33,6 +37,12 @@ export interface Transaction {
 export interface ConsolidatedTransaction extends Transaction {
   isConsolidated?: boolean;
   originalTransactions?: Transaction[];
+  /** Fatura consolidada: total, já pago, restante e status do pagamento. */
+  invoiceTotal?: number;
+  invoicePaid?: number;
+  invoiceRemaining?: number;
+  invoiceCredit?: number;
+  invoiceStatus?: 'aberta' | 'parcial' | 'paga';
 }
 
 export interface Account {
@@ -99,6 +109,8 @@ export interface TransactionFormData {
   isSplit?: boolean;
   splits?: TransactionSplit[] | null;
   updateFuture?: boolean;
+  invoiceAccountId?: string;
+  invoiceDueDate?: string;
 }
 
 /** Documento de transação montado para gravar no Firestore. */
