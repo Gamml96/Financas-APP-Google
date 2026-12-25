@@ -429,6 +429,36 @@ function parseDateInput(value: unknown, field: string, fallback?: Date): Date {
   return parsed;
 }
 
+/**
+ * Vínculo de pagamento de fatura (invoiceAccountId + invoiceDueDate).
+ * Os dois campos andam juntos; invoiceDueDate é YYYY-MM-DD válido.
+ * Retorna null quando nenhum dos dois foi enviado.
+ */
+function readInvoiceLink(
+  body: Record<string, unknown>
+): { invoiceAccountId: string; invoiceDueDate: string } | null {
+  const hasAccount = body.invoiceAccountId !== undefined && body.invoiceAccountId !== null && body.invoiceAccountId !== '';
+  const hasDue = body.invoiceDueDate !== undefined && body.invoiceDueDate !== null && body.invoiceDueDate !== '';
+  if (!hasAccount && !hasDue) return null;
+  if (!hasAccount || !hasDue) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"invoiceAccountId" e "invoiceDueDate" devem ser enviados juntos.'
+    );
+  }
+  const invoiceAccountId = String(body.invoiceAccountId).trim();
+  if (!invoiceAccountId || invoiceAccountId.length > 200) {
+    throw new ApiError(400, 'invalid-request', '"invoiceAccountId" inválido.');
+  }
+  const invoiceDueDate = String(body.invoiceDueDate).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(invoiceDueDate)) {
+    throw new ApiError(400, 'invalid-request', '"invoiceDueDate" deve ser YYYY-MM-DD.');
+  }
+  parseDateInput(invoiceDueDate, 'invoiceDueDate');
+  return { invoiceAccountId, invoiceDueDate };
+}
+
 /** Mesma regra usada pelo app (App.tsx: calculateDueDate). */
 function calculateDueDate(purchase: Date, closingDay: number, dueDay: number): Date {
   const buy = toCalendar(purchase);
@@ -675,6 +705,8 @@ function serializeTransaction(id: string, data: DocumentData) {
     installment: data.installment ?? null,
     totalInstallments: data.totalInstallments ?? null,
     groupId: data.groupId ?? null,
+    invoiceAccountId: data.invoiceAccountId ?? null,
+    invoiceDueDate: data.invoiceDueDate ?? null,
     externalId: data.externalId ?? null,
     source: data.source ?? null,
     createdAt: tsToIso(data.createdAt),
@@ -1219,6 +1251,9 @@ async function handleSummary(
         amount: Number(data.amount) || 0,
         category: String(data.category || ''),
         accountId: String(data.accountId || ''),
+        paymentType: String(data.paymentType || 'debit'),
+        invoiceAccountId: typeof data.invoiceAccountId === 'string' ? data.invoiceAccountId : null,
+        invoiceDueDate: typeof data.invoiceDueDate === 'string' ? data.invoiceDueDate : null,
         dateMs: date ? date.getTime() : null,
         dueDateMs: dueDate ? dueDate.getTime() : null,
       };
@@ -1295,6 +1330,8 @@ async function handleCreateTransaction(
   let category = readString(body, 'category', { max: 60, fallback: 'Outros' });
   const description = readString(body, 'description', { max: 200, fallback: category });
   const externalId = readString(body, 'externalId', { max: 100, fallback: '' });
+  // groupId opcional do cliente: liga pernas de transferência/pagamento de fatura criadas via API.
+  const clientGroupId = readString(body, 'groupId', { max: 100, fallback: '' });
 
   const accountType = String(account.type || '');
   const isCreditAccount = accountType === 'credit' || accountType === 'hybrid';
@@ -1318,6 +1355,8 @@ async function handleCreateTransaction(
         ? calculateDueDate(date, closingDay, dueDay)
         : date;
   }
+
+  const invoiceLink = readInvoiceLink(body);
 
   const installments = body.installments === undefined ? 1 : Number(body.installments);
   if (!Number.isInteger(installments) || installments < 1 || installments > 48) {
@@ -1388,7 +1427,7 @@ async function handleCreateTransaction(
     }
   }
 
-  const groupId = installments > 1 ? randomBytes(12).toString('hex') : null;
+  const groupId = installments > 1 ? randomBytes(12).toString('hex') : clientGroupId || null;
   const collection = db.collection('transactions');
   const batch = db.batch();
   const refs: Array<{ id: string; payload: DocumentData }> = [];
@@ -1410,8 +1449,12 @@ async function handleCreateTransaction(
       apiKeyId: auth.keyId || null,
     };
     if (externalId) payload.externalId = externalId;
+    if (invoiceLink) {
+      payload.invoiceAccountId = invoiceLink.invoiceAccountId;
+      payload.invoiceDueDate = invoiceLink.invoiceDueDate;
+    }
+    if (groupId) payload.groupId = groupId;
     if (installments > 1) {
-      payload.groupId = groupId;
       payload.installment = index + 1;
       payload.totalInstallments = installments;
     }
@@ -1702,6 +1745,19 @@ async function handleUpdateTransaction(
 
   const description = optionalString(body, 'description', { max: 200 });
   if (description !== undefined) changes.description = description;
+
+  if (has('invoiceAccountId') || has('invoiceDueDate')) {
+    if (body.invoiceAccountId === null && body.invoiceDueDate === null) {
+      changes.invoiceAccountId = null;
+      changes.invoiceDueDate = null;
+    } else {
+      const invoiceLink = readInvoiceLink(body);
+      if (invoiceLink) {
+        changes.invoiceAccountId = invoiceLink.invoiceAccountId;
+        changes.invoiceDueDate = invoiceLink.invoiceDueDate;
+      }
+    }
+  }
 
   if (has('isRecurring')) {
     if (typeof body.isRecurring !== 'boolean') {

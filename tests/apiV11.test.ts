@@ -139,6 +139,46 @@ describe('summarizeMonth', () => {
     expect(dueA2?.expense).toBe(399.5);
   });
 
+  it('fatura do mês traz total, pago e restante', () => {
+    const withPayment: SummaryTransaction[] = [
+      ...txs.map((t) => (t.accountId === 'a2' && t.amount === 300 ? { ...t, paymentType: 'credit' } : t)),
+      {
+        type: 'expense',
+        amount: 120,
+        category: 'Transferência',
+        accountId: 'a1',
+        paymentType: 'debit',
+        invoiceAccountId: 'a2',
+        invoiceDueDate: '2026-01-15',
+        dateMs: day(10),
+        dueDateMs: day(10),
+      },
+      {
+        type: 'income',
+        amount: 120,
+        category: 'Transferência',
+        accountId: 'a2',
+        paymentType: 'debit',
+        invoiceAccountId: 'a2',
+        invoiceDueDate: '2026-01-15',
+        dateMs: day(10),
+        dueDateMs: day(10),
+      },
+    ];
+    const summary = summarizeMonth(withPayment, new Map([['a2', 'Cartão B']]), start, end);
+    expect(summary.due.invoices).toEqual([
+      {
+        accountId: 'a2',
+        accountName: 'Cartão B',
+        dueDate: '2026-01-15',
+        total: 300,
+        paid: 120,
+        remaining: 180,
+        status: 'parcial',
+      },
+    ]);
+  });
+
   it('mês vazio devolve zeros', () => {
     const summary = summarizeMonth([], new Map(), start, end);
     expect(summary.totals).toEqual({ income: 0, expense: 0, balance: 0, count: 0 });

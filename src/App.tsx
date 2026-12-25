@@ -24,6 +24,7 @@ import { calculateDueDate } from './services/dueDate';
 import { filterDuplicates, hashGroupId, transactionKey } from './services/faturaDedup';
 import { buildFaturaSchedule } from './services/faturaSchedule';
 import { type FaturaTransaction } from './services/faturaService';
+import { invoiceKey, summarizeInvoices, toDateKey } from './services/invoicePayments';
 import { type PushStatus, disablePush, enablePush, syncPush } from './services/pushNotifications';
 import { type Account, type AccountInput, type Budget, type Category, type CategoryInput, type Transaction, type TransactionFormData, type TransactionPayload, type UserProfile, type UserProfileUpdate } from './types';
 import { cn } from './utils/cn';
@@ -356,27 +357,52 @@ function AppContent() {
       const futureDate = endOfDay(addDays(now, reminderDays));
       const startRange = startOfDay(now);
 
-      const upcomingBills = transactions.filter(tx => {
-        if (tx.type === 'expense' && tx.dueDate) {
-          const dueDate = tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : new Date(tx.dueDate!);
-          return dueDate >= startRange && dueDate <= futureDate;
+      // Fatura de crédito entra pelo restante (total − pagamentos
+      // vinculados); fatura paga não gera aviso.
+      const invoiceSummaries = summarizeInvoices(transactions);
+      const upcomingBills: Array<{ id: string; description: string; category: string; amount: number; dueDate: Date }> = [];
+      const seenInvoices = new Set<string>();
+      for (const tx of transactions) {
+        if (tx.type !== 'expense' || !tx.dueDate || tx.category === 'Transferência') continue;
+        const dueDate = tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : new Date(tx.dueDate!);
+        if (dueDate < startRange || dueDate > futureDate) continue;
+        if (tx.paymentType === 'credit') {
+          const key = invoiceKey(tx.accountId, toDateKey(tx.dueDate) ?? '');
+          if (seenInvoices.has(key)) continue;
+          seenInvoices.add(key);
+          const remaining = invoiceSummaries.get(key)?.remaining ?? (Number(tx.amount) || 0);
+          if (remaining <= 0.005) continue;
+          upcomingBills.push({
+            id: key,
+            description: `Fatura ${accounts.find(a => a.id === tx.accountId)?.name || 'do cartão'}`,
+            category: 'Cartão',
+            amount: remaining,
+            dueDate,
+          });
+        } else {
+          upcomingBills.push({
+            id: tx.id,
+            description: tx.description || '',
+            category: tx.category,
+            amount: Number(tx.amount) || 0,
+            dueDate,
+          });
         }
-        return false;
-      });
+      }
 
       if (upcomingBills.length === 0) return;
 
       // Create a unique key for this set of bills to avoid re-notifying if nothing changed
-      const billsKey = upcomingBills.map(tx => tx.id).sort().join('_');
+      const billsKey = upcomingBills.map(b => `${b.id}:${b.amount}`).sort().join('_');
       const storageKey = `notified_summary_${user.uid}_${format(now, 'yyyy-MM-dd')}`;
       
       // If we already notified today about these exact bills, skip
       if (safeStorage.getItem(storageKey) === billsKey) return;
 
-      const totalAmount = upcomingBills.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+      const totalAmount = upcomingBills.reduce((sum, b) => sum + b.amount, 0);
       const title = upcomingBills.length === 1 ? "Conta a vencer em breve!" : "Contas a vencer em breve!";
       const body = upcomingBills.length === 1 
-        ? `A conta "${upcomingBills[0].description || upcomingBills[0].category}" de ${formatCurrency(upcomingBills[0].amount)} vence em ${format(upcomingBills[0].dueDate instanceof Timestamp ? upcomingBills[0].dueDate.toDate() : new Date(upcomingBills[0].dueDate!), 'dd/MM/yyyy')}.`
+        ? `A conta "${upcomingBills[0].description || upcomingBills[0].category}" de ${formatCurrency(upcomingBills[0].amount)} vence em ${format(upcomingBills[0].dueDate, 'dd/MM/yyyy')}.`
         : `Você tem ${upcomingBills.length} contas vencendo nos próximos dias, totalizando ${formatCurrency(totalAmount)}.`;
 
       try {
@@ -1130,8 +1156,10 @@ function AppContent() {
         handleLearnCategory(baseData.description, baseData.category).catch(() => {});
       }
       setShowAddModal(false);
+      return true;
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'transactions');
+      return false;
     }
   };
 
@@ -1533,6 +1561,53 @@ function AppContent() {
         },
       },
     });
+  };
+
+  /**
+   * Registra pagamento (antecipação parcial/total) de uma fatura como
+   * transferência da conta de origem para a conta do cartão, com vínculo
+   * explícito (invoiceAccountId/invoiceDueDate) nas duas pernas. Baixa o
+   * saldo da conta que pagou e não conta como despesa nova.
+   */
+  const handleRegisterInvoicePayment = async (payment: {
+    cardAccountId: string;
+    invoiceDueDate: string;
+    amount: number;
+    date: string;
+    sourceAccountId: string;
+  }) => {
+    const card = accounts.find(a => a.id === payment.cardAccountId);
+    const dueLabel = format(parseISO(payment.invoiceDueDate), 'dd/MM/yyyy');
+    const ok = await handleAddTransaction({
+      amount: payment.amount,
+      type: 'transfer',
+      paymentType: 'debit',
+      category: 'Transferência',
+      description: `Pagamento fatura ${card?.name || 'cartão'} · vence ${dueLabel}`,
+      accountId: payment.sourceAccountId,
+      toAccountId: payment.cardAccountId,
+      installments: 1,
+      date: payment.date,
+      invoiceAccountId: payment.cardAccountId,
+      invoiceDueDate: payment.invoiceDueDate,
+    });
+    if (ok) setToast({ message: 'Pagamento da fatura registrado!', type: 'success' });
+  };
+
+  /** Exclui um pagamento de fatura: apaga as duas pernas da transferência. */
+  const handleDeleteInvoicePayment = async (paymentTx: Transaction) => {
+    const legs = paymentTx.groupId
+      ? transactions.filter(t => t.groupId === paymentTx.groupId)
+      : [paymentTx];
+    try {
+      const snapshots = legs.map(snapshotForUndo);
+      const batch = writeBatch(db);
+      legs.forEach(t => batch.delete(doc(db, 'transactions', t.id)));
+      await batch.commit();
+      toastDeleted('Pagamento da fatura excluído.', snapshots);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, 'transactions-invoice-payment');
+    }
   };
 
   const handleDeleteTransaction = async (id: string) => {
@@ -2288,7 +2363,8 @@ function AppContent() {
               </div>
               
               <TransactionList 
-                transactions={displayTransactions} 
+                transactions={displayTransactions}
+                allTransactions={transactions}
                 categories={allCategories}
                 accounts={accounts}
                 onDelete={handleDeleteTransaction} 
@@ -2625,6 +2701,8 @@ function AppContent() {
             accounts={accounts} 
             onEdit={setEditingTransaction} 
             onDelete={handleDeleteTransaction}
+            onRegisterPayment={handleRegisterInvoicePayment}
+            onDeletePayment={handleDeleteInvoicePayment}
             categories={allCategories}
             formatValue={formatCurrency}
           />
@@ -2784,7 +2862,7 @@ function AppContent() {
                 </div>
                 
                 <TransactionForm 
-                  onSubmit={handleAddTransaction} 
+                  onSubmit={async (data) => { await handleAddTransaction(data); }}
                   onCancel={() => setShowAddModal(false)} 
                   categories={allCategories}
                   accounts={accounts}

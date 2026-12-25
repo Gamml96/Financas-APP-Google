@@ -1,6 +1,7 @@
 import { Timestamp } from '../firebase';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { DEFAULT_CATEGORIES } from '../lib/appShared';
+import { invoiceKey, summarizeInvoices } from '../services/invoicePayments';
 import { type Account, type Category, type ConsolidatedTransaction, type Transaction } from '../types';
 import { cn } from '../utils/cn';
 import { CategoryIcon } from './ui';
@@ -139,6 +140,19 @@ export function TransactionItem({ tx, categories, accounts, onEdit, onDelete, is
                   {tx.installment}/{tx.totalInstallments}
                 </span>
               )}
+              {isConsolidated && (tx as ConsolidatedTransaction).invoiceStatus && (tx as ConsolidatedTransaction).invoiceStatus !== 'aberta' && (
+                <span className={cn(
+                  'text-[10px] font-bold px-1.5 py-0.5 rounded',
+                  (tx as ConsolidatedTransaction).invoiceStatus === 'paga'
+                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+                    : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300'
+                )}>
+                  {(tx as ConsolidatedTransaction).invoiceStatus === 'paga' ? 'Paga' : 'Parcial'}
+                  {((tx as ConsolidatedTransaction).invoiceCredit ?? 0) > 0
+                    ? ` · crédito ${formatValue((tx as ConsolidatedTransaction).invoiceCredit ?? 0)}`
+                    : ''}
+                </span>
+              )}
             </div>
           </div>
           
@@ -211,7 +225,7 @@ export function TransactionItem({ tx, categories, accounts, onEdit, onDelete, is
 }
 
 
-export function TransactionList({ transactions, categories, accounts, onDelete, onEdit, listMode, formatValue }: { transactions: Transaction[], categories: Category[], accounts: Account[], onDelete: (id: string) => void, onEdit: (tx: Transaction) => void, listMode: 'detailed' | 'compact', formatValue: (v: number) => string }) {
+export function TransactionList({ transactions, allTransactions, categories, accounts, onDelete, onEdit, listMode, formatValue }: { transactions: Transaction[], allTransactions?: Transaction[], categories: Category[], accounts: Account[], onDelete: (id: string) => void, onEdit: (tx: Transaction) => void, listMode: 'detailed' | 'compact', formatValue: (v: number) => string }) {
   const [expandedConsolidated, setExpandedConsolidated] = useState<Set<string>>(new Set());
 
   const processedTransactions = useMemo(() => {
@@ -240,10 +254,26 @@ export function TransactionList({ transactions, categories, accounts, onDelete, 
         }
         consolidated[key].amount += Number(tx.amount) || 0;
         consolidated[key].originalTransactions!.push(tx);
+        consolidated[key].invoiceDueDate = dateKey;
       } else {
         result.push(tx);
       }
     });
+
+    // Fatura consolidada mostra o restante em aberto quando já houve
+    // pagamento (parcial/total). Pagamentos podem estar fora do período
+    // filtrado, por isso o resumo usa allTransactions quando disponível.
+    const summaries = summarizeInvoices(allTransactions ?? transactions);
+    for (const item of Object.values(consolidated)) {
+      const summary = summaries.get(invoiceKey(item.accountId, item.invoiceDueDate ?? ''));
+      if (!summary) continue;
+      item.invoiceTotal = summary.total;
+      item.invoicePaid = summary.paid;
+      item.invoiceRemaining = summary.remaining;
+      item.invoiceCredit = summary.credit;
+      item.invoiceStatus = summary.status;
+      if (summary.paid > 0) item.amount = Math.max(0, summary.remaining);
+    }
 
     const finalResult: Transaction[] = [];
     [...result, ...Object.values(consolidated)].forEach(tx => {
@@ -255,7 +285,7 @@ export function TransactionList({ transactions, categories, accounts, onDelete, 
     });
 
     return finalResult;
-  }, [transactions, listMode, accounts, expandedConsolidated]);
+  }, [transactions, allTransactions, listMode, accounts, expandedConsolidated]);
 
   const groupedTransactions = useMemo(() => {
     const groups: Record<string, Transaction[]> = {};

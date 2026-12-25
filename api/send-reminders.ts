@@ -346,6 +346,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (entry.expense && entry.income) transferGroups.add(groupId);
   }
 
+  // Pagamentos de fatura já registrados (perna de despesa da transferência
+  // com vínculo invoiceAccountId/invoiceDueDate): abatem do valor da fatura.
+  const paidByInvoice = new Map<string, number>();
+  for (const doc of transactionsSnap.docs) {
+    const data = doc.data();
+    if (data.type !== 'expense' || data.category !== 'Transferência') continue;
+    const invoiceAccountId = typeof data.invoiceAccountId === 'string' ? data.invoiceAccountId : '';
+    const invoiceDueDate = typeof data.invoiceDueDate === 'string' ? data.invoiceDueDate : '';
+    const userId = typeof data.userId === 'string' ? data.userId : '';
+    if (!invoiceAccountId || !/^\d{4}-\d{2}-\d{2}$/.test(invoiceDueDate) || !userId) continue;
+    const key = `${userId}|${invoiceAccountId}|${invoiceDueDate}`;
+    paidByInvoice.set(key, (paidByInvoice.get(key) || 0) + (Number(data.amount) || 0));
+  }
+
   // Agrupa as cobranças por usuário uma única vez.
   //
   // Importante: ao importar uma fatura, cada compra vira um lançamento com o
@@ -397,6 +411,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         due,
         transactions: 1,
       });
+    }
+  }
+
+  // Fatura entra pelo restante; paga (restante <= 0) não gera lembrete.
+  for (const [userId, byKey] of billsByUser) {
+    for (const [key, bill] of byKey) {
+      if (bill.kind !== 'invoice') continue;
+      const [, accountId, dueDay] = key.split(':');
+      const paid = paidByInvoice.get(`${userId}|${accountId}|${dueDay}`) || 0;
+      if (paid > 0) bill.amount = Math.round((bill.amount - paid) * 100) / 100;
+      if (bill.amount <= 0.005) byKey.delete(key);
     }
   }
 
