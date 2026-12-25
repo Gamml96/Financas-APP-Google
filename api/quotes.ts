@@ -24,7 +24,15 @@ interface QuoteResult {
 const TICKER_RE = /^[A-Z0-9]{2,12}$/;
 const MAX_TICKERS = 30;
 
-async function fetchJson(url: string, timeoutMs = 7000, bearerToken?: string): Promise<any | null> {
+interface YahooChartResponse {
+  chart?: { result?: Array<{ meta?: Record<string, unknown> }> };
+}
+
+interface BrapiQuoteResponse {
+  results?: Array<Record<string, unknown>>;
+}
+
+async function fetchJson<T>(url: string, timeoutMs = 7000, bearerToken?: string): Promise<T | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -35,7 +43,7 @@ async function fetchJson(url: string, timeoutMs = 7000, bearerToken?: string): P
     if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
     const response = await fetch(url, { signal: controller.signal, headers });
     if (!response.ok) return null;
-    return await response.json();
+    return (await response.json()) as T;
   } catch {
     return null;
   } finally {
@@ -45,7 +53,7 @@ async function fetchJson(url: string, timeoutMs = 7000, bearerToken?: string): P
 
 async function fetchYahoo(ticker: string): Promise<QuoteResult | null> {
   const symbol = `${ticker}.SA`;
-  const data = await fetchJson(
+  const data = await fetchJson<YahooChartResponse>(
     `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1d`
   );
   const meta = data?.chart?.result?.[0]?.meta;
@@ -64,7 +72,7 @@ async function fetchYahoo(ticker: string): Promise<QuoteResult | null> {
 
 async function fetchBrapi(ticker: string): Promise<QuoteResult | null> {
   const token = process.env.BRAPI_TOKEN;
-  const data = await fetchJson(
+  const data = await fetchJson<BrapiQuoteResponse>(
     `https://brapi.dev/api/quote/${encodeURIComponent(ticker)}?fundamental=false&dividends=false`,
     7000,
     token
@@ -74,7 +82,7 @@ async function fetchBrapi(ticker: string): Promise<QuoteResult | null> {
   if (!item || !Number.isFinite(price) || price <= 0) return null;
   let updatedAt: string | null = null;
   if (item.regularMarketTime) {
-    const parsed = new Date(item.regularMarketTime);
+    const parsed = new Date(String(item.regularMarketTime));
     updatedAt = isNaN(parsed.getTime()) ? null : parsed.toISOString();
   }
   return {
