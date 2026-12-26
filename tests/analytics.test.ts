@@ -5,7 +5,7 @@ import {
   incomeExpenseByMonth,
   incomeExpenseByWeek,
   summarizePeriod,
-  upcomingDueByMonth,
+  upcomingDueItems,
   type AnalyticsCategory,
   type AnalyticsOptions,
   type AnalyticsTx,
@@ -235,12 +235,17 @@ describe('summarizePeriod', () => {
   });
 });
 
-describe('upcomingDueByMonth', () => {
+describe('upcomingDueItems', () => {
   const today = new Date(2026, 11, 26); // 26/12/2026
+  const accounts = [
+    { id: 'c6', name: 'C6' },
+    { id: 'mp', name: 'Mercado Pago' },
+  ];
 
-  it('fatura pelo restante + débito aberto + legado futuro, sem dupla contagem', () => {
-    const points = upcomingDueByMonth({
+  it('itens individuais ordenados: fatura parcial pelo restante + débito aberto + legado', () => {
+    const { items, totals } = upcomingDueItems({
       today,
+      accounts,
       transactions: [
         // Fatura C6 vence 05/01: total 1700, antecipou 500 → restante 1200
         tx({ paymentType: 'credit', accountId: 'c6', amount: 1700, date: '2026-12-20', dueDate: '2027-01-05' }),
@@ -261,9 +266,9 @@ describe('upcomingDueByMonth', () => {
           invoiceDueDate: '2027-01-05',
         }),
         // Débito em aberto vencendo 10/01
-        tx({ amount: 1435.69, date: '2026-12-26', dueDate: '2027-01-10', isPaid: false }),
-        // Legado sem isPaid com vencimento futuro (Mensal AP) conta
-        tx({ amount: 200, date: '2027-02-01', dueDate: '2027-02-10' }),
+        tx({ description: 'Mensal AP', amount: 1435.69, date: '2026-12-26', dueDate: '2027-01-10', isPaid: false }),
+        // Legado sem isPaid com vencimento futuro conta
+        tx({ description: 'Seguro', amount: 200, date: '2027-02-01', dueDate: '2027-02-10' }),
         // Débito já pago não conta
         tx({ amount: 999, date: '2027-01-15', dueDate: '2027-01-15', isPaid: true }),
         // Legado vencido sem marcação é histórico, não conta
@@ -272,17 +277,26 @@ describe('upcomingDueByMonth', () => {
         tx({ amount: 777, date: '2027-05-01', dueDate: '2027-05-10', isPaid: false }),
       ],
     });
-    const jan = points.find((p) => p.key === '2027-01');
-    expect(jan).toMatchObject({ invoice: 1200, openDebit: 1435.69, total: 2635.69 });
-    const fev = points.find((p) => p.key === '2027-02');
-    expect(fev).toMatchObject({ invoice: 0, openDebit: 200, total: 200 });
-    const dez = points.find((p) => p.key === '2026-12');
-    expect(dez?.total).toBe(0);
+    expect(items.map((i) => i.label)).toEqual(['Fatura C6', 'Mensal AP', 'Seguro']);
+    expect(items[0]).toMatchObject({
+      kind: 'invoice',
+      accountName: 'C6',
+      amount: 1200,
+      total: 1700,
+      paid: 500,
+      status: 'parcial',
+      daysUntil: 10,
+    });
+    expect(items[1]).toMatchObject({ kind: 'debit', amount: 1435.69, status: 'aberta', daysUntil: 15 });
+    expect(items[2]).toMatchObject({ kind: 'debit', amount: 200, daysUntil: 46 });
+    // 30d: fatura + Mensal AP; 60/90d somam o Seguro também
+    expect(totals).toEqual({ next30: 2635.69, next60: 2835.69, next90: 2835.69 });
   });
 
-  it('fatura paga não aparece; vencido em aberto cai no mês atual', () => {
-    const points = upcomingDueByMonth({
+  it('fatura paga não aparece; vencido em aberto vem no topo marcado vencida', () => {
+    const { items, totals } = upcomingDueItems({
       today,
+      accounts,
       transactions: [
         tx({ paymentType: 'credit', accountId: 'c6', amount: 500, date: '2026-12-01', dueDate: '2027-01-05' }),
         tx({
@@ -292,16 +306,21 @@ describe('upcomingDueByMonth', () => {
           invoiceAccountId: 'c6',
           invoiceDueDate: '2027-01-05',
         }),
-        tx({ amount: 300, date: '2026-12-01', dueDate: '2026-12-20', isPaid: false }),
+        tx({ description: 'Boleto atrasado', amount: 300, date: '2026-12-01', dueDate: '2026-12-20', isPaid: false }),
+        tx({ description: 'Internet', amount: 100, date: '2026-12-26', dueDate: '2026-12-26', isPaid: false }),
       ],
     });
-    expect(points.find((p) => p.key === '2027-01')?.invoice).toBe(0);
-    expect(points.find((p) => p.key === '2026-12')?.openDebit).toBe(300);
+    expect(items.map((i) => i.label)).toEqual(['Boleto atrasado', 'Internet']);
+    expect(items[0]).toMatchObject({ status: 'vencida', daysUntil: -6, amount: 300 });
+    expect(items[1]).toMatchObject({ status: 'aberta', daysUntil: 0 });
+    // Vencido conta em todos os totais acumulados
+    expect(totals).toEqual({ next30: 400, next60: 400, next90: 400 });
   });
 
   it('filtro de conta mantém o já pago da fatura (perna de outra conta)', () => {
-    const points = upcomingDueByMonth({
+    const { items } = upcomingDueItems({
       today,
+      accounts,
       accountId: 'c6',
       transactions: [
         tx({ paymentType: 'credit', accountId: 'c6', amount: 1000, date: '2026-12-20', dueDate: '2027-01-05' }),
@@ -313,10 +332,22 @@ describe('upcomingDueByMonth', () => {
           invoiceAccountId: 'c6',
           invoiceDueDate: '2027-01-05',
         }),
-        tx({ amount: 250, date: '2027-01-10', dueDate: '2027-01-10', isPaid: false }),
+        tx({ description: 'Mensal AP', amount: 250, date: '2027-01-10', dueDate: '2027-01-10', isPaid: false }),
       ],
     });
-    const jan = points.find((p) => p.key === '2027-01');
-    expect(jan).toMatchObject({ invoice: 600, openDebit: 0 });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ label: 'Fatura C6', amount: 600, paid: 400, status: 'parcial' });
+  });
+
+  it('totais 30/60/90 acumulam por janela', () => {
+    const { totals } = upcomingDueItems({
+      today,
+      transactions: [
+        tx({ description: 'A', amount: 100, date: '2026-12-26', dueDate: '2027-01-10', isPaid: false }),
+        tx({ description: 'B', amount: 200, date: '2026-12-26', dueDate: '2027-02-10', isPaid: false }),
+        tx({ description: 'C', amount: 400, date: '2026-12-26', dueDate: '2027-03-10', isPaid: false }),
+      ],
+    });
+    expect(totals).toEqual({ next30: 100, next60: 300, next90: 700 });
   });
 });
