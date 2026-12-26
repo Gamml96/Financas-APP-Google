@@ -4,6 +4,7 @@ import { AlertTriangle, BarChart3, CreditCard, LayoutDashboard, Loader2, MoreHor
 import { AnimatePresence, motion } from 'motion/react';
 import React from 'react';
 import { Component, useState } from 'react';
+import { reloadOnceForChunkError } from '../services/chunkError';
 
 export function LazyFallback() {
   return (
@@ -36,6 +37,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
     console.error("ErrorBoundary caught an error", error, errorInfo);
+    // Chunk lazy antigo (404 após deploy): recarrega sozinho uma vez para
+    // pegar a versão nova; com a trava anti-loop ativa, fica a tela de erro.
+    reloadOnceForChunkError(error);
   }
 
   render() {
