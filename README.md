@@ -66,6 +66,8 @@ API HTTP para bots e automações criarem, editarem e excluírem lançamentos em
 
 No app: **Ajustes → API para bots**. Escolha um nome e os escopos, e copie o token — ele é exibido **uma única vez**.
 
+**Skill para assistentes:** [`public/vidi-skill.md`](public/vidi-skill.md) ensina qualquer assistente/bot a usar todas as capacidades da API (lançamentos, pagamento de fatura, pago/aberto, investimentos). Na seção **API para bots** do app há um comando pronto para copiar e enviar ao bot, que lê o arquivo direto do GitHub. **Toda mudança na API deve atualizar esse arquivo no mesmo PR** (e subir a `version` no topo dele).
+
 O token tem o formato `vidi_<keyId>_<secret>` e é guardado no Firestore apenas como **scrypt com salt**, nunca em texto puro.
 
 Envie em qualquer requisição:
