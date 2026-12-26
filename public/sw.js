@@ -1,4 +1,4 @@
-const CACHE_NAME = 'to-de-olho-v17';
+const CACHE_NAME = 'to-de-olho-v18';
 const APP_ICON = '/icon-512.png';
 // O Android desenha o ícone da barra de status a partir do `badge`, que precisa
 // ser branco sobre transparente (imagem colorida vira um borrão cinza).
@@ -24,12 +24,34 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// Cache strategy: Stale-While-Revalidate
+// Navegação (index.html): network-first, cache só como fallback offline.
+// Servir o index.html velho do cache após um deploy faz o app pedir chunks
+// lazy com hash antigo, que já não existem no servidor (404). Assets com
+// hash no nome são imutáveis e seguem stale-while-revalidate abaixo.
 self.addEventListener('fetch', (event) => {
   const request = event.request;
 
   if (request.method !== 'GET') return;
   if (!request.url.startsWith('http')) return;
+
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      fetch(request)
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200) {
+            const responseToCache = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put(request, responseToCache);
+            });
+          }
+          return networkResponse;
+        })
+        .catch(() =>
+          caches.match(request).then((cached) => cached || caches.match('/'))
+        )
+    );
+    return;
+  }
 
   event.respondWith(
     caches.match(request).then((cachedResponse) => {
