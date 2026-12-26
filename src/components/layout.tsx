@@ -92,6 +92,7 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
   useBodyScrollLock(showMore);
 
   const moreItems = [
+    { label: 'Análises', icon: BarChart3, onClick: onAnalysis },
     { label: 'Contas', icon: Wallet, onClick: onAccounts },
     { label: 'Categorias', icon: Tag, onClick: onCategories },
     { label: 'Orçamentos', icon: PieChartIcon, onClick: onBudgets },
@@ -100,7 +101,7 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
 
   return (
     <>
-      {/* "Mais" sheet: acesso a Contas, Categorias, Orçamentos e Ajustes no celular */}
+      {/* "Mais" sheet: acesso a Análises, Contas, Categorias, Orçamentos e Ajustes no celular */}
       <AnimatePresence>
         {showMore && (
           <div className="md:hidden fixed inset-0 z-50">
@@ -119,7 +120,7 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
               className="absolute bottom-0 left-0 right-0 bg-white dark:bg-slate-900 rounded-t-3xl p-4 pb-[calc(1.25rem+var(--sab,0px))] shadow-2xl"
             >
               <div className="w-10 h-1 bg-slate-200 dark:bg-slate-700 rounded-full mx-auto mb-4" />
-              <div className="grid grid-cols-4 gap-2">
+              <div className="grid grid-cols-5 gap-2">
                 {moreItems.map((item) => (
                   <button
                     key={item.label}
@@ -151,16 +152,6 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
           <span className="text-[9px] font-bold">Início</span>
         </button>
 
-        <button 
-          onClick={onAnalysis}
-          className={cn(
-            "flex flex-col items-center gap-1 flex-1 min-w-0 transition-colors",
-            activeView === 'analysis' ? "text-indigo-600" : "text-slate-400 dark:text-slate-500"
-          )}
-        >
-          <BarChart3 className="w-5 h-5" />
-          <span className="text-[9px] font-bold">Análises</span>
-        </button>
 
         <button 
           onClick={onInvoices}
@@ -191,14 +182,14 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
           )}
         >
           <TrendingUp className="w-5 h-5" />
-          <span className="text-[9px] font-bold">Invest.</span>
+          <span className="text-[9px] font-bold">Investimentos</span>
         </button>
 
         <button 
           onClick={() => setShowMore(true)}
           className={cn(
             "flex flex-col items-center gap-1 flex-1 transition-colors",
-            showMore ? "text-indigo-600" : "text-slate-400 dark:text-slate-500"
+            (showMore || activeView === 'analysis') ? "text-indigo-600" : "text-slate-400 dark:text-slate-500"
           )}
         >
           <MoreHorizontal className="w-5 h-5" />
