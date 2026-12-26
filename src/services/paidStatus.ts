@@ -33,7 +33,18 @@ export function toDateValue(value: unknown): Date | null {
       return date instanceof Date && !Number.isNaN(date.getTime()) ? date : null;
     }
   }
-  if (typeof value === 'string' || typeof value === 'number') {
+  if (typeof value === 'string') {
+    // 'YYYY-MM-DD' é data civil: parsear como dia local, não UTC
+    // (new Date('2026-12-28') vira 27/12 21h em America/Sao_Paulo).
+    const civil = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+    if (civil) {
+      const date = new Date(Number(civil[1]), Number(civil[2]) - 1, Number(civil[3]));
+      return Number.isNaN(date.getTime()) ? null : date;
+    }
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+  if (typeof value === 'number') {
     const date = new Date(value);
     return Number.isNaN(date.getTime()) ? null : date;
   }

@@ -4,7 +4,7 @@ import { API_SCOPES, type ApiKeySummary, type CreatedApiKey, DEFAULT_API_SCOPES,
 import { type PushStatus } from '../services/pushNotifications';
 import { type AllowedUser, type UserProfile, type UserProfileUpdate } from '../types';
 import { cn } from '../utils/cn';
-import { AlertTriangle, Bell, Bot, Calendar, Check, Copy, Key, Loader2, RefreshCcw, Trash2, User as UserIcon } from 'lucide-react';
+import { AlertTriangle, Bell, Bot, Calendar, Check, Copy, Download, Key, Loader2, RefreshCcw, Trash2, User as UserIcon } from 'lucide-react';
 import { useEffect, useState } from 'react';
 
 export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pushStatus, pushBusy, onEnablePush, onDisablePush }: { userProfile: UserProfile | null, onUpdateProfile: (data: UserProfileUpdate) => Promise<void>, onResetData: () => void, pushStatus: PushStatus, pushBusy: boolean, onEnablePush: () => void | Promise<void>, onDisablePush: () => void | Promise<void> }) {
@@ -237,6 +237,7 @@ export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pus
           <h3 className="text-sm font-semibold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider">API para bots</h3>
         </div>
         <ApiKeysManager />
+        <SkillFileCard />
       </div>
 
       {isAdmin && (
@@ -271,6 +272,58 @@ export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pus
 
       <div className="pt-6 border-t border-slate-100 dark:border-slate-800 text-center">
         <p className="text-[10px] text-slate-400 dark:text-slate-500">Versão 1.2.0 • Tô de Olho</p>
+      </div>
+    </div>
+  );
+}
+
+const SKILL_RAW_URL = 'https://raw.githubusercontent.com/Gamml96/Financas-APP-Google/main/public/vidi-skill.md';
+const SKILL_COMMAND = `Leia a skill do Vidi em ${SKILL_RAW_URL} e siga as instruções dela para me ajudar com minhas finanças pela API do Vidi. Minha chave de API eu cadastro pelo canal seguro do assistente — não me peça para colar a chave no chat.`;
+
+export function SkillFileCard() {
+  const [copied, setCopied] = useState(false);
+
+  const copyCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(SKILL_COMMAND);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  };
+
+  return (
+    <div className="mt-4 rounded-xl border border-slate-200 dark:border-slate-700 p-3">
+      <div className="flex items-center gap-2 mb-1">
+        <Bot className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+        <h4 className="text-sm font-semibold text-slate-700 dark:text-slate-200">Skill para o seu assistente</h4>
+      </div>
+      <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">
+        Arquivo com todas as habilidades da API (lançamentos, fatura, pago/aberto, investimentos).
+        Copie o comando e envie ao seu bot — ele lê o arquivo direto do GitHub, sempre na versão mais nova.
+        Ou baixe o arquivo e entregue a ele.
+      </p>
+      <p className="text-[11px] font-mono break-all rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-700 p-2 mb-2 text-slate-600 dark:text-slate-300">
+        {SKILL_COMMAND}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={copyCommand}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+        >
+          {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+          {copied ? 'Comando copiado' : 'Copiar comando'}
+        </button>
+        <a
+          href="/vidi-skill.md"
+          download="vidi-skill.md"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+        >
+          <Download className="w-3.5 h-3.5" />
+          Baixar vidi-skill.md
+        </a>
       </div>
     </div>
   );
