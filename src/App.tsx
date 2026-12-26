@@ -26,6 +26,7 @@ import { buildFaturaSchedule } from './services/faturaSchedule';
 import { type FaturaTransaction } from './services/faturaService';
 import { invoiceKey, summarizeInvoices, toDateKey } from './services/invoicePayments';
 import { appliesToPaidStatus, defaultPaidForNewTx, effectiveBalanceDate, isOpen } from './services/paidStatus';
+import { buildCashFlowSeries } from './services/cashFlow';
 import { type PushStatus, disablePush, enablePush, syncPush } from './services/pushNotifications';
 import { type Account, type AccountInput, type Budget, type Category, type CategoryInput, type Transaction, type TransactionFormData, type TransactionPayload, type UserProfile, type UserProfileUpdate } from './types';
 import { cn } from './utils/cn';
@@ -35,7 +36,7 @@ import { AlertCircle, AlertTriangle, ArrowDownRight, ArrowUpRight, Bell, BellOff
 import { AnimatePresence, motion } from 'motion/react';
 import React from 'react';
 import { Suspense, useEffect, useMemo, useState } from 'react';
-import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 
 // Telas pesadas fora do bundle inicial: só baixam quando abertas.
 const FaturaImportModal = React.lazy(() => import('./components/FaturaImportModal'));
@@ -951,66 +952,23 @@ function AppContent() {
     });
   }, [budgets, categoryData, filterMonth, allCategories]);
 
-  const dailyBalanceData = useMemo(() => {
-    const start = startOfMonth(filterMonth);
-    const end = endOfMonth(filterMonth);
-    const days = eachDayOfInterval({ start, end });
-
-    return days.map(day => {
-      let totalBalance = 0;
-
-      accounts
-        .filter(acc => selectedAccountId === 'all' || acc.id === selectedAccountId)
-        .forEach(acc => {
-        let initialDate: Date;
-        if (acc.initialBalanceDate instanceof Timestamp) {
-          initialDate = acc.initialBalanceDate.toDate();
-        } else if (acc.initialBalanceDate) {
-          initialDate = new Date(acc.initialBalanceDate);
-        } else {
-          initialDate = new Date(0);
-        }
-        
-        if (isNaN(initialDate.getTime())) {
-          initialDate = new Date(0);
-        }
-        
-        // Se o dia atual for anterior à data do saldo inicial, não contamos essa conta ainda
-        if (isBefore(day, startOfDay(initialDate)) && !isSameDay(day, initialDate)) {
-          return;
-        }
-
-        let currentAccBalance = Number(acc.initialBalance) || 0;
-
-        // Somar todas as transações desta conta que ocorreram entre a data inicial e o dia atual
-        transactions.filter(tx => tx.accountId === acc.id).forEach(tx => {
-          // Crédito: vencimento da fatura. Débito aberto: não mexe.
-          // Débito pago: data do pagamento (paidAt).
-          const txDate = effectiveBalanceDate(tx);
-          if (!txDate) return;
-
-          if (isAfter(startOfDay(txDate), startOfDay(initialDate)) || isSameDay(txDate, initialDate)) {
-            if (isBefore(startOfDay(txDate), startOfDay(day)) || isSameDay(txDate, day)) {
-              const amount = Number(tx.amount) || 0;
-              if (tx.type === 'income') currentAccBalance += amount;
-              else currentAccBalance -= amount;
-            }
-          }
-        });
-
-        totalBalance += currentAccBalance;
-      });
-
-      return {
-        date: format(day, 'dd/MM'),
-        balance: totalBalance
-      };
-    });
-  }, [accounts, transactions, filterMonth, selectedAccountId]);
+  const dailyBalanceData = useMemo(
+    () =>
+      buildCashFlowSeries({
+        accounts,
+        transactions,
+        filterMonth,
+        selectedAccountId,
+      }),
+    [accounts, transactions, filterMonth, selectedAccountId]
+  );
 
   const chartOffset = useMemo(() => {
-    const dataMax = Math.max(...dailyBalanceData.map((i) => i.balance));
-    const dataMin = Math.min(...dailyBalanceData.map((i) => i.balance));
+    const values = dailyBalanceData.flatMap((i) =>
+      [i.realized, i.forecast].filter((v): v is number => v !== null)
+    );
+    const dataMax = Math.max(...values);
+    const dataMin = Math.min(...values);
 
     if (dataMax <= 0) return 0;
     if (dataMin >= 0) return 1;
@@ -2301,15 +2259,40 @@ function AppContent() {
                         color: theme === 'dark' ? '#f8fafc' : '#1e293b'
                       }}
                       itemStyle={{ color: theme === 'dark' ? '#f8fafc' : '#1e293b' }}
-                      formatter={(value) => [formatCurrency(Number(value)), 'Saldo']}
+                      formatter={(value, name) => [formatCurrency(Number(value)), name === 'realized' ? 'Realizado' : 'Previsto']}
                     />
-                    <Area 
-                      type="monotone" 
-                      dataKey="balance" 
-                      stroke="url(#strokeBalance)" 
+                    <Legend
+                      formatter={(value) => (value === 'realized' ? 'Realizado' : 'Previsto')}
+                      wrapperStyle={{ fontSize: 12 }}
+                    />
+                    {dailyBalanceData.some((i) => i.isToday) && (
+                      <ReferenceLine
+                        x={dailyBalanceData.find((i) => i.isToday)?.date}
+                        stroke="#94a3b8"
+                        strokeDasharray="3 3"
+                        label={{ value: 'Hoje', position: 'insideTopRight', fill: '#94a3b8', fontSize: 10 }}
+                      />
+                    )}
+                    <Area
+                      type="monotone"
+                      dataKey="realized"
+                      name="realized"
+                      stroke="url(#strokeBalance)"
                       strokeWidth={3}
-                      fillOpacity={1} 
-                      fill="url(#colorBalance)" 
+                      fillOpacity={1}
+                      fill="url(#colorBalance)"
+                      connectNulls={false}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="forecast"
+                      name="forecast"
+                      stroke="#6366f1"
+                      strokeWidth={2}
+                      strokeDasharray="6 4"
+                      fillOpacity={0.06}
+                      fill="#6366f1"
+                      connectNulls={false}
                     />
                   </AreaChart>
                 </ResponsiveContainer>
