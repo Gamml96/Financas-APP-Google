@@ -1,6 +1,6 @@
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { cn } from '../utils/cn';
-import { AlertTriangle, CreditCard, LayoutDashboard, Loader2, MoreHorizontal, PieChart as PieChartIcon, Plus, Settings, Tag, TrendingUp, Wallet } from 'lucide-react';
+import { AlertTriangle, BarChart3, CreditCard, LayoutDashboard, Loader2, MoreHorizontal, PieChart as PieChartIcon, Plus, Settings, Tag, TrendingUp, Wallet } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import React from 'react';
 import { Component, useState } from 'react';
@@ -76,16 +76,17 @@ export function Logo({ className, iconClassName }: { className?: string, iconCla
   );
 }
 
-export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories, onSettings, onInvoices, onBudgets, onInvestments }: {
+export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories, onSettings, onInvoices, onBudgets, onInvestments, onAnalysis }: {
   activeView: string,
-  setActiveView: (v: 'dashboard' | 'invoices' | 'debit_audit' | 'investments') => void,
+  setActiveView: (v: 'dashboard' | 'invoices' | 'debit_audit' | 'investments' | 'analysis') => void,
   onAdd: () => void,
   onAccounts: () => void,
   onCategories: () => void,
   onSettings: () => void,
   onInvoices: () => void,
   onBudgets: () => void,
-  onInvestments: () => void
+  onInvestments: () => void,
+  onAnalysis: () => void
 }) {
   const [showMore, setShowMore] = useState(false);
   useBodyScrollLock(showMore);
@@ -151,6 +152,17 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
         </button>
 
         <button 
+          onClick={onAnalysis}
+          className={cn(
+            "flex flex-col items-center gap-1 flex-1 min-w-0 transition-colors",
+            activeView === 'analysis' ? "text-indigo-600" : "text-slate-400 dark:text-slate-500"
+          )}
+        >
+          <BarChart3 className="w-5 h-5" />
+          <span className="text-[9px] font-bold">Análises</span>
+        </button>
+
+        <button 
           onClick={onInvoices}
           className={cn(
             "flex flex-col items-center gap-1 flex-1 transition-colors",
@@ -179,7 +191,7 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
           )}
         >
           <TrendingUp className="w-5 h-5" />
-          <span className="text-[9px] font-bold">Investimentos</span>
+          <span className="text-[9px] font-bold">Invest.</span>
         </button>
 
         <button 
