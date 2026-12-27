@@ -15,7 +15,6 @@
  * - Filtro de categoria (clique num gráfico) restringe o lado das DESPESAS;
  *   entradas continuam inteiras, para o contexto não sumir.
  */
-import { summarizeInvoices } from './invoicePayments';
 import { toDateValue } from './paidStatus';
 
 export type AnalysisBase = 'due' | 'purchase';
@@ -27,10 +26,8 @@ export interface AnalyticsTx {
   type: string;
   paymentType: string;
   category: string;
-  description?: string;
   date: unknown;
   dueDate?: unknown;
-  isPaid?: boolean;
   invoiceAccountId?: string | null;
   invoiceDueDate?: string | null;
   splits?: Array<{ category: string; amount: number }> | null;
@@ -415,125 +412,5 @@ export function summarizePeriod(options: AnalyticsOptions): PeriodSummary {
       expensePct: pct(expense, prevTotals.expense),
       netDiff: round2(net - prevNet),
     },
-  };
-}
-
-export interface UpcomingDueItem {
-  /** Chave estável: fatura = conta+vencimento; débito = conta+vencimento+descrição+valor+índice. */
-  id: string;
-  kind: 'invoice' | 'debit';
-  /** Ex.: "Fatura C6" ou a descrição do débito. */
-  label: string;
-  accountId: string;
-  accountName: string | null;
-  /** Dia civil do vencimento. */
-  dueDate: Date;
-  /** Valor ainda devido (fatura pelo restante). */
-  amount: number;
-  /** Só fatura: total da fatura e já pago (parcial quando paid > 0). */
-  total?: number;
-  paid?: number;
-  status: 'aberta' | 'parcial' | 'vencida';
-  /** Dias até vencer; negativo = vencido há X dias. */
-  daysUntil: number;
-}
-
-export interface UpcomingDue {
-  items: UpcomingDueItem[];
-  /** Totais acumulados (vencidos contam em todos): até 30/60/90 dias. */
-  totals: { next30: number; next60: number; next90: number };
-}
-
-/**
- * Próximos vencimentos como LISTA de itens (janela de `days` dias a partir
- * de hoje): fatura de crédito pelo RESTANTE (pagamento já registrado não
- * conta de novo) + débitos em aberto, um item por vencimento, ordenados por
- * data com vencidos ainda devidos no topo. Legado sem isPaid com vencimento
- * futuro conta como aberto, igual aos avisos; legado vencido sem marcação
- * é histórico pago. Respeita o filtro de conta; ignora base/nível/categoria.
- */
-export function upcomingDueItems(input: {
-  transactions: AnalyticsTx[];
-  accounts?: Array<{ id: string; name: string }>;
-  accountId?: string;
-  today?: Date;
-  days?: number;
-}): UpcomingDue {
-  const today = startOfDay(input.today ?? new Date());
-  const horizon = new Date(today);
-  horizon.setDate(horizon.getDate() + (input.days ?? 90));
-  const accountName = (accountId: string) =>
-    input.accounts?.find((a) => a.id === accountId)?.name ?? null;
-  const accountMatches = (accountId: string) =>
-    !input.accountId || input.accountId === 'all' || accountId === input.accountId;
-  const daysUntil = (dueDay: Date) =>
-    Math.round((dueDay.getTime() - today.getTime()) / 86_400_000);
-  const statusOf = (dueDay: Date, paid: number): UpcomingDueItem['status'] =>
-    dueDay < today ? 'vencida' : paid > 0.005 ? 'parcial' : 'aberta';
-
-  const items: UpcomingDueItem[] = [];
-
-  // Faturas: summarizeInvoices precisa de TODOS os lançamentos para somar
-  // o já pago (a perna pode sair de outra conta); filtra depois.
-  for (const summary of summarizeInvoices(input.transactions).values()) {
-    if (summary.remaining <= 0.005) continue;
-    if (!accountMatches(summary.accountId)) continue;
-    const due = toDateValue(summary.dueDate);
-    if (!due) continue;
-    const dueDay = startOfDay(due);
-    if (dueDay > horizon) continue;
-    const name = accountName(summary.accountId);
-    items.push({
-      id: `invoice-${summary.accountId}-${summary.dueDate}`,
-      kind: 'invoice',
-      label: name ? `Fatura ${name}` : 'Fatura de cartão',
-      accountId: summary.accountId,
-      accountName: name,
-      dueDate: dueDay,
-      amount: round2(summary.remaining),
-      total: round2(summary.total),
-      paid: round2(summary.paid),
-      status: statusOf(dueDay, summary.paid),
-      daysUntil: daysUntil(dueDay),
-    });
-  }
-
-  input.transactions.forEach((tx, index) => {
-    if (tx.type !== 'expense' || tx.paymentType !== 'debit') return;
-    if (isTransferTx(tx)) return;
-    if (!accountMatches(tx.accountId)) return;
-    const due = toDateValue(tx.dueDate) ?? toDateValue(tx.date);
-    if (!due) return;
-    const dueDay = startOfDay(due);
-    const isOpenDebit =
-      tx.isPaid === false || (tx.isPaid === undefined && dueDay >= today);
-    if (!isOpenDebit) return;
-    if (dueDay > horizon) return;
-    const label = tx.description?.trim() || tx.category;
-    items.push({
-      id: `debit-${index}-${tx.accountId}-${dueDay.getTime()}`,
-      kind: 'debit',
-      label,
-      accountId: tx.accountId,
-      accountName: accountName(tx.accountId),
-      dueDate: dueDay,
-      amount: round2(Number(tx.amount) || 0),
-      status: statusOf(dueDay, 0),
-      daysUntil: daysUntil(dueDay),
-    });
-  });
-
-  items.sort(
-    (a, b) => a.dueDate.getTime() - b.dueDate.getTime() || b.amount - a.amount
-  );
-  const totalUntil = (days: number) =>
-    round2(
-      items
-        .filter((item) => item.daysUntil <= days)
-        .reduce((sum, item) => sum + item.amount, 0)
-    );
-  return {
-    items,
-    totals: { next30: totalUntil(30), next60: totalUntil(60), next90: totalUntil(90) },
   };
 }

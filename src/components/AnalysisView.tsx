@@ -1,6 +1,6 @@
 /**
  * Aba Análises: gráficos mês a mês (entradas × saídas, despesas por
- * categoria, ranking e próximos vencimentos). Toda a agregação vive em
+ * categoria e ranking). Toda a agregação vive em
  * src/services/analytics.ts; aqui é só controle + desenho.
  */
 import {
@@ -10,14 +10,12 @@ import {
   incomeExpenseByWeek,
   monthLabel,
   summarizePeriod,
-  upcomingDueItems,
-  type UpcomingDueItem,
   type AnalysisBase,
   type AnalysisLevel,
 } from '../services/analytics';
 import { type Account, type Category, type Transaction } from '../types';
 import { cn } from '../utils/cn';
-import { ArrowDownRight, ArrowUpRight, BarChart3, Calendar, CalendarClock, CreditCard, Layers, LayoutGrid, PieChart as PieChartIcon, PlusCircle, Wallet, X } from 'lucide-react';
+import { ArrowDownRight, ArrowUpRight, BarChart3, Calendar, Layers, LayoutGrid, PieChart as PieChartIcon, PlusCircle, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
   Bar,
@@ -153,24 +151,6 @@ export default function AnalysisView({
   );
   const byCategory = useMemo(() => expensesByCategoryByMonth(options), [options]);
   const ranking = useMemo(() => categoryRanking(options), [options]);
-  const upcoming = useMemo(
-    () => upcomingDueItems({ transactions, accounts, accountId }),
-    [transactions, accounts, accountId]
-  );
-  const upcomingGroups = useMemo(() => {
-    const groups: Array<{ key: string; date: Date; items: UpcomingDueItem[]; total: number }> = [];
-    for (const item of upcoming.items) {
-      const key = toInputDate(item.dueDate);
-      const last = groups[groups.length - 1];
-      if (last && last.key === key) {
-        last.items.push(item);
-        last.total += item.amount;
-      } else {
-        groups.push({ key, date: item.dueDate, items: [item], total: item.amount });
-      }
-    }
-    return groups;
-  }, [upcoming]);
   const hasIncomeExpense = incomeExpense.some((p) => p.income !== 0 || p.expense !== 0);
 
   const toggleCategoryFilter = (name: string) => {
@@ -535,100 +515,6 @@ export default function AnalysisView({
             ))}
           </div>
         </div>
-      </div>
-
-      {/* Próximos vencimentos (lista) */}
-      <div className={CARD}>
-        <h3 className="text-lg font-semibold mb-1 text-slate-900 dark:text-slate-100 flex items-center gap-2">
-          <CalendarClock className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
-          Próximos vencimentos
-        </h3>
-        <p className="text-xs text-slate-400 dark:text-slate-500 mb-4">
-          Fatura de cartão pelo restante + débitos em aberto, nos próximos 90 dias
-        </p>
-        {upcoming.items.length > 0 ? (
-          <>
-            <div className="grid grid-cols-3 gap-3 mb-5">
-              {[
-                { label: 'Próximos 30 dias', value: upcoming.totals.next30 },
-                { label: 'Próximos 60 dias', value: upcoming.totals.next60 },
-                { label: 'Próximos 90 dias', value: upcoming.totals.next90 },
-              ].map((total) => (
-                <div key={total.label} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-700 px-3 py-2.5">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">{total.label}</p>
-                  <p className="text-base sm:text-lg font-black text-slate-900 dark:text-slate-100">{formatCurrency(total.value)}</p>
-                </div>
-              ))}
-            </div>
-            <div className="space-y-4">
-              {upcomingGroups.map((group) => (
-                <div key={group.key}>
-                  <div className="flex items-baseline justify-between gap-3 mb-1.5">
-                    <p className="text-sm font-bold text-slate-700 dark:text-slate-200 capitalize">
-                      {group.date.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })}
-                      <span className="font-medium text-slate-400 dark:text-slate-500">
-                        {' · '}{group.date.toLocaleDateString('pt-BR', { weekday: 'long' })}
-                      </span>
-                    </p>
-                    {group.items.length > 1 && (
-                      <p className="text-xs font-medium text-slate-400 dark:text-slate-500">{formatCurrency(group.total)} no dia</p>
-                    )}
-                  </div>
-                  <ul className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-100 dark:border-slate-800 overflow-hidden">
-                    {group.items.map((item) => (
-                      <li key={item.id} className="flex items-center gap-3 px-3 py-2.5 bg-white dark:bg-slate-900">
-                        <span
-                          className={cn(
-                            'flex items-center justify-center w-8 h-8 rounded-full shrink-0',
-                            item.kind === 'invoice'
-                              ? 'bg-indigo-50 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400'
-                              : 'bg-amber-50 dark:bg-amber-900/30 text-amber-600 dark:text-amber-400'
-                          )}
-                        >
-                          {item.kind === 'invoice' ? <CreditCard className="w-4 h-4" /> : <Wallet className="w-4 h-4" />}
-                        </span>
-                        <span className="flex-1 min-w-0">
-                          <span className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">{item.label}</span>
-                            <span className="text-[10px] font-bold uppercase tracking-wide text-slate-400 dark:text-slate-500 bg-slate-50 dark:bg-slate-800 border border-slate-100 dark:border-slate-700 rounded px-1.5 py-0.5">
-                              {item.kind === 'invoice' ? 'Fatura' : 'Débito'}
-                            </span>
-                            {item.status === 'vencida' && (
-                              <span className="text-[10px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-900/30 rounded px-1.5 py-0.5">Vencida</span>
-                            )}
-                            {item.status === 'parcial' && (
-                              <span className="text-[10px] font-bold uppercase tracking-wide text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/30 rounded px-1.5 py-0.5">Parcial</span>
-                            )}
-                          </span>
-                          <span className="block text-xs text-slate-400 dark:text-slate-500">
-                            {item.accountName ? `${item.accountName} · ` : ''}
-                            {item.daysUntil < 0
-                              ? `venceu há ${Math.abs(item.daysUntil)} ${Math.abs(item.daysUntil) === 1 ? 'dia' : 'dias'}`
-                              : item.daysUntil === 0
-                                ? 'vence hoje'
-                                : item.daysUntil === 1
-                                  ? 'vence amanhã'
-                                  : `em ${item.daysUntil} dias`}
-                            {item.kind === 'invoice' && item.paid !== undefined && item.paid > 0 && item.total !== undefined
-                              ? ` · já pago ${formatCurrency(item.paid)} de ${formatCurrency(item.total)}`
-                              : ''}
-                          </span>
-                        </span>
-                        <span className={cn('text-sm font-bold shrink-0', item.status === 'vencida' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-slate-100')}>
-                          {formatCurrency(item.amount)}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ))}
-            </div>
-          </>
-        ) : (
-          <div className="py-8">
-            <EmptyState message="Nada vencendo nos próximos 90 dias 🎉" />
-          </div>
-        )}
       </div>
     </div>
   );
