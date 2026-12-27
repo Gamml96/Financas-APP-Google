@@ -1,0 +1,6 @@
+# Deploys automáticos do Netlify desligados (27/12/2026, decisão do Gabriel):
+# produção e preview do Vidi são da Vercel; o Netlify só queimava créditos
+# com deploy paralelo a cada PR. Exit 0 cancela o build (docs do Netlify).
+# Para religar, apague este arquivo.
+[build]
+  ignore = "exit 0"
