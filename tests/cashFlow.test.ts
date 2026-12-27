@@ -166,4 +166,29 @@ describe('buildCashFlowSeries', () => {
     expect(at(mp, '25/12').realized).toBe(500);
     expect(at(mp, '31/12').forecast).toBe(300);
   });
+
+  it('conta zerada fica em 0 exato, sem resíduo de ponto flutuante', () => {
+    // Caso Porto Seguro dez/2026: faturas pagas zeram a conta, mas a soma
+    // bruta em float dava ~1e-13 e o gráfico abria um gap em volta do zero.
+    const points = buildCashFlowSeries({
+      accounts: [{ id: 'porto', initialBalance: 0, initialBalanceDate: '2026-01-01' }],
+      transactions: [
+        tx({ accountId: 'porto', amount: 151.57, type: 'income', category: 'Transferência', date: '2026-12-10' }),
+        tx({ accountId: 'porto', amount: 4127.73, type: 'income', category: 'Transferência', date: '2026-10-10' }),
+        tx({ accountId: 'porto', amount: 62.42, paymentType: 'credit', date: '2026-08-28', dueDate: '2026-10-10' }),
+        tx({ accountId: 'porto', amount: 331.03, paymentType: 'credit', date: '2026-09-07', dueDate: '2026-10-10' }),
+        tx({ accountId: 'porto', amount: 971.43, paymentType: 'credit', date: '2026-09-23', dueDate: '2026-10-10' }),
+        tx({ accountId: 'porto', amount: 381.23, paymentType: 'credit', date: '2026-09-25', dueDate: '2026-10-10' }),
+        tx({ accountId: 'porto', amount: 2381.62, paymentType: 'credit', date: '2026-09-25', dueDate: '2026-10-10' }),
+        tx({ accountId: 'porto', amount: 151.57, paymentType: 'credit', date: '2026-08-28', dueDate: '2026-12-10' }),
+      ],
+      filterMonth: dec,
+      selectedAccountId: 'porto',
+      today,
+    });
+    for (const point of points) {
+      if (point.realized !== null) expect(point.realized).toBe(0);
+      if (point.forecast !== null) expect(point.forecast).toBe(0);
+    }
+  });
 });

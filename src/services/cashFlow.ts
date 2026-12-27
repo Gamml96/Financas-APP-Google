@@ -53,6 +53,16 @@ function signedAmount(tx: CashFlowTx): number {
   return tx.type === 'income' ? amount : -amount;
 }
 
+/**
+ * Dinheiro tem 2 casas: sem arredondar, a soma em ponto flutuante de uma
+ * conta zerada vira algo como 1e-13 (ou -5e-13) e o eixo do gráfico abre
+ * um domínio microscópico em volta do zero, com a linha fora do lugar.
+ */
+function roundMoney(value: number): number {
+  const rounded = Math.round((value + Number.EPSILON) * 100) / 100;
+  return rounded === 0 ? 0 : rounded;
+}
+
 /** Data em que o lançamento entra no previsto (aberto: vencimento). */
 function forecastEventDate(tx: CashFlowTx): Date | null {
   if (isOpen(tx)) {
@@ -105,7 +115,7 @@ export function buildCashFlowSeries(input: {
       if (!eventValid(tx, event)) continue;
       total += signedAmount(tx);
     }
-    return total;
+    return roundMoney(total);
   };
 
   const realizedToday = realizedAt(today);
@@ -132,7 +142,7 @@ export function buildCashFlowSeries(input: {
         total += signedAmount(tx);
       }
     }
-    return total;
+    return roundMoney(total);
   };
 
   const points: CashFlowPoint[] = [];
