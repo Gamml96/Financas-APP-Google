@@ -1,4 +1,4 @@
-const CACHE_NAME = 'to-de-olho-v18';
+const CACHE_NAME = 'to-de-olho-v19';
 const APP_ICON = '/icon-512.png';
 // O Android desenha o ícone da barra de status a partir do `badge`, que precisa
 // ser branco sobre transparente (imagem colorida vira um borrão cinza).
@@ -33,6 +33,13 @@ self.addEventListener('fetch', (event) => {
 
   if (request.method !== 'GET') return;
   if (!request.url.startsWith('http')) return;
+
+  // API nunca entra no cache: cotações, índices, cotas de fundo e a lista de
+  // chaves precisam vir sempre da rede. Com stale-while-revalidate, a primeira
+  // leitura depois de abrir o app mostrava a resposta guardada da vez anterior
+  // (preço velho na tela de investimentos, chave revogada ainda listada).
+  // Sem respondWith, o navegador faz a requisição normal, sem cache do SW.
+  if (new URL(request.url).pathname.startsWith('/api/')) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(
