@@ -49,6 +49,9 @@ const DOWNLOAD_TIMEOUT_MS = 25000;
 const CSV_CURRENT_TTL_MS = 5 * 60 * 1000;
 const CSV_PAST_TTL_MS = 60 * 60 * 1000;
 const CURRENT_MONTH_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+// Série vazia (CNPJ inexistente/sem cota no mês) nunca vira cache imutável:
+// fica só em memória por este TTL e não é gravada no Firestore.
+const EMPTY_SERIES_TTL_MS = 60 * 60 * 1000;
 const REGISTRY_TTL_MS = 3 * 60 * 60 * 1000;
 const HISTORICAL_MONTHS_BACK = 2;
 const LATEST_MONTHS_BACK = 4;
@@ -384,7 +387,11 @@ async function getMonthSeries(
   for (const cnpj of cnpjs) {
     const mem = monthMemoryCache.get(`${cnpj}|${month}`);
     if (!mem) continue;
-    if (isPast || now - mem.fetchedAt < CURRENT_MONTH_CACHE_TTL_MS) {
+    const memFresh =
+      mem.series.length > 0
+        ? isPast || now - mem.fetchedAt < CURRENT_MONTH_CACHE_TTL_MS
+        : now - mem.fetchedAt < EMPTY_SERIES_TTL_MS;
+    if (memFresh) {
       result.set(cnpj, { series: mem.series, fetchedAt: mem.fetchedAt });
     } else {
       staleFallback.set(cnpj, { series: mem.series, fetchedAt: mem.fetchedAt, stale: true });
@@ -398,7 +405,7 @@ async function getMonthSeries(
   const stillMissing: string[] = [];
   for (const cnpj of missing) {
     const cached = fsCache.get(cnpj);
-    if (cached) {
+    if (cached && cached.series.length > 0) {
       if (isPast || now - cached.fetchedAt < CURRENT_MONTH_CACHE_TTL_MS) {
         result.set(cnpj, cached);
         monthMemoryCache.set(`${cnpj}|${month}`, cached);
@@ -440,7 +447,9 @@ async function getMonthSeries(
     const entry: MonthSeriesResult = { series, fetchedAt };
     result.set(cnpj, entry);
     monthMemoryCache.set(`${cnpj}|${month}`, entry);
-    toStore.set(cnpj, entry);
+    // Vazia não grava no Firestore: CNPJ inexistente não pode virar mês
+    // imutável envenenando buscas futuras (só TTL negativo em memória).
+    if (series.length > 0) toStore.set(cnpj, entry);
   }
   trimMemoryCacheIfNeeded();
 
@@ -522,6 +531,63 @@ async function loadSingleQuote(
     };
   }
   return null;
+}
+
+/**
+ * Série histórica de cotas de vários fundos entre `from` e `to` (inclusive),
+ * reaproveitando o cache mensal existente (memória + Firestore server-only).
+ * Retorna todas as subclasses encontradas; quem chama filtra a sua.
+ * Meses são buscados em sequência para não disparar dezenas de downloads
+ * do informe da CVM em paralelo num range longo.
+ */
+export async function getFundQuotaSeries(
+  rawCnpjs: string[],
+  from: string,
+  to: string
+): Promise<Record<string, FundQuotaEntry[]>> {
+  const cnpjs = Array.from(
+    new Set(rawCnpjs.map(normalizeCnpjDigits).filter((cnpj) => cnpj.length === 14 && isValidCnpj(cnpj)))
+  );
+  const result: Record<string, FundQuotaEntry[]> = {};
+  for (const cnpj of cnpjs) result[cnpj] = [];
+  // to futuro preso a hoje, mesmo se quem chama esquecer o clamp.
+  const today = brazilTodayIso();
+  const clampedTo = to > today ? today : to;
+  if (cnpjs.length === 0 || from > clampedTo) return result;
+
+  // Começa um mês antes para incluir a última cota anterior a `from`
+  // (forward-fill inicial; posição existente não vale R$ 0 no 1º dia).
+  let month = shiftMonth(from.slice(0, 7), -1);
+  const lastMonth = clampedTo.slice(0, 7);
+  let guard = 0;
+  while (month <= lastMonth && guard < 122) {
+    guard++;
+    const seriesMap = await getMonthSeries(cnpjs, month);
+    for (const cnpj of cnpjs) {
+      const series = seriesMap.get(cnpj)?.series || [];
+      for (const entry of series) {
+        if (entry.date <= clampedTo) result[cnpj].push(entry);
+      }
+    }
+    month = shiftMonth(month, 1);
+  }
+  for (const cnpj of cnpjs) {
+    const sorted = result[cnpj].sort((a, b) =>
+      a.date < b.date ? -1 : a.date > b.date ? 1 : 0
+    );
+    // Mantém tudo de `from` em diante + só a última cota de cada subclasse
+    // antes de `from`.
+    const lastBefore = new Map<string, FundQuotaEntry>();
+    const kept: FundQuotaEntry[] = [];
+    for (const entry of sorted) {
+      if (entry.date < from) lastBefore.set(entry.subclassId || '', entry);
+      else kept.push(entry);
+    }
+    result[cnpj] = [...lastBefore.values(), ...kept].sort((a, b) =>
+      a.date < b.date ? -1 : a.date > b.date ? 1 : 0
+    );
+  }
+  return result;
 }
 
 export async function getFundQuote(options: {
