@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  parseDadosB3Catalog,
+  parseDadosB3Series,
   parseTesouroCsv,
   tesouroCatalog,
   tesouroSeriesPoints,
@@ -14,6 +16,7 @@ import {
 } from '../src/services/investments';
 import { buildPerformanceInputs, type HistoryPayload } from '../src/services/performanceData';
 import { tesouroBondName, tesouroRateLabel } from '../src/services/tesouro';
+import { parseOperationDraft } from '../api/v1';
 
 const HEADER =
   'Tipo Titulo;Data Vencimento;Data Base;Taxa Compra Manha;Taxa Venda Manha;PU Compra Manha;PU Venda Manha;PU Base Manha';
@@ -249,5 +252,91 @@ describe('validação do campo tesouro na API v1', () => {
     expect(validateTesouroInput({ tesouro: { family: 'renda+', maturity: '2049-12-15' } }).ok).toBe(false);
     expect(validateTesouroInput({ tesouro: { family: 'selic', maturity: '2029-02-30' } }).ok).toBe(false);
     expect(validateTesouroInput({ tesouro: 'selic' }).ok).toBe(false);
+  });
+});
+
+
+describe('fonte leve (dadosb3 republica o arquivo oficial)', () => {
+  const payload = {
+    dia_base: '2026-12-23',
+    taxas: [
+      { codigo: 'selic', titulo: 'Tesouro Selic', vencimento: '2029-03-01', data: '2026-12-23', taxa_compra_pct: 0.06, taxa_venda_pct: 0.07, pu_compra_rs: 20569.72, pu_venda_rs: 20544.17 },
+      { codigo: 'prefixado', titulo: 'Tesouro Prefixado', vencimento: '2031-01-01', data: '2026-12-23', taxa_compra_pct: 13.69, taxa_venda_pct: 13.81, pu_compra_rs: 599.78, pu_venda_rs: 596.65 },
+      { codigo: 'ipca-juros', titulo: 'Tesouro IPCA+ com Juros Semestrais', vencimento: '2030-08-15', data: '2026-12-23', taxa_compra_pct: 7.08, taxa_venda_pct: 7.2, pu_compra_rs: 4759.08, pu_venda_rs: 4733.4 },
+      { codigo: 'renda-mais', titulo: 'Tesouro Renda+', vencimento: '2049-12-15', data: '2026-12-23', taxa_compra_pct: 7, taxa_venda_pct: 7.12, pu_compra_rs: 1000, pu_venda_rs: 990 },
+    ],
+  };
+
+  it('catálogo só com as 3 famílias da fase 1 e PU de venda', () => {
+    const bonds = parseDadosB3Catalog(payload);
+    expect(Array.from(bonds.keys()).sort()).toEqual(['prefixado|2031-01-01', 'selic|2029-03-01']);
+    expect(bonds.get('selic|2029-03-01')?.latest).toMatchObject({
+      name: 'Tesouro Selic 2029', date: '2026-12-23', puSell: 20544.17, rateBuy: 0.06,
+    });
+  });
+
+  it('série filtra título exato e ordena crescente', () => {
+    const seriesPayload = { taxas: [
+      { codigo: 'selic', vencimento: '2029-03-01', data: '2026-12-23', pu_venda_rs: 20544.17 },
+      { codigo: 'selic', vencimento: '2029-03-01', data: '2026-12-22', pu_venda_rs: 20530 },
+      { codigo: 'selic', vencimento: '2027-03-01', data: '2026-12-23', pu_venda_rs: 20570.9 },
+    ]};
+    expect(parseDadosB3Series(seriesPayload, { family: 'selic', maturity: '2029-03-01' }))
+      .toEqual([['2026-12-22', 20530], ['2026-12-23', 20544.17]]);
+  });
+
+  it('payload inesperado não inventa título', () => {
+    expect(parseDadosB3Catalog(null).size).toBe(0);
+    expect(parseDadosB3Catalog({ taxas: 'x' }).size).toBe(0);
+  });
+});
+
+describe('conversão de renda fixa genérica para Tesouro sem quantidade', () => {
+  it('operação legada só com amount não zera o valor: fallback investido', () => {
+    const asset = {
+      id: 'a1', name: 'Tesouro Selic 2029', type: 'fixed_income',
+      tesouro: { family: 'selic', maturity: '2029-03-01' },
+    } as Investment;
+    const ops = [{
+      id: 'o1', type: 'buy', date: new Date('2026-01-10'), quantity: 0, unitPrice: 0, amount: 10000,
+    }] as InvestmentOperation[];
+    const metrics = computeAssetMetrics(asset, ops, 0, {
+      tesouroQuote: { puSell: 20544.17, date: '2026-12-23' },
+    });
+    expect(metrics.position.quantity).toBe(0);
+    expect(metrics.invested).toBe(10000);
+    expect(metrics.currentValue).toBe(10000);
+    expect(metrics.valueSource).toBe('invested');
+    expect(metrics.estimatedValue).toBeNull();
+  });
+});
+
+describe('PATCH de operação Tesouro só com amount', () => {
+  const asset = {
+    id: 'a1', name: 'Tesouro Selic 2029', type: 'fixed_income',
+    tesouro: { family: 'selic', maturity: '2029-03-01' },
+  } as never;
+  const editing = {
+    id: 'o1', type: 'buy', date: new Date('2026-01-10'),
+    quantity: 0.5, unitPrice: 20000, amount: 10000, createdAt: new Date('2026-01-10'),
+  } as never;
+
+  it('amount explícito sem unitPrice recalcula o PU editando', async () => {
+    const draft = await parseOperationDraft(asset, editing, { amount: 11000 });
+    expect(draft.amount).toBe(11000);
+    expect(draft.quantity).toBe(0.5);
+    expect(draft.unitPrice).toBe(22000);
+  });
+
+  it('amount e unitPrice explícitos inconsistentes são rejeitados', async () => {
+    await expect(
+      parseOperationDraft(asset, editing, { amount: 11000, unitPrice: 20000 })
+    ).rejects.toThrow(/consistentes/);
+  });
+
+  it('sem amount novo, edição mantém PU gravado', async () => {
+    const draft = await parseOperationDraft(asset, editing, { quantity: 0.6 });
+    expect(draft.unitPrice).toBe(20000);
+    expect(draft.amount).toBe(12000);
   });
 });

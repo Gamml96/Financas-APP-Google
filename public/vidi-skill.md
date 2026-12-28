@@ -215,7 +215,12 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   Operações do Tesouro são por quantidade de títulos (aceita fração):
   `{ "type": "buy", "date": "2026-12-23", "quantity": 0.35, "amount": 5000 }`
   (`unitPrice`/PU da operação é derivado; também aceita `quantity` +
-  `unitPrice`). Resgate maior que a quantidade em carteira retorna
+  `unitPrice`). Editando operação, `amount` sem `unitPrice` recalcula o PU;
+  os dois juntos precisam ser consistentes
+  (`quantity × unitPrice = amount`), senão retorna 400. Converter renda
+  fixa comum (operações só com `amount`) para Tesouro deixa a quantidade
+  zerada: o valor fica no investido com aviso até um ajuste `initial` com
+  a quantidade de títulos. Resgate maior que a quantidade em carteira retorna
   `422 insufficient-position`.
 - Operações: `GET|POST /investments/:id/operations`,
   `GET|PATCH|DELETE /investments/:id/operations/:operationId`.

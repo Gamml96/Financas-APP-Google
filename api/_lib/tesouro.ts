@@ -8,15 +8,21 @@
  * O JSON do site do Tesouro Direto (treasurybondsinfo) foi testado em
  * 28/12/2026 e responde 410 Gone, por isso não é usado.
  *
- * O CSV tem ~15 MB e cresce; baixar inteiro a cada request seria
- * amplificação. Estratégia serverless:
- * - Download único com teto de tamanho (32 MB) e timeout, parse em
- *   memória mantendo SÓ as 3 famílias da fase 1 e pontos dos últimos
- *   ~11 anos (janela máxima do histórico é ~10 anos) + o ponto mais
- *   recente de cada título (para vencido/fora da janela sinalizar).
- * - Cache do resultado parseado em memória do processo por 6h (o arquivo
- *   é atualizado 1x/dia útil); em falha de download, serve o cache
- *   vencido (stale) em vez de erro, quando existe.
+ * O CSV oficial tem ~15 MB e o servidor do Tesouro Transparente é lento
+ * (medido em 28/12/2026: 42s o arquivo inteiro, 4-17s só o primeiro
+ * byte; a CKAN do portal não tem datastore_search). Baixar inteiro na
+ * lambda estoura o timeout — foi a falha vista no preview do PR #27.
+ * Estratégia serverless:
+ * - Fonte primária leve: dadosb3.com/tesouro/taxas, que republica o
+ *   mesmo arquivo oficial sem recálculo (ODbL 1.0, fonte citada na
+ *   resposta): catálogo ~15 KB e série por título ~52 KB/ano, ~1s.
+ * - Fallback oficial: o CSV é ordenado por data-base decrescente, então
+ *   catálogo sai de Range dos primeiros 512 KB e a série de streaming
+ *   com parada ao passar da janela pedida — nunca o arquivo inteiro.
+ * - Cache em memória por 6h com stale-while-revalidate (cache vencido é
+ *   servido na hora e renova em segundo plano) e backoff exponencial
+ *   em falha (5-30 min), para fonte fora não virar martelada nem erro
+ *   repetido a cada abertura de tela.
  * - Quem chama é endpoint interno autenticado (/api/tesouro, /api/history):
  *   sem sessão na whitelist ninguém dispara o download.
  *
@@ -224,7 +230,7 @@ export function tesouroCatalog(
 
 /** Série de PU de venda no range, incluindo último ponto antes de `from`. */
 export function tesouroSeriesPoints(
-  series: TesouroBondSeries | undefined,
+  series: Pick<TesouroBondSeries, 'points'> | undefined,
   from: string,
   to: string
 ): Array<[string, number]> {
@@ -241,63 +247,191 @@ export function tesouroSeriesPoints(
 }
 
 // ---------------------------------------------------------------------------
-// Download + cache em memória
+// Fontes leves + cache stale-while-revalidate com backoff
 // ---------------------------------------------------------------------------
 
 const CSV_URL =
   'https://www.tesourotransparente.gov.br/ckan/dataset/df56aa42-484a-4a59-8184-7676580c81e3/resource/796d2059-14e9-44e3-80c9-2d9e30b405c1/download/PrecoTaxaTesouroDireto.csv';
-const MAX_CSV_BYTES = 32 * 1024 * 1024;
-const DOWNLOAD_TIMEOUT_MS = 45000;
+const DADOSB3_URL = 'https://dadosb3.com/tesouro/taxas';
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-/** Janela de pontos guardada em memória (~11 anos > range máximo de 10). */
-const HISTORY_YEARS = 11;
+const BACKOFF_BASE_MS = 5 * 60 * 1000;
+const BACKOFF_MAX_MS = 30 * 60 * 1000;
+const LIGHT_TIMEOUT_MS = 8000;
+const CSV_TIMEOUT_MS = 25000;
+/** Catálogo oficial via Range: o CSV começa pela data-base mais recente. */
+const CSV_CATALOG_RANGE_BYTES = 512 * 1024;
+const MAX_SERIES_BYTES = 8 * 1024 * 1024;
 
-interface TesouroCache {
-  bonds: Map<string, TesouroBondSeries>;
-  fetchedAt: number;
+interface DadosB3Row {
+  codigo?: unknown;
+  vencimento?: unknown;
+  data?: unknown;
+  taxa_compra_pct?: unknown;
+  taxa_venda_pct?: unknown;
+  pu_compra_rs?: unknown;
+  pu_venda_rs?: unknown;
 }
 
-let cache: TesouroCache | null = null;
-let inflight: Promise<TesouroCache> | null = null;
+function dadosB3Rows(payload: unknown): DadosB3Row[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const rows = (payload as { taxas?: unknown }).taxas;
+  return Array.isArray(rows) ? (rows as DadosB3Row[]) : [];
+}
 
-async function downloadCsvText(): Promise<string> {
+function rowFamily(codigo: unknown): TesouroFamily | null {
+  // Códigos com juros semestrais/Renda+/Educa+/IGPM ficam fora da fase 1.
+  return codigo === 'selic' || codigo === 'prefixado' || codigo === 'ipca'
+    ? codigo
+    : null;
+}
+
+function rowQuote(row: DadosB3Row): TesouroBondQuote | null {
+  const family = rowFamily(row.codigo);
+  const maturity = String(row.vencimento || '');
+  const date = String(row.data || '');
+  const puSell = Number(row.pu_venda_rs);
+  if (!family || !isValidIsoDate(maturity) || !isValidIsoDate(date) || !(puSell > 0)) {
+    return null;
+  }
+  const ref = { family, maturity };
+  return {
+    family,
+    maturity,
+    name: tesouroBondName(ref),
+    date,
+    rateBuy: Number(row.taxa_compra_pct),
+    rateSell: Number(row.taxa_venda_pct),
+    puBuy: Number(row.pu_compra_rs),
+    puSell,
+  };
+}
+
+/** Catálogo da fonte leve: uma linha por título na data-base mais recente. */
+export function parseDadosB3Catalog(payload: unknown): Map<string, TesouroBondSeries> {
+  const out = new Map<string, TesouroBondSeries>();
+  for (const row of dadosB3Rows(payload)) {
+    const quote = rowQuote(row);
+    if (!quote) continue;
+    const ref = { family: quote.family, maturity: quote.maturity };
+    const key = tesouroBondKey(ref);
+    const existing = out.get(key);
+    if (existing && existing.latest.date >= quote.date) continue;
+    out.set(key, {
+      ref,
+      name: quote.name,
+      points: [[quote.date, quote.puSell]],
+      latest: quote,
+    });
+  }
+  return out;
+}
+
+/** Série de PU de venda de um título na fonte leve, crescente. */
+export function parseDadosB3Series(
+  payload: unknown,
+  ref: TesouroBondRef
+): Array<[string, number]> {
+  const byDate = new Map<string, number>();
+  for (const row of dadosB3Rows(payload)) {
+    const quote = rowQuote(row);
+    if (!quote || quote.family !== ref.family || quote.maturity !== ref.maturity) continue;
+    byDate.set(quote.date, quote.puSell);
+  }
+  return Array.from(byDate.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+}
+
+async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; VidiFinance/1.0)', Accept: 'application/json' },
+    });
+    if (!response.ok) throw new Error(`tesouro-http-${response.status}`);
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Fallback oficial do catálogo: Range do início do CSV (data-base mais
+ * recente primeiro). A última linha pode vir cortada; o parse ignora.
+ */
+async function fetchCatalogFromCsvRange(): Promise<Map<string, TesouroBondSeries>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CSV_TIMEOUT_MS);
   try {
     const response = await fetch(CSV_URL, {
       signal: controller.signal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; VidiFinance/1.0)',
         Accept: 'text/csv',
+        Range: `bytes=0-${CSV_CATALOG_RANGE_BYTES - 1}`,
       },
     });
-    if (!response.ok || !response.body) {
-      throw new Error(`tesouro-http-${response.status}`);
+    if (!response.ok) throw new Error(`tesouro-csv-http-${response.status}`);
+    const text = await response.text();
+    const bonds = parseTesouroCsv(text, '9999-12-31');
+    // Pontos da janela parcial não são série confiável; só o latest vale.
+    for (const series of bonds.values()) {
+      series.points = [[series.latest.date, series.latest.puSell]];
     }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > MAX_CSV_BYTES) {
-        await reader.cancel().catch(() => undefined);
-        throw new Error('tesouro-csv-too-large');
-      }
-      chunks.push(value);
-    }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return new TextDecoder('utf-8').decode(merged);
+    if (bonds.size === 0) throw new Error('tesouro-csv-empty');
+    return bonds;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchCatalog(): Promise<Map<string, TesouroBondSeries>> {
+  try {
+    const bonds = parseDadosB3Catalog(await fetchJson(DADOSB3_URL, LIGHT_TIMEOUT_MS));
+    if (bonds.size === 0) throw new Error('tesouro-light-empty');
+    return bonds;
+  } catch (error) {
+    console.warn(
+      '[tesouro] fonte leve falhou, tentando CSV oficial (Range):',
+      error instanceof Error ? error.message : error
+    );
+    return fetchCatalogFromCsvRange();
+  }
+}
+
+interface CatalogCache {
+  bonds: Map<string, TesouroBondSeries>;
+  fetchedAt: number;
+}
+
+let catalogCache: CatalogCache | null = null;
+let catalogInflight: Promise<CatalogCache> | null = null;
+let catalogFailures = 0;
+let catalogRetryAfter = 0;
+
+function refreshCatalog(): Promise<CatalogCache> {
+  if (!catalogInflight) {
+    catalogInflight = fetchCatalog()
+      .then((bonds) => {
+        catalogCache = { bonds, fetchedAt: Date.now() };
+        catalogFailures = 0;
+        catalogRetryAfter = 0;
+        return catalogCache;
+      })
+      .catch((error) => {
+        catalogFailures += 1;
+        const backoff = Math.min(
+          BACKOFF_MAX_MS,
+          BACKOFF_BASE_MS * 2 ** (catalogFailures - 1)
+        );
+        catalogRetryAfter = Date.now() + backoff;
+        throw error;
+      })
+      .finally(() => {
+        catalogInflight = null;
+      });
+  }
+  return catalogInflight;
 }
 
 export async function loadTesouroBonds(): Promise<{
@@ -306,38 +440,22 @@ export async function loadTesouroBonds(): Promise<{
   stale: boolean;
 }> {
   const now = Date.now();
-  if (cache && now - cache.fetchedAt < CACHE_TTL_MS) {
-    return { bonds: cache.bonds, fetchedAt: cache.fetchedAt, stale: false };
-  }
-  if (!inflight) {
-    inflight = (async () => {
-      const today = brazilTodayIso();
-      const fromIso = `${Number(today.slice(0, 4)) - HISTORY_YEARS}${today.slice(4)}`;
-      const text = await downloadCsvText();
-      const bonds = parseTesouroCsv(text, fromIso);
-      if (bonds.size === 0) throw new Error('tesouro-csv-empty');
-      cache = { bonds, fetchedAt: Date.now() };
-      return cache;
-    })().finally(() => {
-      inflight = null;
-    });
-  }
-  try {
-    const fresh = await inflight;
-    return { bonds: fresh.bonds, fetchedAt: fresh.fetchedAt, stale: false };
-  } catch (error) {
-    if (cache) {
-      console.warn(
-        '[tesouro] download falhou, servindo cache vencido:',
-        error instanceof Error ? error.message : error
-      );
-      return { bonds: cache.bonds, fetchedAt: cache.fetchedAt, stale: true };
+  if (catalogCache) {
+    const fresh = now - catalogCache.fetchedAt < CACHE_TTL_MS;
+    if (!fresh && now >= catalogRetryAfter) {
+      // Stale-while-revalidate: serve o vencido já e renova atrás.
+      void refreshCatalog().catch(() => undefined);
     }
-    throw error;
+    return { bonds: catalogCache.bonds, fetchedAt: catalogCache.fetchedAt, stale: !fresh };
   }
+  if (now < catalogRetryAfter && !catalogInflight) {
+    throw new Error('tesouro-source-backoff');
+  }
+  const fresh = await refreshCatalog();
+  return { bonds: fresh.bonds, fetchedAt: fresh.fetchedAt, stale: false };
 }
 
-/** Último PU de cada título pedido; chave ausente = sem PU no arquivo. */
+/** Último PU de cada título pedido; chave ausente = sem PU na fonte. */
 export async function fetchTesouroQuotes(
   refs: TesouroBondRef[]
 ): Promise<{ quotes: Record<string, TesouroBondQuote>; stale: boolean }> {
@@ -351,4 +469,194 @@ export async function fetchTesouroQuotes(
     }
   }
   return { quotes, stale };
+}
+
+// ---------------------------------------------------------------------------
+// Série histórica por título (consulta leve separada do catálogo)
+// ---------------------------------------------------------------------------
+
+interface SeriesCacheEntry {
+  points: Array<[string, number]>;
+  from: string;
+  to: string;
+  fetchedAt: number;
+}
+
+const seriesCache = new Map<string, SeriesCacheEntry>();
+const seriesInflight = new Map<string, Promise<Array<[string, number]>>>();
+let seriesFailures = 0;
+let seriesRetryAfter = 0;
+
+function isoMinusDays(iso: string, days: number): string {
+  return new Date(Date.parse(`${iso}T00:00:00Z`) - days * 86400000)
+    .toISOString()
+    .slice(0, 10);
+}
+
+/**
+ * Fallback oficial da série: streaming do CSV (data-base decrescente)
+ * parando ao passar da janela — nunca o arquivo inteiro.
+ */
+async function fetchSeriesFromCsv(
+  ref: TesouroBondRef,
+  from: string,
+  to: string
+): Promise<Array<[string, number]>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CSV_TIMEOUT_MS);
+  try {
+    const response = await fetch(CSV_URL, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; VidiFinance/1.0)', Accept: 'text/csv' },
+    });
+    if (!response.ok || !response.body) throw new Error(`tesouro-csv-http-${response.status}`);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let text = '';
+    let total = 0;
+    const cutoff = isoMinusDays(from, 45);
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_SERIES_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const lastBreak = buffer.lastIndexOf('\n');
+      if (lastBreak < 0) continue;
+      const chunk = buffer.slice(0, lastBreak + 1);
+      buffer = buffer.slice(lastBreak + 1);
+      text += chunk;
+      // Ordenado decrescente: se a maior data-base do bloco já é anterior
+      // à janela, o resto do arquivo é mais antigo ainda.
+      let maxDate = '';
+      for (const match of chunk.matchAll(/;(\d{2})\/(\d{2})\/(\d{4});/g)) {
+        const iso = `${match[3]}-${match[2]}-${match[1]}`;
+        if (iso > maxDate) maxDate = iso;
+      }
+      if (maxDate && maxDate < cutoff) {
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+    }
+    const bonds = parseTesouroCsv(text, cutoff);
+    return tesouroSeriesPoints(bonds.get(tesouroBondKey(ref)), from, to);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchSeries(
+  ref: TesouroBondRef,
+  from: string,
+  to: string
+): Promise<Array<[string, number]>> {
+  const de = isoMinusDays(from, 45);
+  const url =
+    `${DADOSB3_URL}?titulo=${encodeURIComponent(ref.family)}` +
+    `&vencimento=${encodeURIComponent(ref.maturity)}&de=${de}&ate=${to}`;
+  try {
+    const points = parseDadosB3Series(await fetchJson(url, LIGHT_TIMEOUT_MS), ref);
+    if (points.length === 0) throw new Error('tesouro-light-series-empty');
+    return tesouroSeriesPoints(
+      { points },
+      from,
+      to
+    );
+  } catch (error) {
+    console.warn(
+      '[tesouro] série leve falhou, tentando CSV oficial (streaming):',
+      error instanceof Error ? error.message : error
+    );
+    return fetchSeriesFromCsv(ref, from, to);
+  }
+}
+
+/**
+ * Série de PU de venda por título no range, com cache stale-while-
+ * revalidate e backoff compartilhado. Título sem série volta [] (quem
+ * chama sinaliza), sem derrubar os demais.
+ */
+export async function loadTesouroSeries(
+  refs: TesouroBondRef[],
+  from: string,
+  to: string
+): Promise<Record<string, Array<[string, number]>>> {
+  const out: Record<string, Array<[string, number]>> = {};
+  await Promise.all(
+    refs.map(async (ref) => {
+      const key = tesouroBondKey(ref);
+      const cached = seriesCache.get(key);
+      const covers = cached && cached.from <= from && cached.to >= to;
+      if (covers) {
+        out[key] = tesouroSeriesPoints(
+          { points: cached.points },
+          from,
+          to
+        );
+        const fresh = Date.now() - cached.fetchedAt < CACHE_TTL_MS;
+        if (!fresh && Date.now() >= seriesRetryAfter && !seriesInflight.has(key)) {
+          void refreshSeries(ref, from, to).catch(() => undefined);
+        }
+        return;
+      }
+      if (Date.now() < seriesRetryAfter && !seriesInflight.has(key)) {
+        out[key] = cached
+          ? tesouroSeriesPoints(
+              { points: cached.points },
+              from,
+              to
+            )
+          : [];
+        return;
+      }
+      try {
+        out[key] = await refreshSeries(ref, from, to);
+      } catch {
+        out[key] = cached
+          ? tesouroSeriesPoints(
+              { points: cached.points },
+              from,
+              to
+            )
+          : [];
+      }
+    })
+  );
+  return out;
+}
+
+function refreshSeries(
+  ref: TesouroBondRef,
+  from: string,
+  to: string
+): Promise<Array<[string, number]>> {
+  const key = tesouroBondKey(ref);
+  const existing = seriesInflight.get(key);
+  if (existing) return existing;
+  const promise = fetchSeries(ref, from, to)
+    .then((points) => {
+      if (points.length > 0) {
+        seriesCache.set(key, { points, from, to, fetchedAt: Date.now() });
+        seriesFailures = 0;
+        seriesRetryAfter = 0;
+      }
+      return points;
+    })
+    .catch((error) => {
+      seriesFailures += 1;
+      seriesRetryAfter =
+        Date.now() +
+        Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (seriesFailures - 1));
+      throw error;
+    })
+    .finally(() => {
+      seriesInflight.delete(key);
+    });
+  seriesInflight.set(key, promise);
+  return promise;
 }

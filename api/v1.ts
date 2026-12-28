@@ -2530,7 +2530,7 @@ async function computeAdjustCorrection(
   }
 }
 
-async function parseOperationDraft(
+export async function parseOperationDraft(
   asset: InvestmentRecord,
   editing: OperationRecord | null,
   body: Record<string, unknown>,
@@ -2678,10 +2678,34 @@ async function parseOperationDraft(
     }
     const quantity = readPositiveNumber(qtyRaw, 'quantity');
     // Tesouro aceita quantity + amount (valor pago/resgatado) sem unitPrice:
-    // o PU da operação é derivado. Ações/FIIs/ETFs seguem exigindo unitPrice.
+    // o PU da operação é derivado. Amount explícito sem unitPrice explícito
+    // usa esse ramo também editando (não o PU gravado). Amount e unitPrice
+    // explícitos inconsistentes são rejeitados, sem precedência silenciosa.
+    // Ações/FIIs/ETFs seguem exigindo unitPrice.
+    const amountExplicit =
+      hasOwnField(body, 'amount') && hasValue(body.amount);
+    const priceExplicit =
+      hasOwnField(body, 'unitPrice') && hasValue(body.unitPrice);
     let unitPrice: number;
     let amount: number;
-    if (priceRaw === undefined && isValidTesouroBondRef(asset.tesouro)) {
+    if (
+      isValidTesouroBondRef(asset.tesouro) &&
+      amountExplicit &&
+      priceExplicit
+    ) {
+      amount = round2(readPositiveNumber(body.amount, 'amount'));
+      unitPrice = readPositiveNumber(body.unitPrice, 'unitPrice');
+      if (Math.abs(round2(quantity * unitPrice) - amount) > 0.01) {
+        throw new ApiError(
+          400,
+          'invalid-request',
+          'Informe só "amount" ou só "unitPrice" para o Tesouro Direto, ou valores consistentes (quantity × unitPrice = amount).'
+        );
+      }
+    } else if (
+      isValidTesouroBondRef(asset.tesouro) &&
+      (priceRaw === undefined || (amountExplicit && !priceExplicit))
+    ) {
       const amountRaw =
         hasOwnField(body, 'amount') && hasValue(body.amount)
           ? body.amount

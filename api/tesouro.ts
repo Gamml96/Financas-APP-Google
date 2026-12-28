@@ -9,7 +9,7 @@
  *
  * Fonte: Tesouro Transparente (ver api/_lib/tesouro.ts). Endpoint interno
  * autenticado como /api/history: sem sessão na whitelist, 401/403 antes
- * de qualquer download do CSV oficial (~15 MB, cacheado 6h no processo).
+ * de qualquer consulta à fonte (leve, ~15 KB, cacheada 6h com stale-while-revalidate).
  * Não faz parte da API pública v1, por isso não entra em
  * public/vidi-skill.md (o campo `tesouro` do investimento, sim).
  */

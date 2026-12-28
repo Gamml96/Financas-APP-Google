@@ -657,7 +657,14 @@ export function computeAssetMetrics(
       quoteCandidate.puSell > 0
         ? quoteCandidate
         : null;
-    const marketValue = validQuote ? position.quantity * validQuote.puSell : null;
+    // Conversão de renda fixa genérica: operação legada só com amount
+    // deixa quantity=0 com invested>0. Valor de mercado seria 0 e
+    // apagaria a posição; cai para investido sinalizado até o ajuste
+    // inicial informar a quantidade de títulos.
+    const marketValue =
+      validQuote && position.quantity > 0
+        ? position.quantity * validQuote.puSell
+        : null;
     const currentValue = manual ?? marketValue ?? Math.max(0, position.invested);
     const pnl = currentValue - position.invested;
     const pnlPct = position.invested > 0 ? (pnl / position.invested) * 100 : 0;
@@ -673,7 +680,7 @@ export function computeAssetMetrics(
       pnlPct,
       realizedGain: position.realizedGain,
       manualValue: manual,
-      valueSource: manual !== null ? 'manual' : validQuote ? 'tesouro_market' : 'invested',
+      valueSource: manual !== null ? 'manual' : marketValue !== null ? 'tesouro_market' : 'invested',
       estimatedValue: marketValue,
       referenceDate: validQuote?.date || null,
       fixedIncomeQuotas: null,

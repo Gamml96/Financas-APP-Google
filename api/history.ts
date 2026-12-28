@@ -44,10 +44,9 @@ import {
 } from './_lib/cvmFunds.js';
 import { SessionAuthError, requireAllowedSession } from './_lib/sessionAuth.js';
 import {
-  loadTesouroBonds,
+  loadTesouroSeries,
   parseTesouroBondKey,
   tesouroBondKey,
-  tesouroSeriesPoints,
   type TesouroBondRef,
 } from './_lib/tesouro.js';
 
@@ -339,10 +338,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const tesouroSeries: Record<string, Array<[string, number]>> = {};
   if (tesouroRefs.length > 0) {
     try {
-      const { bonds } = await loadTesouroBonds();
+      const byKey = await loadTesouroSeries(tesouroRefs, from, to);
       for (const ref of tesouroRefs) {
         const key = tesouroBondKey(ref);
-        const points = tesouroSeriesPoints(bonds.get(key), from, to);
+        const points = byKey[key] || [];
         if (points.length === 0) errors.push(key);
         tesouroSeries[key] = points;
       }
