@@ -80,6 +80,7 @@ describe('buildPerformanceInputs', () => {
       IBOV: { points: [['2026-01-05', 100000]], returnPoints: [], adjusted: false },
     },
     funds: {},
+    tesouro: {},
     errors: [],
   };
 
@@ -442,6 +443,7 @@ describe('fundo com subclasses', () => {
         ['2026-01-06', 18, 'sub-b'],
       ],
     },
+    tesouro: {},
     errors: [],
   };
 

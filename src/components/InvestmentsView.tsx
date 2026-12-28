@@ -83,6 +83,14 @@ import {
   type FundQuote,
   type FundQuoteTarget,
 } from '../services/investmentFunds';
+import {
+  fetchTesouroQuotes,
+  isValidTesouroBondRef,
+  loadCachedTesouroQuotes,
+  tesouroBondKey,
+  type TesouroBondQuote,
+  type TesouroBondRef,
+} from '../services/tesouro';
 import PerformanceCard, {
   AssetSparkline,
   periodLabel,
@@ -258,6 +266,10 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   const [fundQuotes, setFundQuotes] = useState<Record<string, FundQuote>>({});
   const [fundsLoading, setFundsLoading] = useState(false);
   const [fundsError, setFundsError] = useState<string | null>(null);
+
+  const [tesouroQuotes, setTesouroQuotes] = useState<Record<string, TesouroBondQuote>>({});
+  const [tesouroLoading, setTesouroLoading] = useState(false);
+  const [tesouroError, setTesouroError] = useState<string | null>(null);
 
   const [indices, setIndices] = useState<IndicesData | null>(null);
   const [indicesLoading, setIndicesLoading] = useState(false);
@@ -443,9 +455,65 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
 
   // Renda fixa: data mais antiga entre as movimentações dos ativos configurados
   const fixedIncomeAssets = useMemo(
-    () => assets.filter((asset) => asset.type === 'fixed_income' && isValidFixedIncomeConfig(asset.fixedIncome)),
+    () =>
+      assets.filter(
+        (asset) =>
+          asset.type === 'fixed_income' &&
+          !isValidTesouroBondRef(asset.tesouro) &&
+          isValidFixedIncomeConfig(asset.fixedIncome)
+      ),
     [assets]
   );
+
+  // Tesouro Direto: PU oficial dos títulos em carteira
+  const tesouroRefs = useMemo<TesouroBondRef[]>(() => {
+    const map = new Map<string, TesouroBondRef>();
+    for (const asset of assets) {
+      if (asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro)) {
+        map.set(tesouroBondKey(asset.tesouro), asset.tesouro);
+      }
+    }
+    return Array.from(map.values());
+  }, [assets]);
+
+  const tesouroKey = useMemo(
+    () => tesouroRefs.map(tesouroBondKey).sort().join(','),
+    [tesouroRefs]
+  );
+
+  const refreshTesouroQuotes = async (force = false) => {
+    if (tesouroRefs.length === 0) return;
+    setTesouroLoading(true);
+    setTesouroError(null);
+    try {
+      const fresh = await fetchTesouroQuotes(tesouroRefs, { force });
+      if (Object.keys(fresh).length > 0) {
+        setTesouroQuotes((prev) => ({ ...prev, ...fresh }));
+      }
+      setQuotesUpdatedAt(new Date());
+    } catch (error) {
+      console.warn('[investments] falha ao atualizar PU do Tesouro:', error);
+      setTesouroQuotes((prev) => ({
+        ...loadCachedTesouroQuotes(tesouroRefs, { allowStale: true }),
+        ...prev,
+      }));
+      setTesouroError(
+        'Não foi possível atualizar o PU do Tesouro Direto agora. Exibindo o último PU salvo ou o valor investido.'
+      );
+    } finally {
+      setTesouroLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!tesouroKey) return;
+    setTesouroQuotes((prev) => ({
+      ...loadCachedTesouroQuotes(tesouroRefs, { allowStale: true }),
+      ...prev,
+    }));
+    void refreshTesouroQuotes(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tesouroKey]);
 
   const indicesFrom = useMemo(() => {
     let earliest = '';
@@ -484,14 +552,15 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [indicesFrom]);
 
-  const isRefreshingAll = quotesLoading || fundsLoading || indicesLoading;
-  const hasAutoUpdates = Boolean(tickersKey || fundTargetsKey || indicesFrom);
+  const isRefreshingAll = quotesLoading || fundsLoading || indicesLoading || tesouroLoading;
+  const hasAutoUpdates = Boolean(tickersKey || fundTargetsKey || indicesFrom || tesouroKey);
 
   const refreshAll = async (force = false) => {
     const tasks: Array<Promise<void>> = [];
     if (tickersKey) tasks.push(refreshQuotes(force));
     if (fundTargetsKey) tasks.push(refreshFundQuotes(force));
     if (indicesFrom) tasks.push(refreshIndices(force));
+    if (tesouroKey) tasks.push(refreshTesouroQuotes(force));
     await Promise.all(tasks);
   };
 
@@ -509,12 +578,16 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       let fundQuota: { quota: number; date?: string | null } | null = null;
       let fixedIncomeEstimate: number | null = null;
       let fixedIncomeQuotas: FixedIncomeQuotaEstimate | null = null;
+      let tesouroQuote: { puSell: number; date?: string | null } | null = null;
 
       if (isTickerInvestment(asset.type)) {
         // cotações de renda variável já vêm em quote
       } else if (asset.type === 'fund') {
         const fq = getAssetFundQuote(asset);
         if (fq) fundQuota = { quota: fq.quota, date: fq.date };
+      } else if (asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro)) {
+        const quote = tesouroQuotes[tesouroBondKey(asset.tesouro)];
+        if (quote) tesouroQuote = { puSell: quote.puSell, date: quote.date };
       } else if (asset.type === 'fixed_income') {
         const estimate = estimateFixedIncome(asset, ops, indices, todayIso);
         fixedIncomeEstimate = estimate ? estimate.value : null;
@@ -527,12 +600,13 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           fundQuota,
           fixedIncomeEstimate,
           fixedIncomeQuotas,
+          tesouroQuote,
         })
       );
     }
     return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [assets, operationsByAsset, quotes, fundQuotes, indices]);
+  }, [assets, operationsByAsset, quotes, fundQuotes, indices, tesouroQuotes]);
 
   const summary = useMemo(() => summarizePortfolio(assets, metricsByAsset), [assets, metricsByAsset]);
 
@@ -625,6 +699,10 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     const fundCnpjDigits = isFund ? normalizeCnpj(payload.fundCnpj || '') : null;
     const fundSubclassValue = isFund ? payload.fundSubclass || null : null;
     const fixedIncomeConfig = payload.type === 'fixed_income' && payload.fixedIncome ? payload.fixedIncome : null;
+    const tesouroRef =
+      payload.type === 'fixed_income' && isValidTesouroBondRef(payload.tesouro)
+        ? payload.tesouro
+        : null;
 
     if (isFund && !isValidCnpj(fundCnpjDigits)) {
       throw new Error('Informe um CNPJ de classe de fundo válido (14 dígitos).');
@@ -659,6 +737,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           fundCnpj: fundCnpjDigits,
           fundSubclass: fundSubclassValue,
           fixedIncome: fixedIncomeConfig,
+          tesouro: tesouroRef,
           updatedAt: Timestamp.now(),
         });
         setFeedback({ type: 'success', message: 'Investimento atualizado.' });
@@ -680,6 +759,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         if (fundCnpjDigits) assetData.fundCnpj = fundCnpjDigits;
         if (fundSubclassValue) assetData.fundSubclass = fundSubclassValue;
         if (fixedIncomeConfig) assetData.fixedIncome = fixedIncomeConfig;
+        if (tesouroRef) assetData.tesouro = tesouroRef;
         batch.set(assetRef, assetData);
 
         if (convertedInitial) {
@@ -813,6 +893,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     editingOperation: InvestmentOperation | null,
     input: OperationQuotaPreviewInput
   ): FixedIncomeQuotaEstimate | null => {
+    if (isValidTesouroBondRef(asset.tesouro)) return null;
     const baseOperations = editingOperation
       ? existingOperations.filter((op) => op.id !== editingOperation.id)
       : existingOperations;
@@ -954,6 +1035,12 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 text-amber-700 dark:text-amber-300 text-xs">
           <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
           <span>{fundsError}</span>
+        </div>
+      )}
+      {tesouroError && (
+        <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 text-amber-700 dark:text-amber-300 text-xs">
+          <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+          <span>{tesouroError}</span>
         </div>
       )}
       {indicesError && (
@@ -1316,7 +1403,9 @@ function AssetCard({
   const negative = metrics.pnl < -0.004;
   const quoteTime = quote ? formatQuoteTime(quote.updatedAt) : null;
   const isFund = asset.type === 'fund';
-  const fiDescription = asset.type === 'fixed_income' ? fixedIncomeDescription(asset.fixedIncome) : '';
+  const isTesouro = asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro);
+  const fiDescription =
+    asset.type === 'fixed_income' && !isTesouro ? fixedIncomeDescription(asset.fixedIncome) : '';
   const display = assetDisplayName(asset, quote?.name);
 
   return (
@@ -1381,6 +1470,33 @@ function AssetCard({
           <div className="min-w-0">
             <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
               Preço atual
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {metrics.hasMarketPrice ? formatCurrency(metrics.currentPrice) : '—'}
+            </p>
+          </div>
+        </div>
+      ) : isTesouro ? (
+        <div className="grid grid-cols-3 gap-2 w-full">
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              Títulos
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {formatQuantity(metrics.quantity)}
+            </p>
+          </div>
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              PU médio
+            </p>
+            <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+              {metrics.averagePrice > 0 ? formatCurrency(metrics.averagePrice) : '—'}
+            </p>
+          </div>
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+              PU de venda
             </p>
             <p className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
               {metrics.hasMarketPrice ? formatCurrency(metrics.currentPrice) : '—'}
@@ -1475,8 +1591,15 @@ function AssetCard({
           {asset.type === 'fixed_income' && metrics.valueSource === 'manual' && (
             <p className="text-[10px] text-slate-400 dark:text-slate-500">Valor informado manualmente</p>
           )}
+          {asset.type === 'fixed_income' && metrics.valueSource === 'tesouro_market' && metrics.referenceDate && (
+            <p className="text-[10px] text-slate-400 dark:text-slate-500">
+              PU oficial de {formatIsoDateBR(metrics.referenceDate)}
+            </p>
+          )}
           {asset.type === 'fixed_income' && metrics.valueSource === 'invested' && (
-            <p className="text-[10px] text-amber-600 dark:text-amber-400">Sem estimativa automática</p>
+            <p className="text-[10px] text-amber-600 dark:text-amber-400">
+              {isTesouro ? 'Sem PU do Tesouro (valor investido)' : 'Sem estimativa automática'}
+            </p>
           )}
         </div>
         <div className="text-right shrink-0">
@@ -1559,14 +1682,16 @@ function InvestmentDetailModal({
   const isFund = asset.type === 'fund';
   const isFixedIncome = asset.type === 'fixed_income';
   const fundQuotaMode = isFund && Boolean(metrics.position.fundQuotaMode);
+  const isTesouro = isFixedIncome && isValidTesouroBondRef(asset.tesouro);
   const canSell =
-    info.usesQuotes || fundQuotaMode ? metrics.quantity > 1e-9 : metrics.invested > 0.005;
-  const fiDescription = isFixedIncome ? fixedIncomeDescription(asset.fixedIncome) : '';
+    info.usesQuotes || fundQuotaMode || isTesouro ? metrics.quantity > 1e-9 : metrics.invested > 0.005;
+  const fiDescription = isFixedIncome && !isTesouro ? fixedIncomeDescription(asset.fixedIncome) : '';
   const display = assetDisplayName(asset, quote?.name);
   const fiBase = isFixedIncome && asset.fixedIncome ? fixedIncomeBaseLabel(asset.fixedIncome) : '';
-  const fiEstimate = isFixedIncome
-    ? estimateFixedIncome(asset, metrics.position.operations, indices, toIsoDate(new Date()))
-    : null;
+  const fiEstimate =
+    isFixedIncome && !isTesouro
+      ? estimateFixedIncome(asset, metrics.position.operations, indices, toIsoDate(new Date()))
+      : null;
   const canOverrideManual = isFixedIncome || (isFund && !fundQuotaMode);
 
   const [manualInput, setManualInput] = useState(
@@ -1698,6 +1823,24 @@ function InvestmentDetailModal({
                   toneClass={tone}
                 />
               </>
+            ) : isTesouro ? (
+              <>
+                <MetricTile label="Títulos" value={formatQuantity(metrics.quantity)} />
+                <MetricTile label="PU médio" value={formatCurrency(metrics.averagePrice)} />
+                <MetricTile
+                  label="PU de venda"
+                  value={metrics.hasMarketPrice ? formatCurrency(metrics.currentPrice) : '—'}
+                  hint={metrics.hasMarketPrice ? `em ${formatIsoDateBR(metrics.referenceDate)}` : 'sem PU'}
+                />
+                <MetricTile label="Valor investido" value={formatCurrency(metrics.invested)} />
+                <MetricTile label="Valor atual" value={formatCurrency(metrics.currentValue)} />
+                <MetricTile
+                  label="Resultado"
+                  value={formatSignedCurrency(metrics.pnl, formatCurrency)}
+                  hint={formatPercent(metrics.pnlPct)}
+                  toneClass={tone}
+                />
+              </>
             ) : fundQuotaMode ? (
               <>
                 <MetricTile label="Cotas" value={formatQuantity(metrics.quantity)} />
@@ -1744,10 +1887,12 @@ function InvestmentDetailModal({
             )}
           </div>
 
-          {(info.usesQuotes || fundQuotaMode) && metrics.realizedGain !== 0 && (
+          {(info.usesQuotes || fundQuotaMode || isTesouro) && metrics.realizedGain !== 0 && (
             <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 text-sm">
               <span className="text-slate-500 dark:text-slate-400">
-                {fundQuotaMode ? 'Resultado realizado em resgates' : 'Resultado realizado em vendas'}
+                {fundQuotaMode || isTesouro
+                  ? 'Resultado realizado em resgates'
+                  : 'Resultado realizado em vendas'}
               </span>
               <span className={cn('font-bold', pnlToneClass(metrics.realizedGain))}>
                 {formatSignedCurrency(metrics.realizedGain, formatCurrency)}
@@ -1821,8 +1966,40 @@ function InvestmentDetailModal({
             </div>
           )}
 
+          {/* PU do Tesouro Direto */}
+          {isTesouro && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-900/10 border border-indigo-100 dark:border-indigo-800/40 text-xs text-slate-600 dark:text-slate-300">
+              <span className="inline-flex items-start gap-1.5">
+                <Info className="w-4 h-4 text-indigo-500 shrink-0 mt-0.5" />
+                <span>
+                  {metrics.hasMarketPrice ? (
+                    <>
+                      PU de venda oficial de <strong>{formatIsoDateBR(metrics.referenceDate)}</strong>:{' '}
+                      <strong>{formatCurrency(metrics.currentPrice)}</strong> por título ·{' '}
+                      {formatQuantity(metrics.quantity)} títulos. Valor de mercado sem IR nem taxa
+                      de custódia da B3.
+                    </>
+                  ) : metrics.valueSource === 'manual' ? (
+                    'Valor atual informado manualmente (sobrescrevendo o PU oficial).'
+                  ) : (
+                    'Sem PU atual no arquivo oficial (título vencido ou fonte indisponível). O valor atual usa o total investido como reserva.'
+                  )}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={onRefreshQuote}
+                disabled={quotesLoading}
+                className="inline-flex items-center gap-1.5 font-semibold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 disabled:opacity-60"
+              >
+                <RefreshCcw className={cn('w-3.5 h-3.5', quotesLoading && 'animate-spin')} />
+                {quotesLoading ? 'Atualizando...' : 'Atualizar PU'}
+              </button>
+            </div>
+          )}
+
           {/* Estimativa de renda fixa */}
-          {isFixedIncome && (
+          {isFixedIncome && !isTesouro && (
             <div className="px-4 py-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-900/10 border border-indigo-100 dark:border-indigo-800/40 text-xs text-slate-600 dark:text-slate-300 space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="inline-flex items-start gap-1.5">
@@ -1874,8 +2051,10 @@ function InvestmentDetailModal({
                   {isFixedIncome ? 'Sobrescrever valor atual (R$)' : 'Valor atual da posição (R$)'}
                 </label>
                 <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
-                  {isFixedIncome
-                    ? 'Opcional. Informe o saldo bruto do extrato para sobrescrever a estimativa automática; deixe em branco (ou use o botão abaixo) para voltar à estimativa.'
+                  {isTesouro
+                    ? 'Opcional. Informe o saldo bruto do extrato para sobrescrever o valor pelo PU oficial; deixe em branco (ou use o botão abaixo) para voltar ao PU.'
+                    : isFixedIncome
+                      ? 'Opcional. Informe o saldo bruto do extrato para sobrescrever a estimativa automática; deixe em branco (ou use o botão abaixo) para voltar à estimativa.'
                     : 'Atualize com o saldo bruto que aparece no extrato do banco ou da corretora.'}
                 </p>
               </div>
@@ -1909,7 +2088,7 @@ function InvestmentDetailModal({
                   disabled={savingManual}
                   className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 disabled:opacity-60"
                 >
-                  Voltar à estimativa automática
+                  {isTesouro ? 'Voltar ao PU oficial' : 'Voltar à estimativa automática'}
                 </button>
               )}
               {Boolean(asset.manualValueAt) && (
@@ -2121,7 +2300,9 @@ const INVESTMENT_TABLE_COLUMNS: Array<{
 function hasTrackedQuantity(asset: Investment, metrics: AssetMetrics): boolean {
   if (isTickerInvestment(asset.type)) return true;
   if (asset.type === 'fund') return Boolean(metrics.position.fundQuotaMode);
-  if (asset.type === 'fixed_income') return Boolean(metrics.fixedIncomeQuotas);
+  if (asset.type === 'fixed_income') {
+    return Boolean(metrics.position.tesouroMode) || Boolean(metrics.fixedIncomeQuotas);
+  }
   return false;
 }
 
@@ -2140,9 +2321,18 @@ function getTableValueHint(
     };
   }
   if (asset.type === 'fixed_income') {
+    if (metrics.valueSource === 'tesouro_market') {
+      return {
+        text: metrics.referenceDate ? `PU de ${formatIsoDateBR(metrics.referenceDate)}` : 'PU oficial',
+        tone: 'muted',
+      };
+    }
     if (metrics.valueSource === 'fixed_estimate') return { text: 'estimativa automática', tone: 'muted' };
     if (metrics.valueSource === 'manual') return { text: 'valor manual', tone: 'muted' };
-    return { text: 'sem estimativa automática', tone: 'warning' };
+    return {
+      text: metrics.position.tesouroMode ? 'sem PU do Tesouro' : 'sem estimativa automática',
+      tone: 'warning',
+    };
   }
   return null;
 }

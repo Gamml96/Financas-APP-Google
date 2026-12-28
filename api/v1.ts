@@ -46,6 +46,7 @@ import {
   fixedIncomeDescription,
   isTickerInvestment,
   isValidFixedIncomeConfig,
+  isValidTesouroBondRef,
   normalizeFixedIncomeConfig,
   normalizeTicker,
   round2,
@@ -63,6 +64,7 @@ import {
   type InvestmentOperationType,
   type InvestmentType,
   type PortfolioSummary,
+  type TesouroBondRef,
 } from './_lib/investments.js';
 import {
   hasDuplicateName,
@@ -72,6 +74,7 @@ import {
   validateCategory,
   validateCategoryInput,
   validateNicknameInput,
+  validateTesouroInput,
   type KnownCategory,
 } from './_lib/apiV11.js';
 import {
@@ -2162,6 +2165,7 @@ function hydrateInvestment(id: string, data: DocumentData): InvestmentRecord {
     fundCnpj: typeof data.fundCnpj === 'string' ? data.fundCnpj : null,
     fundSubclass: typeof data.fundSubclass === 'string' ? data.fundSubclass : null,
     fixedIncome: data.fixedIncome ?? null,
+    tesouro: isValidTesouroBondRef(data.tesouro) ? data.tesouro : null,
     notes: typeof data.notes === 'string' ? data.notes : null,
     externalId: typeof data.externalId === 'string' ? data.externalId : null,
     createdAt: data.createdAt ?? null,
@@ -2233,6 +2237,7 @@ function serializeInvestment(
     fundSubclass: asset.fundSubclass || null,
     fixedIncome,
     fixedIncomeDescription: fixedIncomeDescription(fixedIncome) || null,
+    tesouro: isValidTesouroBondRef(asset.tesouro) ? asset.tesouro : null,
     notes: asset.notes ?? null,
     manualValue: typeof asset.manualValue === 'number' ? asset.manualValue : null,
     manualValueAt: tsToIso(asset.manualValueAt),
@@ -2245,6 +2250,7 @@ function serializeInvestment(
       invested: round2(metrics.invested),
       realizedGain: round2(metrics.realizedGain),
       fundQuotaMode: Boolean(metrics.position.fundQuotaMode),
+      tesouroMode: Boolean(metrics.position.tesouroMode),
     },
     quantity: metrics.quantity,
     averagePrice: metrics.averagePrice,
@@ -2488,7 +2494,10 @@ async function computeAdjustCorrection(
       return !!iso && iso <= anchorIso;
     });
     const prePosition = computePosition(asset, opsBefore);
-    const hasQuantity = isTickerInvestment(asset.type) || Boolean(prePosition.fundQuotaMode);
+    const hasQuantity =
+      isTickerInvestment(asset.type) ||
+      Boolean(prePosition.fundQuotaMode) ||
+      Boolean(prePosition.tesouroMode);
     const correctionQuantity =
       hasQuantity && Math.abs(quantity - prePosition.quantity) > 1e-6
         ? round8(quantity - prePosition.quantity)
@@ -2551,7 +2560,7 @@ async function parseOperationDraft(
 
   if (type === 'adjust') {
     const adjustMode = parseAdjustModeField(body.adjustMode);
-    if (isTickerInvestment(asset.type)) {
+    if (isTickerInvestment(asset.type) || isValidTesouroBondRef(asset.tesouro)) {
       const qtyRaw = hasOwnField(body, 'quantity') && hasValue(body.quantity)
         ? body.quantity
         : editing
@@ -2561,7 +2570,7 @@ async function parseOperationDraft(
         throw new ApiError(
           400,
           'invalid-request',
-          'O campo "quantity" é obrigatório em ajustes de ações, FIIs e ETFs.'
+          'O campo "quantity" é obrigatório em ajustes de ações, FIIs, ETFs e Tesouro Direto.'
         );
       }
       const quantity = readPositiveNumber(qtyRaw, 'quantity');
@@ -2653,7 +2662,7 @@ async function parseOperationDraft(
     };
   }
 
-  if (isTickerInvestment(asset.type)) {
+  if (isTickerInvestment(asset.type) || isValidTesouroBondRef(asset.tesouro)) {
     const qtyRaw = hasOwnField(body, 'quantity') && hasValue(body.quantity)
       ? body.quantity
       : editing
@@ -2667,12 +2676,34 @@ async function parseOperationDraft(
     if (qtyRaw === undefined) {
       throw new ApiError(400, 'invalid-request', 'O campo "quantity" é obrigatório.');
     }
-    if (priceRaw === undefined) {
-      throw new ApiError(400, 'invalid-request', 'O campo "unitPrice" é obrigatório.');
-    }
     const quantity = readPositiveNumber(qtyRaw, 'quantity');
-    const unitPrice = readPositiveNumber(priceRaw, 'unitPrice');
-    const amount = round2(quantity * unitPrice);
+    // Tesouro aceita quantity + amount (valor pago/resgatado) sem unitPrice:
+    // o PU da operação é derivado. Ações/FIIs/ETFs seguem exigindo unitPrice.
+    let unitPrice: number;
+    let amount: number;
+    if (priceRaw === undefined && isValidTesouroBondRef(asset.tesouro)) {
+      const amountRaw =
+        hasOwnField(body, 'amount') && hasValue(body.amount)
+          ? body.amount
+          : editing
+            ? editing.amount
+            : undefined;
+      if (amountRaw === undefined) {
+        throw new ApiError(
+          400,
+          'invalid-request',
+          'Informe "unitPrice" (PU da operação) ou "amount" (valor total) para o Tesouro Direto.'
+        );
+      }
+      amount = round2(readPositiveNumber(amountRaw, 'amount'));
+      unitPrice = round8(amount / quantity);
+    } else {
+      if (priceRaw === undefined) {
+        throw new ApiError(400, 'invalid-request', 'O campo "unitPrice" é obrigatório.');
+      }
+      unitPrice = readPositiveNumber(priceRaw, 'unitPrice');
+      amount = round2(quantity * unitPrice);
+    }
     if (!(amount > 0)) {
       throw new ApiError(400, 'invalid-request', 'O valor total da operação deve ser maior que zero.');
     }
@@ -2736,7 +2767,7 @@ async function assertSellAllowed(
 ): Promise<void> {
   if (draft.type !== 'sell') return;
 
-  if (isTickerInvestment(asset.type)) {
+  if (isTickerInvestment(asset.type) || isValidTesouroBondRef(asset.tesouro)) {
     const baseOps = editing ? existingOps.filter((op) => op.id !== editing.id) : existingOps;
     const basePosition = computePosition(asset, baseOps);
     if (draft.quantity > basePosition.quantity + 1e-9) {
@@ -2974,6 +3005,7 @@ async function handleCreateInvestment(
     let fundCnpj: string | null = null;
     let fundSubclass: string | null = null;
     let fixedIncome: FixedIncomeConfig | null = null;
+    let tesouro: TesouroBondRef | null = null;
 
     if (isTicker) ticker = parseTickerField(body.ticker, true);
     if (isFund) {
@@ -2981,10 +3013,29 @@ async function handleCreateInvestment(
       fundSubclass = parseFundSubclassField(body.fundSubclass);
     }
     if (isFixedIncome) {
-      if (!hasOwnField(body, 'fixedIncome') || body.fixedIncome === null || body.fixedIncome === undefined) {
-        throw new ApiError(400, 'invalid-request', 'O campo "fixedIncome" é obrigatório para renda fixa.');
+      const tesouroParsed = validateTesouroInput(body);
+      if (tesouroParsed.ok === false) {
+        throw new ApiError(400, 'invalid-request', tesouroParsed.message);
       }
-      fixedIncome = parseFixedIncomeField(body.fixedIncome);
+      tesouro = tesouroParsed.value.value;
+      if (tesouro) {
+        // Tesouro: valor de mercado pelo PU oficial; fixedIncome opcional
+        // (guardado se vier, mas a avaliação usa o PU).
+        if (hasOwnField(body, 'fixedIncome') && body.fixedIncome !== null && body.fixedIncome !== undefined) {
+          fixedIncome = parseFixedIncomeField(body.fixedIncome);
+        }
+      } else {
+        if (!hasOwnField(body, 'fixedIncome') || body.fixedIncome === null || body.fixedIncome === undefined) {
+          throw new ApiError(400, 'invalid-request', 'O campo "fixedIncome" é obrigatório para renda fixa.');
+        }
+        fixedIncome = parseFixedIncomeField(body.fixedIncome);
+      }
+    } else if (hasOwnField(body, 'tesouro') && body.tesouro !== null && body.tesouro !== undefined) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        'O campo "tesouro" só vale para investimentos do tipo "fixed_income".'
+      );
     }
 
     const manualField = readManualValueField(body);
@@ -3034,6 +3085,7 @@ async function handleCreateInvestment(
         fundCnpj,
         fundSubclass,
         fixedIncome,
+        tesouro,
         manualValue,
       });
       initialDraft = await parseOperationDraft(assetDraft, null, initialBody, {
@@ -3057,6 +3109,7 @@ async function handleCreateInvestment(
     if (fundCnpj) assetData.fundCnpj = fundCnpj;
     if (fundSubclass) assetData.fundSubclass = fundSubclass;
     if (fixedIncome) assetData.fixedIncome = fixedIncome;
+    if (tesouro) assetData.tesouro = tesouro;
     if (manualValue !== null) {
       assetData.manualValue = manualValue;
       assetData.manualValueAt = now;
@@ -3161,6 +3214,7 @@ async function handleUpdateInvestment(
     updates.fundCnpj = null;
     updates.fundSubclass = null;
     updates.fixedIncome = null;
+    updates.tesouro = null;
     updates.manualValue = null;
     updates.manualValueAt = null;
   } else if (nextType === 'fund') {
@@ -3169,6 +3223,7 @@ async function handleUpdateInvestment(
       : parseFundCnpjField(current.fundCnpj, true);
     updates.ticker = null;
     updates.fixedIncome = null;
+    updates.tesouro = null;
     updates.fundCnpj = nextCnpj;
     if (hasOwnField(body, 'fundSubclass')) {
       updates.fundSubclass = parseFundSubclassField(body.fundSubclass);
@@ -3181,18 +3236,28 @@ async function handleUpdateInvestment(
       updates.manualValueAt = manual.value === null ? null : now;
     }
   } else if (nextType === 'fixed_income') {
-    let nextConfig: FixedIncomeConfig;
-    if (hasOwnField(body, 'fixedIncome')) {
+    const tesouroParsed = validateTesouroInput(body);
+    if (tesouroParsed.ok === false) {
+      throw new ApiError(400, 'invalid-request', tesouroParsed.message);
+    }
+    const nextTesouro: TesouroBondRef | null = tesouroParsed.value.provided
+      ? tesouroParsed.value.value
+      : isValidTesouroBondRef(current.tesouro)
+        ? current.tesouro
+        : null;
+    let nextConfig: FixedIncomeConfig | null = null;
+    if (hasOwnField(body, 'fixedIncome') && body.fixedIncome !== null && body.fixedIncome !== undefined) {
       nextConfig = parseFixedIncomeField(body.fixedIncome);
     } else if (isValidFixedIncomeConfig(current.fixedIncome)) {
       nextConfig = normalizeFixedIncomeConfig(current.fixedIncome);
-    } else {
+    } else if (!nextTesouro) {
       throw new ApiError(400, 'invalid-request', 'O campo "fixedIncome" é obrigatório para renda fixa.');
     }
     updates.ticker = null;
     updates.fundCnpj = null;
     updates.fundSubclass = null;
     updates.fixedIncome = nextConfig;
+    updates.tesouro = nextTesouro;
     if (hasOwnField(body, 'manualValue')) {
       const manual = readManualValueField(body);
       updates.manualValue = manual.value;

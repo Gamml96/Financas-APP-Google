@@ -45,6 +45,16 @@ import {
   type FundQuote,
   type FundSearchResult,
 } from '../services/investmentFunds';
+import {
+  fetchTesouroCatalog,
+  isValidTesouroBondRef,
+  parseTesouroBondKey,
+  tesouroBondKey,
+  tesouroBondName,
+  tesouroRateLabel,
+  type TesouroBondQuote,
+  type TesouroBondRef,
+} from '../services/tesouro';
 
 const inputClass =
   'w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500 transition-colors disabled:opacity-60 disabled:cursor-not-allowed';
@@ -109,6 +119,8 @@ export interface AssetFormPayload {
   fundSubclass?: string;
   /** Configuração de rentabilidade da renda fixa */
   fixedIncome?: FixedIncomeConfig;
+  /** Título do Tesouro Direto, quando o produto é Tesouro (null limpa) */
+  tesouro?: TesouroBondRef | null;
 }
 
 export interface InitialOperationPayload {
@@ -188,12 +200,25 @@ export function InvestmentAssetModal({
       : '100'
   );
   const [fiBase, setFiBase] = useState<252 | 365>(initialFixedIncome?.base === 365 ? 365 : 252);
+  // Tesouro Direto (fase 1): produto dentro da renda fixa
+  const initialTesouro = isValidTesouroBondRef(asset?.tesouro) ? asset.tesouro : null;
+  const [fiProduct, setFiProduct] = useState<'generic' | 'tesouro'>(
+    initialTesouro ? 'tesouro' : 'generic'
+  );
+  const [tesouroKey, setTesouroKey] = useState(initialTesouro ? tesouroBondKey(initialTesouro) : '');
+  const [tesouroCatalog, setTesouroCatalog] = useState<TesouroBondQuote[] | null>(null);
+  const [tesouroLoading, setTesouroLoading] = useState(false);
+  const [tesouroError, setTesouroError] = useState<string | null>(null);
+  const selectedTesouro = parseTesouroBondKey(tesouroKey);
+  const selectedTesouroQuote =
+    tesouroCatalog?.find((quote) => tesouroBondKey(quote) === tesouroKey) || null;
 
   const info = INVESTMENT_TYPE_INFO[type];
   const typeLocked = isEditing && lockType;
   const isFund = type === 'fund';
   const isFixedIncome = type === 'fixed_income';
   const fundLocked = typeLocked && asset?.type === 'fund';
+  const isTesouro = isFixedIncome && fiProduct === 'tesouro';
 
   const lookupFund = async (rawCnpj: string, subclass?: string | null) => {
     const digits = normalizeCnpj(rawCnpj);
@@ -266,6 +291,21 @@ export function InvestmentAssetModal({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!isTesouro || tesouroCatalog || tesouroLoading) return;
+    setTesouroLoading(true);
+    setTesouroError(null);
+    fetchTesouroCatalog()
+      .then((bonds) => setTesouroCatalog(bonds))
+      .catch(() =>
+        setTesouroError(
+          'Não foi possível carregar os títulos do Tesouro Direto agora. Tente novamente em instantes.'
+        )
+      )
+      .finally(() => setTesouroLoading(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTesouro]);
 
   const handleFundSearch = async () => {
     const query = fundSearchQuery.trim();
@@ -381,7 +421,14 @@ export function InvestmentAssetModal({
     }
 
     let fixedIncomeConfig: FixedIncomeConfig | undefined;
-    if (isFixedIncome) {
+    let tesouroRef: TesouroBondRef | null = null;
+    if (isTesouro) {
+      if (!selectedTesouro) {
+        setError('Selecione o título do Tesouro Direto.');
+        return;
+      }
+      tesouroRef = selectedTesouro;
+    } else if (isFixedIncome) {
       const built = buildFixedIncomeConfig();
       if (built.error || !built.config) {
         setError(built.error || 'Configuração de renda fixa inválida.');
@@ -428,6 +475,25 @@ export function InvestmentAssetModal({
             amount: Math.round(quantity * unitPrice * 100) / 100,
           };
         }
+      } else if (isTesouro && (initialQuantity.trim() || initialAmount.trim())) {
+        const quantity = parseDecimalInput(initialQuantity);
+        const amount = parseDecimalInput(initialAmount);
+        if (!isFinite(quantity) || quantity <= 0) {
+          setError('Informe a quantidade de títulos (aceita fração, ex.: 0,35).');
+          return;
+        }
+        if (!isFinite(amount) || amount <= 0) {
+          setError('Informe o valor pago pelos títulos.');
+          return;
+        }
+        const roundedAmount = Math.round(amount * 100) / 100;
+        initialOperation = {
+          type: 'buy',
+          date: fromIsoDate(initialDate),
+          quantity,
+          unitPrice: Math.round((roundedAmount / quantity) * 1e8) / 1e8,
+          amount: roundedAmount,
+        };
       } else if (initialAmount.trim()) {
         const amount = parseDecimalInput(initialAmount);
         if (!isFinite(amount) || amount <= 0) {
@@ -459,6 +525,7 @@ export function InvestmentAssetModal({
           ticker: info.hasTicker ? cleanTicker : undefined,
           notes: notes.trim() || undefined,
           fixedIncome: isFixedIncome ? fixedIncomeConfig : undefined,
+          tesouro: isTesouro ? tesouroRef : undefined,
         },
         nickname
       );
@@ -473,6 +540,7 @@ export function InvestmentAssetModal({
           fundCnpj: isFund ? fundCnpjDigits : undefined,
           fundSubclass: isFund ? fundSubclassValue : undefined,
           fixedIncome: isFixedIncome ? fixedIncomeConfig : undefined,
+          tesouro: isFixedIncome ? tesouroRef : undefined,
         },
         initialOperation
       );
@@ -778,11 +846,122 @@ export function InvestmentAssetModal({
         {isFixedIncome && (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/30 p-4 space-y-4">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-sm font-bold text-slate-800 dark:text-slate-200">Rentabilidade</p>
+              <p className="text-sm font-bold text-slate-800 dark:text-slate-200">
+                {isTesouro ? 'Tesouro Direto' : 'Rentabilidade'}
+              </p>
               <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                {fiPreview || 'Configure a taxa'}
+                {isTesouro
+                  ? selectedTesouro
+                    ? tesouroBondName(selectedTesouro)
+                    : 'Selecione o título'
+                  : fiPreview || 'Configure a taxa'}
               </span>
             </div>
+
+            <div>
+              <label className={labelClass}>Produto</label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFiProduct('generic')}
+                  className={cn(
+                    'px-2 py-2 rounded-lg border text-xs font-semibold transition-colors',
+                    fiProduct === 'generic'
+                      ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  )}
+                >
+                  CDB / LCI / outros
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFiProduct('tesouro')}
+                  className={cn(
+                    'px-2 py-2 rounded-lg border text-xs font-semibold transition-colors',
+                    fiProduct === 'tesouro'
+                      ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  )}
+                >
+                  Tesouro Direto
+                </button>
+              </div>
+            </div>
+
+            {isTesouro ? (
+              <div className="space-y-3">
+                <div>
+                  <label htmlFor="tesouro-bond" className={labelClass}>
+                    Título oficial
+                  </label>
+                  <select
+                    id="tesouro-bond"
+                    value={tesouroKey}
+                    onChange={(e) => setTesouroKey(e.target.value)}
+                    className={inputClass}
+                    disabled={tesouroLoading}
+                  >
+                    <option value="">
+                      {tesouroLoading ? 'Carregando títulos oficiais...' : 'Selecione o título'}
+                    </option>
+                    {selectedTesouro &&
+                      !(tesouroCatalog || []).some(
+                        (quote) => tesouroBondKey(quote) === tesouroKey
+                      ) && (
+                        <option value={tesouroKey}>
+                          {tesouroBondName(selectedTesouro)} · vence{' '}
+                          {formatIsoDateBR(selectedTesouro.maturity)} (atual)
+                        </option>
+                      )}
+                    {(tesouroCatalog || []).map((quote) => (
+                      <option key={tesouroBondKey(quote)} value={tesouroBondKey(quote)}>
+                        {quote.name} · vence {formatIsoDateBR(quote.maturity)} ·{' '}
+                        {tesouroRateLabel(quote)}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1.5">
+                    Selic, Prefixado e IPCA+ sem juros semestrais, da lista oficial do Tesouro
+                    Nacional.
+                  </p>
+                </div>
+                {tesouroLoading && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Carregando títulos e PU
+                    oficiais...
+                  </p>
+                )}
+                {tesouroError && !tesouroLoading && (
+                  <p className="text-xs text-amber-700 dark:text-amber-300 flex items-start gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" /> {tesouroError}
+                  </p>
+                )}
+                {selectedTesouroQuote && !tesouroLoading && (
+                  <div className="flex items-start gap-2 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 text-xs text-emerald-700 dark:text-emerald-300">
+                    <Check className="w-4 h-4 mt-0.5 shrink-0" />
+                    <span>
+                      PU de venda de <strong>{formatIsoDateBR(selectedTesouroQuote.date)}</strong>:{' '}
+                      <strong>
+                        {selectedTesouroQuote.puSell.toLocaleString('pt-BR', {
+                          style: 'currency',
+                          currency: 'BRL',
+                        })}
+                      </strong>{' '}
+                      por título · taxa de compra {tesouroRateLabel(selectedTesouroQuote)}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-start gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <Info className="w-3.5 h-3.5 mt-0.5 shrink-0 text-indigo-500" />
+                  <span>
+                    O valor atual é a quantidade de títulos × PU de venda oficial (preço de
+                    resgate, data-base do último dia útil). Não inclui IR nem taxa de custódia da
+                    B3.
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <>
 
             <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
               <button
@@ -931,6 +1110,8 @@ export function InvestmentAssetModal({
                 sobrescrever o valor manualmente se preferir.
               </span>
             </div>
+              </>
+            )}
           </div>
         )}
 
@@ -981,7 +1162,9 @@ export function InvestmentAssetModal({
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                 {isFund
                   ? 'O valor será convertido em cotas pela cota da CVM na data informada.'
-                  : 'Pode deixar em branco e lançar depois dentro do investimento.'}
+                  : isTesouro
+                    ? 'Informe a quantidade de títulos (aceita fração) e o valor pago.'
+                    : 'Pode deixar em branco e lançar depois dentro do investimento.'}
               </p>
             </div>
 
@@ -1001,7 +1184,38 @@ export function InvestmentAssetModal({
               />
             </div>
 
-            {info.usesQuotes ? (
+            {isTesouro ? (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="investment-initial-qty" className={labelClass}>
+                    Quantidade de títulos
+                  </label>
+                  <input
+                    id="investment-initial-qty"
+                    type="text"
+                    inputMode="decimal"
+                    value={initialQuantity}
+                    onChange={(e) => setInitialQuantity(e.target.value)}
+                    placeholder="Ex.: 0,35"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="investment-initial-amount" className={labelClass}>
+                    Valor pago (R$)
+                  </label>
+                  <input
+                    id="investment-initial-amount"
+                    type="text"
+                    inputMode="decimal"
+                    value={initialAmount}
+                    onChange={(e) => setInitialAmount(e.target.value)}
+                    placeholder="Ex.: 5000,00"
+                    className={inputClass}
+                  />
+                </div>
+              </div>
+            ) : info.usesQuotes ? (
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="investment-initial-qty" className={labelClass}>
@@ -1137,6 +1351,7 @@ export function InvestmentOperationModal({
   const info = INVESTMENT_TYPE_INFO[asset.type];
   const usesQuotes = info.usesQuotes;
   const isFund = asset.type === 'fund';
+  const isTesouro = asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro);
   const editing = Boolean(operation);
   const editingLegacyFundOp = Boolean(
     isFund && operation && !(Number(operation.quantity) > 0 && Number(operation.unitPrice) > 0)
@@ -1151,7 +1366,7 @@ export function InvestmentOperationModal({
     operation ? toIsoDate(operation.date) || todayIsoDate() : todayIsoDate()
   );
   const [quantity, setQuantity] = useState(
-    operation && (usesQuotes || operation.type === 'adjust')
+    operation && (usesQuotes || isTesouro || operation.type === 'adjust')
       ? String(operation.quantity ?? 0).replace('.', ',')
       : ''
   );
@@ -1187,6 +1402,7 @@ export function InvestmentOperationModal({
 
   const fixedIncomeQuotasPreview =
     !usesQuotes &&
+    !isTesouro &&
     asset.type === 'fixed_income' &&
     fixedIncomeQuotaPreview &&
     validAmount > 0 &&
@@ -1211,6 +1427,19 @@ export function InvestmentOperationModal({
       const gain = (parsedPrice - basePosition.averagePrice) * parsedQuantity;
       preview = {
         label: 'Resultado estimado da venda',
+        value: `${gain >= 0 ? '+' : ''}${formatCurrency(gain)}`,
+        tone: gain > 0 ? 'positive' : gain < 0 ? 'negative' : 'neutral',
+      };
+    }
+  } else if (isTesouro && !isAdjust && validAmount > 0 && isFinite(parsedQuantity) && parsedQuantity > 0) {
+    if (isBuy) {
+      const newQuantity = basePosition.quantity + parsedQuantity;
+      const newAverage = newQuantity > 0 ? (basePosition.invested + validAmount) / newQuantity : 0;
+      preview = { label: 'Novo PU médio estimado', value: formatCurrency(newAverage), tone: 'neutral' };
+    } else {
+      const gain = validAmount - basePosition.averagePrice * parsedQuantity;
+      preview = {
+        label: 'Resultado estimado do resgate',
         value: `${gain >= 0 ? '+' : ''}${formatCurrency(gain)}`,
         tone: gain > 0 ? 'positive' : gain < 0 ? 'negative' : 'neutral',
       };
@@ -1242,9 +1471,13 @@ export function InvestmentOperationModal({
 
     if (isAdjust) {
       // Ajuste de posição: corrige a posição para o que a corretora mostra.
-      if (usesQuotes) {
+      if (usesQuotes || isTesouro) {
         if (!isFinite(parsedQuantity) || parsedQuantity <= 0) {
-          setError('Informe a quantidade que aparece na corretora.');
+          setError(
+            isTesouro
+              ? 'Informe a quantidade de títulos que aparece na corretora.'
+              : 'Informe a quantidade que aparece na corretora.'
+          );
           return;
         }
         const hasValue = isFinite(parsedAmount) && parsedAmount > 0;
@@ -1320,6 +1553,41 @@ export function InvestmentOperationModal({
           date: fromIsoDate(date),
           quantity: parsedQuantity,
           unitPrice: parsedPrice,
+          amount: roundedAmount,
+        });
+        onClose();
+      } catch (err) {
+        setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar a operação. Tente novamente.');
+        setSaving(false);
+      }
+      return;
+    }
+
+    if (isTesouro) {
+      if (!isFinite(parsedQuantity) || parsedQuantity <= 0) {
+        setError('Informe a quantidade de títulos (aceita fração, ex.: 0,35).');
+        return;
+      }
+      if (!isFinite(parsedAmount) || parsedAmount <= 0) {
+        setError(`Informe o valor ${isBuy ? 'pago' : 'resgatado'} maior que zero.`);
+        return;
+      }
+      if (!isBuy && parsedQuantity > basePosition.quantity + 1e-9) {
+        setError(
+          editing
+            ? `Você possui apenas ${formatQuantity(basePosition.quantity)} títulos fora este lançamento.`
+            : `Você possui apenas ${formatQuantity(basePosition.quantity)} títulos deste investimento.`
+        );
+        return;
+      }
+      const roundedAmount = Math.round(parsedAmount * 100) / 100;
+      setSaving(true);
+      try {
+        await onSubmit({
+          type: opType,
+          date: fromIsoDate(date),
+          quantity: parsedQuantity,
+          unitPrice: Math.round((roundedAmount / parsedQuantity) * 1e8) / 1e8,
           amount: roundedAmount,
         });
         onClose();
@@ -1440,6 +1708,12 @@ export function InvestmentOperationModal({
                 Posição atual: <strong>{formatQuantity(position.quantity)} un.</strong> · Preço médio:{' '}
                 <strong>{formatCurrency(position.averagePrice)}</strong>
               </>
+            ) : isTesouro ? (
+              <>
+                Posição atual: <strong>{formatQuantity(position.quantity)} títulos</strong> · PU
+                médio: <strong>{formatCurrency(position.averagePrice)}</strong> · Custo:{' '}
+                <strong>{formatCurrency(Math.max(0, position.invested))}</strong>
+              </>
             ) : isFund && position.fundQuotaMode ? (
               <>
                 Posição atual: <strong>{formatQuantity(position.quantity)} cotas</strong> · Cota média:{' '}
@@ -1518,11 +1792,12 @@ export function InvestmentOperationModal({
           />
         </div>
 
-        {usesQuotes || (isAdjust && asset.type !== 'fixed_income') ? (
+        {usesQuotes || isTesouro || (isAdjust && asset.type !== 'fixed_income') ? (
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label htmlFor="operation-quantity" className={labelClass}>
-                Quantidade{isAdjust && asset.type === 'fund' ? ' (opcional)' : ''}
+                {isTesouro ? 'Quantidade de títulos' : 'Quantidade'}
+                {isAdjust && asset.type === 'fund' ? ' (opcional)' : ''}
               </label>
               <input
                 id="operation-quantity"
@@ -1530,22 +1805,30 @@ export function InvestmentOperationModal({
                 inputMode="decimal"
                 value={quantity}
                 onChange={(e) => setQuantity(e.target.value)}
-                placeholder={isAdjust ? 'Ex.: 10' : 'Ex.: 10'}
+                placeholder={isTesouro ? 'Ex.: 0,35' : 'Ex.: 10'}
                 className={inputClass}
                 autoFocus
               />
             </div>
             <div>
               <label htmlFor="operation-price" className={labelClass}>
-                {isAdjust ? 'Valor total (R$)' : 'Preço unitário (R$)'}
+                {isAdjust
+                  ? 'Valor total (R$)'
+                  : isTesouro
+                    ? isBuy
+                      ? 'Valor pago (R$)'
+                      : 'Valor resgatado (R$)'
+                    : 'Preço unitário (R$)'}
               </label>
               <input
                 id="operation-price"
                 type="text"
                 inputMode="decimal"
-                value={isAdjust ? amount : unitPrice}
-                onChange={(e) => isAdjust ? setAmount(e.target.value) : setUnitPrice(e.target.value)}
-                placeholder={isAdjust ? 'Ex.: 1000,00' : 'Ex.: 35,50'}
+                value={isAdjust || isTesouro ? amount : unitPrice}
+                onChange={(e) =>
+                  isAdjust || isTesouro ? setAmount(e.target.value) : setUnitPrice(e.target.value)
+                }
+                placeholder={isAdjust || isTesouro ? 'Ex.: 1000,00' : 'Ex.: 35,50'}
                 className={inputClass}
               />
             </div>
@@ -1569,13 +1852,13 @@ export function InvestmentOperationModal({
         )}
 
         <div className="bg-slate-50 dark:bg-slate-800/50 rounded-xl p-3 border border-slate-200 dark:border-slate-700 space-y-1.5 text-sm">
-          {(isAdjust ? validAmount > 0 : usesQuotes ? total > 0 : validAmount > 0) && (
+          {(isAdjust || isTesouro ? validAmount > 0 : usesQuotes ? total > 0 : validAmount > 0) && (
             <div className="flex items-center justify-between">
               <span className="text-slate-500 dark:text-slate-400">
                 {isAdjust ? 'Valor informado' : 'Total da operação'}
               </span>
               <span className="font-bold text-slate-900 dark:text-slate-100">
-                {formatCurrency(isAdjust ? validAmount : usesQuotes ? total : validAmount)}
+                {formatCurrency(isAdjust || isTesouro ? validAmount : usesQuotes ? total : validAmount)}
               </span>
             </div>
           )}
@@ -1604,7 +1887,7 @@ export function InvestmentOperationModal({
               </span>
             </div>
           )}
-          {!preview && (usesQuotes ? total <= 0 : validAmount <= 0) && (
+          {!preview && (usesQuotes && !isTesouro ? total <= 0 : validAmount <= 0) && (
             <p className="text-xs text-slate-400 dark:text-slate-500">
               Preencha os valores para ver o resumo da operação.
             </p>

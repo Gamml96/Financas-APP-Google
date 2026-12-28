@@ -8,6 +8,9 @@
  */
 
 import type { FixedIncomeConfig, FixedIncomeQuotaEstimate } from './fixedIncome';
+import { isValidTesouroBondRef, type TesouroBondRef } from './tesouro';
+
+export type { TesouroBondRef };
 
 export type InvestmentType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_income';
 export type InvestmentOperationType = 'buy' | 'sell' | 'adjust';
@@ -38,6 +41,8 @@ export interface Investment {
   fundSubclass?: string;
   /** Configuração de rentabilidade da renda fixa (pré ou pós-fixada) */
   fixedIncome?: FixedIncomeConfig;
+  /** Título do Tesouro Direto (fase 1), quando a renda fixa é Tesouro */
+  tesouro?: TesouroBondRef | null;
   notes?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -219,6 +224,8 @@ export interface InvestmentPosition {
   operations: InvestmentOperation[];
   /** true quando a posição de fundo foi calculada por cotas */
   fundQuotaMode?: boolean;
+  /** true quando a posição é Tesouro Direto (quantidade de títulos) */
+  tesouroMode?: boolean;
   /** Ajuste de posição mais recente que ainda vale (ignora ajustes de data futura) */
   anchor?: PositionAnchor | null;
 }
@@ -322,7 +329,8 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
     nonAdjust.length > 0 &&
     nonAdjust.every((op) => Number(op.quantity) > 0 && Number(op.unitPrice) > 0);
 
-  if (asset.type === 'fund' && allOpsHaveQuotas) {
+  const tesouroMode = asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro);
+  if (tesouroMode || (asset.type === 'fund' && allOpsHaveQuotas)) {
     let quantity = 0;
     let totalCost = 0;
     let averageCost = 0;
@@ -367,7 +375,8 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
       invested: totalCost,
       realizedGain,
       operations: sorted,
-      fundQuotaMode: true,
+      fundQuotaMode: !tesouroMode,
+      tesouroMode,
       anchor: findLatestAnchor(sorted)?.anchor ?? null,
     };
   }
@@ -441,7 +450,13 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
   };
 }
 
-export type AssetValueSource = 'market' | 'fund_quota' | 'fixed_estimate' | 'manual' | 'invested';
+export type AssetValueSource =
+  | 'market'
+  | 'fund_quota'
+  | 'tesouro_market'
+  | 'fixed_estimate'
+  | 'manual'
+  | 'invested';
 
 export interface AssetMetrics {
   position: InvestmentPosition;
@@ -496,6 +511,8 @@ export interface AssetMetricsOptions {
   fixedIncomeEstimate?: number | null;
   /** Cotas calculadas de renda fixa */
   fixedIncomeQuotas?: FixedIncomeQuotaEstimate | null;
+  /** PU de venda atual do Tesouro Direto */
+  tesouroQuote?: { puSell: number; date?: string | null } | null;
 }
 
 function readManualValue(asset: Investment): number | null {
@@ -621,6 +638,44 @@ export function computeAssetMetrics(
       valueSource: manual !== null ? 'manual' : 'invested',
       estimatedValue: null,
       referenceDate: null,
+      fixedIncomeQuotas: null,
+      lastAdjust,
+      adjustCorrections,
+    };
+  }
+
+  // Tesouro Direto: valor de mercado = títulos x PU de venda. Sem PU
+  // (título vencido/fora do arquivo/fonte fora), cai para manual/investido
+  // sinalizado em valueSource — nunca zero silencioso.
+  if (position.tesouroMode) {
+    const manual = readManualValue(asset);
+    const quoteCandidate = options.tesouroQuote;
+    const validQuote =
+      quoteCandidate &&
+      typeof quoteCandidate.puSell === 'number' &&
+      isFinite(quoteCandidate.puSell) &&
+      quoteCandidate.puSell > 0
+        ? quoteCandidate
+        : null;
+    const marketValue = validQuote ? position.quantity * validQuote.puSell : null;
+    const currentValue = manual ?? marketValue ?? Math.max(0, position.invested);
+    const pnl = currentValue - position.invested;
+    const pnlPct = position.invested > 0 ? (pnl / position.invested) * 100 : 0;
+    return {
+      position,
+      quantity: position.quantity,
+      averagePrice: position.averagePrice,
+      currentPrice: validQuote ? validQuote.puSell : 0,
+      hasMarketPrice: validQuote !== null,
+      invested: position.invested,
+      currentValue,
+      pnl,
+      pnlPct,
+      realizedGain: position.realizedGain,
+      manualValue: manual,
+      valueSource: manual !== null ? 'manual' : validQuote ? 'tesouro_market' : 'invested',
+      estimatedValue: marketValue,
+      referenceDate: validQuote?.date || null,
       fixedIncomeQuotas: null,
       lastAdjust,
       adjustCorrections,

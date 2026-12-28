@@ -201,6 +201,22 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   que já tem operações. Para corrigir o tipo: leia a posição e as operações,
   crie a substituta com o tipo certo, copie todas as operações, confira
   quantidade/investido/valor atual e só então exclua a antiga.
+- **Tesouro Direto** (renda fixa): crie com `type: "fixed_income"` e
+  `"tesouro": { "family": "selic"|"prefixado"|"ipca", "maturity": "2029-03-01" }`
+  (só Selic, Prefixado e IPCA+ **sem** juros semestrais; `fixedIncome` é
+  opcional nesse caso). O `name` automático é tipo "Tesouro Selic 2029".
+  No `PATCH`, `tesouro` ausente preserva, objeto troca o título e `null`
+  volta a ser renda fixa comum (aí `fixedIncome` passa a ser obrigatório).
+  A resposta traz `tesouro`, `position.tesouroMode` e, com PU oficial,
+  `valueSource: "tesouro_market"`, `currentPrice` = PU de venda e
+  `referenceDate` = data-base do PU (último dia útil publicado). Sem PU
+  (título vencido/fora do arquivo oficial), o valor cai para manual ou
+  investido e vem um aviso em `warnings` — nunca trate como zero.
+  Operações do Tesouro são por quantidade de títulos (aceita fração):
+  `{ "type": "buy", "date": "2026-12-23", "quantity": 0.35, "amount": 5000 }`
+  (`unitPrice`/PU da operação é derivado; também aceita `quantity` +
+  `unitPrice`). Resgate maior que a quantidade em carteira retorna
+  `422 insufficient-position`.
 - Operações: `GET|POST /investments/:id/operations`,
   `GET|PATCH|DELETE /investments/:id/operations/:operationId`.
   Criar: `{ "type": "buy", "date": "2026-12-23", "quantity": 40, "unitPrice": 142.45, "amount": 5698 }`
@@ -210,9 +226,10 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
     o extrato, mantém o preço médio. Para divergência pequena com histórico certo.
   - `initial` ("Redefinir posição"): reancora quantidade e custo informados;
     o histórico anterior é ignorado no cálculo. Para posição antiga sem
-    histórico ou histórico bagunçado. Em renda fixa, o valor informado vira a
-    base e rende (CDI/Selic/IPCA) da data do ajuste em diante — redefinir hoje
-    com o saldo atual zera o lucro/prejuízo até hoje.
+    histórico ou histórico bagunçado. Em renda fixa comum, o valor informado
+    vira a base e rende (CDI/Selic/IPCA) da data do ajuste em diante —
+    redefinir hoje com o saldo atual zera o lucro/prejuízo até hoje. No
+    Tesouro, o ajuste exige `quantity` (títulos) e o valor atual segue o PU.
   - Ajuste não é compra/venda: não mexe em dinheiro nem conta como aporte.
 - **Limite conhecido:** proventos (dividendos, JCP, rendimentos de FII) não são
   registrados; a rentabilidade exibida é só variação de preço. Diga isso ao

@@ -10,6 +10,8 @@
  *   `adjusted: false`). `IBOV` é o Ibovespa (^BVSP). Cada série inclui o
  *   último ponto anterior a `from`, para forward-fill no início da janela.
  * - Fundos: cota oficial CVM via cache mensal existente (cvmFunds).
+ * - Tesouro Direto (fase 1): `tesouro=selic|2029-03-01,...` devolve a
+ *   série de PU de venda (Tesouro Transparente, ver _lib/tesouro.ts).
  * - CDI não vem daqui: o cliente já busca em /api/indices (BCB SGS 12).
  *
  * Autenticação (obrigatória): o cliente da fase 2, já logado, envia
@@ -41,12 +43,20 @@ import {
   normalizeCnpjDigits,
 } from './_lib/cvmFunds.js';
 import { SessionAuthError, requireAllowedSession } from './_lib/sessionAuth.js';
+import {
+  loadTesouroBonds,
+  parseTesouroBondKey,
+  tesouroBondKey,
+  tesouroSeriesPoints,
+  type TesouroBondRef,
+} from './_lib/tesouro.js';
 
 export const config = { maxDuration: 60 };
 
 const TICKER_RE = /^[A-Z0-9]{2,12}$/;
 const MAX_TICKERS = 30;
 const MAX_FUNDS = 20;
+const MAX_TESOURO_BONDS = 20;
 // Teto combinado fundos x meses por requisição, contando o mês extra de
 // forward-fill que getFundQuotaSeries busca antes de `from`: 10 anos são
 // 121 meses inclusivos + 1 = 122 por fundo, então 3 fundos x 10 anos
@@ -263,11 +273,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       .json({ error: 'fund-range-too-large', maxFundMonths: MAX_FUND_MONTHS });
   }
 
-  if (tickers.length === 0 && funds.length === 0) {
+  const tesouroRefs: TesouroBondRef[] = [];
+  {
+    const seen = new Set<string>();
+    for (const part of firstString(req.query.tesouro).split(',')) {
+      const ref = parseTesouroBondKey(part);
+      if (!ref) continue;
+      const key = tesouroBondKey(ref);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tesouroRefs.push(ref);
+      if (tesouroRefs.length >= MAX_TESOURO_BONDS) break;
+    }
+  }
+
+  if (tickers.length === 0 && funds.length === 0 && tesouroRefs.length === 0) {
     return res.status(400).json({ error: 'invalid-tickers-or-funds' });
   }
 
-  const cacheKey = `${from}|${to}|${tickers.join(',')}|${funds.join(',')}`;
+  const cacheKey = `${from}|${to}|${tickers.join(',')}|${funds.join(',')}|${tesouroRefs
+    .map(tesouroBondKey)
+    .join(',')}`;
   const cached = responseCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     res.setHeader('Cache-Control', 'private, max-age=3600');
@@ -310,7 +336,38 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
-  const body = { series, funds: fundSeries, errors, from, to, fetchedAt: new Date().toISOString() };
+  const tesouroSeries: Record<string, Array<[string, number]>> = {};
+  if (tesouroRefs.length > 0) {
+    try {
+      const { bonds } = await loadTesouroBonds();
+      for (const ref of tesouroRefs) {
+        const key = tesouroBondKey(ref);
+        const points = tesouroSeriesPoints(bonds.get(key), from, to);
+        if (points.length === 0) errors.push(key);
+        tesouroSeries[key] = points;
+      }
+    } catch (error) {
+      console.error(
+        '[history] falha ao consultar Tesouro Transparente:',
+        error instanceof Error ? error.message : error
+      );
+      for (const ref of tesouroRefs) {
+        const key = tesouroBondKey(ref);
+        tesouroSeries[key] = [];
+        errors.push(key);
+      }
+    }
+  }
+
+  const body = {
+    series,
+    funds: fundSeries,
+    tesouro: tesouroSeries,
+    errors,
+    from,
+    to,
+    fetchedAt: new Date().toISOString(),
+  };
   if (errors.length > 0) {
     // Erro não entra no cache de sucesso; só no negativo curto (60s), para
     // não esconder a série por 1h nem permitir martelada em Yahoo/CVM.

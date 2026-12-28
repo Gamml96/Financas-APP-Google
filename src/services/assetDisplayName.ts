@@ -5,7 +5,8 @@
  * - Ação/FII/ETF: ticker em destaque; nome oficial da cotação (Yahoo/brapi,
  *   já buscado para o preço) como subtítulo quando disponível.
  * - Fundo: nome oficial da CVM guardado em `name` (vem da busca de fundos).
- * - Renda fixa: "Renda Fixa · <descrição da configuração>".
+ * - Renda fixa: "Renda Fixa · <descrição da configuração>"; Tesouro
+ *   Direto: "Tesouro Selic 2029" (família + ano do vencimento).
  *
  * Compatibilidade: `name` continua existindo no Firestore/API. Em cards
  * antigos sem `nickname`, um `name` diferente do automático (ex.: "Petro"
@@ -15,6 +16,7 @@
 
 import { fixedIncomeDescription, type FixedIncomeConfig } from './fixedIncome';
 import { INVESTMENT_TYPE_INFO, type Investment } from './investments';
+import { isValidTesouroBondRef, tesouroBondName } from './tesouro';
 
 export interface AssetDisplayName {
   /** Título do card/detalhe/tabela */
@@ -27,7 +29,7 @@ export interface AssetDisplayName {
   nickname: string | null;
 }
 
-type AssetLike = Pick<Investment, 'name' | 'type' | 'ticker' | 'notes' | 'fixedIncome'> & {
+type AssetLike = Pick<Investment, 'name' | 'type' | 'ticker' | 'notes' | 'fixedIncome' | 'tesouro'> & {
   nickname?: string | null;
 };
 
@@ -47,6 +49,7 @@ export function automaticAssetName(asset: AssetLike): string {
     if (ticker) return ticker;
   }
   if (asset.type === 'fixed_income') {
+    if (isValidTesouroBondRef(asset.tesouro)) return tesouroBondName(asset.tesouro);
     const description = fixedIncomeDescription(asset.fixedIncome as FixedIncomeConfig | null);
     return description ? `Renda Fixa · ${description}` : 'Renda Fixa';
   }
@@ -87,7 +90,11 @@ export function assetDisplayName(asset: AssetLike, officialName?: string | null)
 
   let subtitle = '';
   if (info?.hasTicker) subtitle = official && !sameText(official, automatic) ? official : info.label;
-  else if (asset.type === 'fixed_income') subtitle = notes;
+  else if (asset.type === 'fixed_income') {
+    subtitle = isValidTesouroBondRef(asset.tesouro)
+      ? notes || `Vence em ${asset.tesouro.maturity.split('-').reverse().join('/')}`
+      : notes;
+  }
   else if (asset.type === 'fund') subtitle = info?.label ?? '';
   return { title: automatic, subtitle, automatic, nickname: null };
 }
