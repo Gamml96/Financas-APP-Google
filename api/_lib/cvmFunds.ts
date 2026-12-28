@@ -524,6 +524,45 @@ async function loadSingleQuote(
   return null;
 }
 
+/**
+ * Série histórica de cotas de vários fundos entre `from` e `to` (inclusive),
+ * reaproveitando o cache mensal existente (memória + Firestore server-only).
+ * Retorna todas as subclasses encontradas; quem chama filtra a sua.
+ * Meses são buscados em sequência para não disparar dezenas de downloads
+ * do informe da CVM em paralelo num range longo.
+ */
+export async function getFundQuotaSeries(
+  rawCnpjs: string[],
+  from: string,
+  to: string
+): Promise<Record<string, FundQuotaEntry[]>> {
+  const cnpjs = Array.from(
+    new Set(rawCnpjs.map(normalizeCnpjDigits).filter((cnpj) => cnpj.length === 14 && isValidCnpj(cnpj)))
+  );
+  const result: Record<string, FundQuotaEntry[]> = {};
+  for (const cnpj of cnpjs) result[cnpj] = [];
+  if (cnpjs.length === 0 || from > to) return result;
+
+  let month = from.slice(0, 7);
+  const lastMonth = to.slice(0, 7);
+  let guard = 0;
+  while (month <= lastMonth && guard < 121) {
+    guard++;
+    const seriesMap = await getMonthSeries(cnpjs, month);
+    for (const cnpj of cnpjs) {
+      const series = seriesMap.get(cnpj)?.series || [];
+      for (const entry of series) {
+        if (entry.date >= from && entry.date <= to) result[cnpj].push(entry);
+      }
+    }
+    month = shiftMonth(month, 1);
+  }
+  for (const cnpj of cnpjs) {
+    result[cnpj].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  }
+  return result;
+}
+
 export async function getFundQuote(options: {
   cnpj: string;
   date?: string | null;
