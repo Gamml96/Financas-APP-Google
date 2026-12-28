@@ -135,7 +135,10 @@ describe('TWR por ativo', () => {
     );
     expect(asset.daily.map((d) => d.index)).toEqual([100, 100, 110]);
     expect(asset.daily[2].value).toBe(1210);
-    expect(asset.daily[2].netContributed).toBe(1000);
+    // Aportado anda com a correção pelo custo médio (110 x R$10), igual ao
+    // applyAdjust: ganho é só a alta de preço, sem salto da correção.
+    expect(asset.daily[2].netContributed).toBe(1100);
+    expect(asset.daily[2].value - asset.daily[2].netContributed).toBe(110);
   });
 
   it('ativo sem histórico fica fora da curva, sinalizado', () => {
@@ -298,5 +301,144 @@ describe('períodos e sparkline', () => {
     expect(spark.points.length).toBeLessThanOrEqual(11);
     expect(spark.points[0].index).toBe(100);
     expect(spark.returnPct).toBeGreaterThan(0);
+  });
+});
+
+describe('correções da revisão (mustFix)', () => {
+  it('compra no sábado sem preço vale pelo custo e não zera o agregado', () => {
+    // 2026-01-03 é sábado. Ativo parado já existia; o novo compra no
+    // sábado (sem pregão/preço) e só tem preço na segunda, +10%.
+    const parado = buildAssetPerformance(
+      stock({
+        id: 'parado',
+        operations: [{ type: 'buy', date: '2026-01-02', quantity: 100, amount: 1000 }],
+        prices: [
+          { date: '2026-01-02', price: 10 },
+          { date: '2026-01-05', price: 10 },
+        ],
+      }),
+      '2026-01-02',
+      '2026-01-05'
+    );
+    const novo = buildAssetPerformance(
+      stock({
+        id: 'novo',
+        operations: [{ type: 'buy', date: '2026-01-03', quantity: 100, amount: 1000 }],
+        prices: [{ date: '2026-01-05', price: 11 }],
+      }),
+      '2026-01-02',
+      '2026-01-05'
+    );
+    // Sábado/domingo: posição nova vale o custo (1.000), nunca R$ 0.
+    expect(novo.daily.map((d) => d.value)).toEqual([0, 1000, 1000, 1100]);
+    const portfolio = aggregatePerformance([parado, novo]);
+    expect(portfolio.daily.map((d) => d.value)).toEqual([1000, 2000, 2000, 2100]);
+    // Segunda: novo +10% com peso 50% -> carteira +5%, índice não zera.
+    expect(portfolio.daily.map((d) => d.index)).toEqual([100, 100, 100, 105]);
+  });
+
+  it('série só com pontos inválidos vira excluded', () => {
+    const asset = buildAssetPerformance(
+      stock({
+        operations: [{ type: 'buy', date: '2026-01-01', quantity: 10, amount: 100 }],
+        prices: [
+          { date: '2026-01-01', price: 0 },
+          { date: '2026-01-02', price: Number.NaN },
+          { date: 'lixo', price: 10 },
+        ],
+      }),
+      '2026-01-01',
+      '2026-01-03'
+    );
+    expect(asset.excluded).toBe(true);
+    expect(asset.daily).toEqual([]);
+  });
+
+  it('dividendo: patrimônio pelo close, retorno pelo adjclose', () => {
+    // Fecha a R$20, fica ex-dividendo de R$1: close cai p/ R$19, adjclose
+    // fica parado (retorno total ~0). Patrimônio tem que mostrar 1.900
+    // (close), não 2.000 (adjclose); índice não cai.
+    const asset = buildAssetPerformance(
+      stock({
+        operations: [{ type: 'buy', date: '2026-01-01', quantity: 100, amount: 2000 }],
+        prices: [
+          { date: '2026-01-01', price: 20 },
+          { date: '2026-01-02', price: 19 },
+          { date: '2026-01-03', price: 20.9 },
+        ],
+        returnPrices: [
+          { date: '2026-01-01', price: 19 },
+          { date: '2026-01-02', price: 19 },
+          { date: '2026-01-03', price: 20.9 },
+        ],
+      }),
+      '2026-01-01',
+      '2026-01-03'
+    );
+    expect(asset.daily.map((d) => d.value)).toEqual([2000, 1900, 2090]);
+    expect(asset.daily.map((d) => d.index)).toEqual([100, 100, 110]);
+    // Ganho em R$ é variação de preço (provento não registrado): -100 no ex.
+    expect(asset.daily[1].value - asset.daily[1].netContributed).toBe(-100);
+  });
+
+  it('reconcile para baixo ajusta aportado pelo custo médio, ganho sem salto', () => {
+    const asset = buildAssetPerformance(
+      stock({
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 100, amount: 1000 },
+          {
+            type: 'adjust',
+            date: '2026-01-02',
+            quantity: 90,
+            amount: 900,
+            adjustMode: 'reconcile',
+          },
+        ],
+        prices: [
+          { date: '2026-01-01', price: 10 },
+          { date: '2026-01-02', price: 10 },
+          { date: '2026-01-03', price: 11 },
+        ],
+      }),
+      '2026-01-01',
+      '2026-01-03'
+    );
+    expect(asset.daily.map((d) => d.index)).toEqual([100, 100, 110]);
+    expect(asset.daily[1].value).toBe(900);
+    expect(asset.daily[1].netContributed).toBe(900);
+    expect(asset.daily[1].value - asset.daily[1].netContributed).toBe(0);
+  });
+
+  it('renda fixa: salto de reconcile (só valor) não vira retorno nem ganho', () => {
+    // Índice parado em +0,5%/dia; conferência corrige o saldo de
+    // 10.050 para 11.055 no dia 3. Índice segue +0,5%/dia, sem salto, e o
+    // ganho continua sendo só o rendimento (50 -> 105,55... sem o salto).
+    const asset = buildAssetPerformance(
+      {
+        id: 'rf2',
+        type: 'fixed_income',
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 0, amount: 10000 },
+          {
+            type: 'adjust',
+            date: '2026-01-03',
+            quantity: 0,
+            amount: 11055,
+            adjustMode: 'reconcile',
+          },
+        ],
+        values: [
+          { date: '2026-01-01', value: 10000 },
+          { date: '2026-01-02', value: 10050 },
+          { date: '2026-01-03', value: 11055 },
+          { date: '2026-01-04', value: 11110.275 },
+        ],
+      },
+      '2026-01-01',
+      '2026-01-04'
+    );
+    expect(asset.daily.map((d) => d.index)).toEqual([100, 100.5, 100.5, 101.0025]);
+    expect(asset.daily[2].netContributed).toBe(11005);
+    expect(asset.daily[2].value - asset.daily[2].netContributed).toBe(50);
   });
 });

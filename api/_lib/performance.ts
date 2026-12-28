@@ -15,9 +15,14 @@
  * Ajuste de posição (reconcile/initial) não é fluxo nem retorno: a variação
  * de valor causada por ele é neutralizada e o dia é sinalizado como quebra.
  *
- * Preços de ticker devem ser ajustados (adjclose) quando disponíveis, para
- * aproximar retorno total com proventos reinvestidos; sem adjclose, é só
- * variação de preço — quem chama sinaliza isso na UI.
+ * Preço de VALOR e preço de RETORNO são séries separadas: `prices` é o
+ * fechamento (close) e manda em patrimônio, pesos e ganho em R$;
+ * `returnPrices` é o adjclose e manda só no retorno do dia (aproxima
+ * retorno total com proventos reinvestidos). Usar adjclose como valor
+ * distorceria o patrimônio histórico antes de split/provento. Sem
+ * `returnPrices`, o retorno usa o próprio close (só variação de preço).
+ * Posição ainda sem preço conhecido é valorizada pelo custo médio
+ * (backfill), nunca a R$ 0.
  */
 
 export type PerformanceAssetType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_income';
@@ -29,6 +34,7 @@ export interface PerformanceOperation {
   date: string;
   quantity: number;
   amount: number;
+  unitPrice?: number | null;
   adjustMode?: 'reconcile' | 'initial' | null;
 }
 
@@ -47,10 +53,16 @@ export interface PerformanceAssetInput {
   type: PerformanceAssetType;
   operations: PerformanceOperation[];
   /**
-   * Série de preço unitário (ticker adjclose ou cota de fundo). Ausente ou
-   * vazia = ativo fora da curva, sinalizado em `excluded`.
+   * Série de preço unitário de VALOR: fechamento (close) do ticker ou cota
+   * de fundo. Ausente, vazia ou só com pontos inválidos = ativo fora da
+   * curva, sinalizado em `excluded`.
    */
   prices?: PricePoint[] | null;
+  /**
+   * Série de preço de RETORNO (adjclose), só para o retorno do dia.
+   * Ausente = retorno pela série de valor.
+   */
+  returnPrices?: PricePoint[] | null;
   /**
    * Série de valor total da posição, para renda fixa: quem chama calcula
    * com a estimativa por indexador existente (`estimateFixedIncome` por dia)
@@ -69,6 +81,8 @@ export interface DailyPoint {
   flow: number;
   /** Índice TWR base 100 no primeiro dia da série */
   index: number;
+  /** Retorno TWR do dia em fração (0,01 = +1%); 0 no primeiro dia */
+  dailyReturn: number;
   /** Houve ajuste de posição neste dia (quebra sinalizada, sem retorno inventado) */
   adjusted: boolean;
 }
@@ -157,8 +171,7 @@ interface RawDaily {
   value: number;
   netContributed: number;
   flow: number;
-  /** Variação de valor causada por ajuste: neutralizada no retorno */
-  adjustmentDelta: number;
+  dailyReturn: number;
   adjusted: boolean;
 }
 
@@ -171,9 +184,10 @@ function sortedOps(operations: PerformanceOperation[]): PerformanceOperation[] {
 /**
  * Reconstrói a posição diária de um ativo entre `from` e `to` (inclusive).
  * Preço do dia é forward-fill do último preço conhecido (fim de semana e
- * feriado repetem o fechamento anterior). Sem preço conhecido até o dia, o
- * valor é 0 até o primeiro preço — quem chama deve começar `from` no
- * primeiro dia com operação ou preço para não achatar a curva.
+ * feriado repetem o fechamento anterior). Posição sem preço conhecido até
+ * o dia (compra no sábado, série começando depois) é valorizada pelo custo
+ * médio — nunca a R$ 0, que zeraria o peso do ativo e poderia zerar o
+ * índice agregado. Série só com pontos inválidos vira `excluded`.
  */
 export function buildAssetPerformance(
   asset: PerformanceAssetInput,
@@ -181,30 +195,35 @@ export function buildAssetPerformance(
   to: string
 ): AssetPerformance {
   const ops = sortedOps(asset.operations);
-  const hasValues = Boolean(asset.values && asset.values.length > 0);
-  const hasPrices = Boolean(asset.prices && asset.prices.length > 0);
   const firstDate = ops.length > 0 ? ops[0].date : null;
   let reliableFrom = firstDate;
   for (const op of ops) {
     if (op.type === 'adjust' && op.adjustMode === 'initial') reliableFrom = op.date;
   }
 
+  const validPrices = (points?: PricePoint[] | null) => {
+    const map = new Map<string, number>();
+    for (const point of points || []) {
+      if (isIsoDay(point.date) && Number.isFinite(point.price) && point.price > 0) {
+        map.set(point.date, point.price);
+      }
+    }
+    return map;
+  };
+  const priceByDay = validPrices(asset.prices);
+  const returnPriceByDay = validPrices(asset.returnPrices);
+  const valueByDay = new Map<string, number>();
+  for (const point of asset.values || []) {
+    if (isIsoDay(point.date) && Number.isFinite(point.value) && point.value >= 0) {
+      valueByDay.set(point.date, point.value);
+    }
+  }
+  const hasValues = valueByDay.size > 0;
+  const hasPrices = priceByDay.size > 0 || returnPriceByDay.size > 0;
   if (!hasValues && !hasPrices) {
     return { id: asset.id, type: asset.type, excluded: true, firstDate, reliableFrom, daily: [] };
   }
 
-  const priceByDay = new Map<string, number>();
-  for (const point of asset.prices || []) {
-    if (isIsoDay(point.date) && Number.isFinite(point.price) && point.price > 0) {
-      priceByDay.set(point.date, point.price);
-    }
-  }
-  const valueByDay = new Map<string, number>();
-  for (const point of asset.values || []) {
-    if (isIsoDay(point.date) && Number.isFinite(point.value)) {
-      valueByDay.set(point.date, Math.max(0, point.value));
-    }
-  }
   const opsByDay = new Map<string, PerformanceOperation[]>();
   for (const op of ops) {
     const list = opsByDay.get(op.date) || [];
@@ -212,77 +231,150 @@ export function buildAssetPerformance(
     opsByDay.set(op.date, list);
   }
 
-  // Estado antes de `from`: aplica operações anteriores para a posição e o
-  // aportado entrarem corretos no primeiro dia da janela.
+  // Estado da posição. `totalCost` acompanha o custo médio como em
+  // applyAdjust/computePosition (api/_lib/investments.ts): reconcile mantém
+  // o preço médio, então o aportado anda junto com a quantidade corrigida.
   let quantity = 0;
+  let totalCost = 0;
   let netContributed = 0;
-  let lastPrice = 0;
-  let lastValue = 0;
-  const applyOp = (op: PerformanceOperation, price: number): { flow: number; delta: number } => {
+  const avgCost = () => (quantity > 0 ? totalCost / quantity : 0);
+
+  interface OpEffect {
+    flow: number;
+    /** Variação de quantidade causada por reconcile (neutralizada) */
+    reconcileQtyDiff: number;
+    /** Reconcile só de valor (quantidade 0): salto neutralizado à parte */
+    amountOnlyAdjust: boolean;
+  }
+  const applyOp = (op: PerformanceOperation): OpEffect => {
     const amount = Math.abs(Number(op.amount) || 0);
     const opQty = Math.max(0, Number(op.quantity) || 0);
     if (op.type === 'buy') {
       quantity += opQty;
+      totalCost += amount;
       netContributed += amount;
-      return { flow: amount, delta: 0 };
+      return { flow: amount, reconcileQtyDiff: 0, amountOnlyAdjust: false };
     }
     if (op.type === 'sell') {
-      quantity = Math.max(0, quantity - opQty);
+      const sold = Math.min(opQty, quantity);
+      totalCost -= sold * avgCost();
+      quantity -= sold;
+      if (quantity <= 1e-9) {
+        quantity = 0;
+        totalCost = 0;
+      }
       netContributed -= amount;
-      return { flow: -amount, delta: 0 };
+      return { flow: -amount, reconcileQtyDiff: 0, amountOnlyAdjust: false };
     }
-    // adjust: não é fluxo externo nem retorno.
-    const before = quantity;
     if (op.adjustMode === 'initial') {
       quantity = opQty;
+      totalCost = amount;
       // Reancora o aportado no custo informado: ganho anterior sai da conta.
       netContributed = amount;
-    } else if (opQty > 0) {
-      quantity = opQty;
+      return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: false };
     }
-    return { flow: 0, delta: (quantity - before) * price };
+    // reconcile: mantém o custo médio; aportado anda qtyDiff x custo médio,
+    // para o ganho em R$ não saltar junto com a correção de quantidade.
+    if (opQty <= 0) return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true };
+    const unit = avgCost() || Math.max(0, Number(op.unitPrice) || 0) || amount / opQty;
+    const qtyDiff = opQty - quantity;
+    quantity = opQty;
+    totalCost = quantity * unit;
+    netContributed += qtyDiff * unit;
+    return { flow: 0, reconcileQtyDiff: qtyDiff, amountOnlyAdjust: false };
   };
 
+  // Operações anteriores à janela entram no estado inicial.
   for (const op of ops) {
     if (op.date >= from) break;
-    applyOp(op, 0);
+    applyOp(op);
   }
-  // Último preço/valor conhecido antes da janela (forward-fill inicial).
+
+  // Últimos preços conhecidos antes da janela (forward-fill inicial; quem
+  // busca a série inclui o último ponto anterior a `from`).
+  let lastClose = 0;
+  let lastReturn = 0;
+  let lastValue = 0;
   for (const [day, price] of [...priceByDay.entries()].sort()) {
-    if (day < from && price > 0) lastPrice = price;
+    if (day < from) lastClose = price;
+  }
+  for (const [day, price] of [...returnPriceByDay.entries()].sort()) {
+    if (day < from) lastReturn = price;
   }
   for (const [day, value] of [...valueByDay.entries()].sort()) {
     if (day < from) lastValue = value;
   }
+  // adjclose e close têm níveis diferentes; escala o adjclose para o nível
+  // do close no primeiro dia em que os dois coexistem, preservando os
+  // retornos seguintes sem salto espúrio na transição.
+  let returnScale = lastClose > 0 && lastReturn > 0 ? lastClose / lastReturn : 0;
+
+  const effClose = () => (lastClose > 0 ? lastClose : avgCost());
+  const effReturn = () => {
+    if (lastReturn > 0 && returnScale > 0) return lastReturn * returnScale;
+    return effClose();
+  };
 
   const raw: RawDaily[] = [];
-  let prevDayValue = hasValues ? lastValue : quantity * lastPrice;
+  let prevQuantity = quantity;
+  let prevValue = hasValues ? lastValue : quantity * effClose();
+  let prevReturnValue = quantity * effReturn();
   for (const day of enumerateDays(from, to)) {
-    const price = priceByDay.get(day);
-    if (price !== undefined) lastPrice = price;
+    const close = priceByDay.get(day);
+    if (close !== undefined) lastClose = close;
+    const ret = returnPriceByDay.get(day);
+    if (ret !== undefined) lastReturn = ret;
+    if (returnScale === 0 && lastClose > 0 && lastReturn > 0) {
+      returnScale = lastClose / lastReturn;
+    }
     const dayValue = valueByDay.get(day);
     if (dayValue !== undefined) lastValue = dayValue;
 
     let flow = 0;
-    let delta = 0;
+    let reconcileQtyDiff = 0;
+    let amountOnlyAdjust = false;
     let adjusted = false;
     let initialAdjust = false;
     for (const op of opsByDay.get(day) || []) {
-      const result = applyOp(op, lastPrice);
-      flow += result.flow;
-      delta += result.delta;
+      const effect = applyOp(op);
+      flow += effect.flow;
+      reconcileQtyDiff += effect.reconcileQtyDiff;
+      amountOnlyAdjust = amountOnlyAdjust || effect.amountOnlyAdjust;
       if (op.type === 'adjust') adjusted = true;
       if (op.type === 'adjust' && op.adjustMode === 'initial') initialAdjust = true;
     }
 
-    const value = hasValues ? lastValue : quantity * lastPrice;
-    if (initialAdjust) {
-      // Reancoragem: o dia inteiro é quebra de série, retorno zero por
-      // definição — nada do salto de valor vira rentabilidade.
-      delta = value - flow - prevDayValue;
+    const value = hasValues ? lastValue : quantity * effClose();
+    let dailyReturn = 0;
+    if (!initialAdjust && prevValue > 0) {
+      if (hasValues) {
+        // Salto de reconcile não é retorno: com quantidade corrigida, o
+        // salto esperado é proporcional à posição; só de valor, é o salto
+        // inteiro acima do fluxo (e o aportado acompanha, ganho não salta).
+        const delta = amountOnlyAdjust
+          ? value - flow - prevValue
+          : prevQuantity > 0
+            ? prevValue * (reconcileQtyDiff / prevQuantity)
+            : 0;
+        if (amountOnlyAdjust) netContributed += delta;
+        dailyReturn = (value - flow - delta - prevValue) / prevValue;
+      } else if (prevReturnValue > 0) {
+        // Retorno pelo adjclose: fluxo e correção convertidos para a
+        // escala do adjclose do dia; valor/peso/ganho seguem pelo close.
+        const ratio = effClose() > 0 ? effReturn() / effClose() : 1;
+        const returnValue = quantity * effReturn();
+        const delta = reconcileQtyDiff * effReturn();
+        dailyReturn =
+          (returnValue - flow * ratio - delta - prevReturnValue) / prevReturnValue;
+      }
+    } else if (hasValues && amountOnlyAdjust && !initialAdjust) {
+      netContributed += value - flow - prevValue;
     }
-    prevDayValue = value;
-    raw.push({ date: day, value, netContributed, flow, adjustmentDelta: delta, adjusted });
+
+    raw.push({ date: day, value, netContributed, flow, dailyReturn, adjusted });
+    prevQuantity = quantity;
+    prevValue = value;
+    prevReturnValue = quantity * effReturn();
   }
 
   return {
@@ -298,19 +390,15 @@ export function buildAssetPerformance(
 /** Aplica o índice TWR base 100 sobre dias brutos consecutivos. */
 function withIndex(raw: RawDaily[]): DailyPoint[] {
   let index = 100;
-  let prevValue = 0;
   return raw.map((day, i) => {
-    if (i > 0 && prevValue > 0) {
-      const gain = day.value - day.flow - day.adjustmentDelta - prevValue;
-      index *= 1 + gain / prevValue;
-    }
-    prevValue = day.value;
+    if (i > 0) index *= 1 + day.dailyReturn;
     return {
       date: day.date,
       value: round2(day.value),
       netContributed: round2(day.netContributed),
       flow: round2(day.flow),
       index: round4(index),
+      dailyReturn: Math.round(day.dailyReturn * 1e6) / 1e6,
       adjusted: day.adjusted,
     };
   });
@@ -362,31 +450,26 @@ export function aggregatePerformance(
       flow += point.flow;
       adjusted = adjusted || point.adjusted;
     }
-    // A correção de ajuste já foi neutralizada no índice de cada ativo; no
-    // agregado, o salto de valor sem fluxo correspondente também não pode
-    // virar retorno, então o delta é derivado no cálculo abaixo.
-    return { date, value, netContributed, flow, adjustmentDelta: 0, adjusted };
+    return { date, value, netContributed, flow, dailyReturn: 0, adjusted };
   });
 
-  // TWR do conjunto: em dia com ajuste, o retorno é a média ponderada dos
-  // retornos dos ativos (o salto do ajuste não entra); nos demais dias, o
-  // retorno sai direto do valor agregado menos fluxo.
+  // TWR do conjunto: média dos retornos diários dos ativos ponderada pelo
+  // valor (close) do dia anterior. Aporte, resgate, ajuste e adjclose já
+  // foram tratados no retorno de cada ativo; ativo que entra hoje tem peso
+  // zero hoje e passa a pesar amanhã.
   let index = 100;
   const daily: DailyPoint[] = raw.map((day, i) => {
+    let dailyReturn = 0;
     if (i > 0) {
       const prev = raw[i - 1];
-      if (day.adjusted && prev.value > 0) {
-        let weighted = 0;
+      if (prev.value > 0) {
         for (const asset of included) {
           const prevPoint = asset.daily[i - 1];
           const point = asset.daily[i];
           if (!prevPoint || !point || prevPoint.value <= 0) continue;
-          const assetReturn = point.index / prevPoint.index - 1;
-          weighted += (prevPoint.value / prev.value) * assetReturn;
+          dailyReturn += (prevPoint.value / prev.value) * point.dailyReturn;
         }
-        index *= 1 + weighted;
-      } else if (prev.value > 0) {
-        index *= 1 + (day.value - day.flow - prev.value) / prev.value;
+        index *= 1 + dailyReturn;
       }
     }
     return {
@@ -395,6 +478,7 @@ export function aggregatePerformance(
       netContributed: round2(day.netContributed),
       flow: round2(day.flow),
       index: round4(index),
+      dailyReturn: Math.round(dailyReturn * 1e6) / 1e6,
       adjusted: day.adjusted,
     };
   });
