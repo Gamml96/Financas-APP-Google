@@ -12,19 +12,24 @@
  * - Fundos: cota oficial CVM via cache mensal existente (cvmFunds).
  * - CDI não vem daqui: o cliente já busca em /api/indices (BCB SGS 12).
  *
- * Segurança: mesmo padrão dos proxies internos sem auth (api/quotes.ts,
- * api/indices.ts, api/fund-quote.ts) porque só trafegam séries públicas e
- * códigos de ativos — nenhum dado de carteira do usuário. O cálculo de
- * rentabilidade roda no cliente, que já tem investimentos/operações via
- * Firestore autenticado. Endpoint interno: não faz parte da API pública v1,
- * por isso não entra em public/vidi-skill.md.
+ * Autenticação (obrigatória): o cliente da fase 2, já logado, envia
+ * `Authorization: Bearer <Firebase ID token>` (user.getIdToken()). Sem
+ * token válido e conta na whitelist allowed_users: 401/403 antes de tocar
+ * Yahoo, CVM ou Firestore. As séries são públicas, mas cada fundo/mês
+ * pode baixar o informe da CVM e gravar no cache Firestore — sem auth,
+ * qualquer um amplificaria cota e downloads. O cálculo de rentabilidade
+ * roda no cliente, que já tem investimentos/operações via Firestore
+ * autenticado; nenhum dado de carteira passa por aqui. Endpoint interno:
+ * não faz parte da API pública v1, por isso não entra em
+ * public/vidi-skill.md.
  *
  * Cache: memória do processo (6h para range encerrado, 15min incluindo
- * hoje) + Cache-Control no edge; resposta com erro NÃO é cacheada, para
- * uma falha transitória não esconder a série por 1h. Limites de
- * tickers/fundos/range e teto combinado fundos x meses evitam abuso e
- * amplificação de cota (cada fundo/mês pode baixar o informe da CVM e
- * gravar no cache Firestore). `to` futuro é preso a hoje.
+ * hoje) + Cache-Control privado no navegador (nunca edge compartilhado,
+ * por causa do auth). Resposta com erro fica só num cache negativo curto
+ * em memória (60s): falha transitória não esconde a série por 1h, mas
+ * também não vira vetor de martelada repetindo Yahoo/CVM a cada chamada.
+ * Limites de tickers/fundos/range e teto combinado fundos x meses como
+ * segunda barreira. `to` futuro é preso a hoje.
  */
 
 import type { VercelRequest, VercelResponse } from '@vercel/node';
@@ -35,16 +40,32 @@ import {
   isValidIsoDate,
   normalizeCnpjDigits,
 } from './_lib/cvmFunds.js';
+import { SessionAuthError, requireAllowedSession } from './_lib/sessionAuth.js';
 
 export const config = { maxDuration: 60 };
 
 const TICKER_RE = /^[A-Z0-9]{2,12}$/;
 const MAX_TICKERS = 30;
 const MAX_FUNDS = 20;
-// Teto combinado fundos x meses por requisição: a carteira real tem poucos
-// fundos, então 3 fundos x 10 anos (363) passa; 20 fundos só em range curto.
-// Quem precisar de mais divide em requisições por fundo.
-const MAX_FUND_MONTHS = 360;
+// Teto combinado fundos x meses por requisição, contando o mês extra de
+// forward-fill que getFundQuotaSeries busca antes de `from`: 10 anos são
+// 121 meses inclusivos + 1 = 122 por fundo, então 3 fundos x 10 anos
+// (366) passa; 20 fundos só em range curto. Quem precisar de mais divide
+// em requisições por fundo.
+export const MAX_FUND_MONTHS = 366;
+
+/** Custo em fundo-meses de uma requisição, incluindo o mês de forward-fill. */
+export function fundMonthsCost(fundCount: number, from: string, to: string): number {
+  const months =
+    (Number(to.slice(0, 4)) - Number(from.slice(0, 4))) * 12 +
+    (Number(to.slice(5, 7)) - Number(from.slice(5, 7))) +
+    1;
+  return fundCount * (months + 1);
+}
+
+export function exceedsFundMonthsLimit(fundCount: number, from: string, to: string): boolean {
+  return fundMonthsCost(fundCount, from, to) > MAX_FUND_MONTHS;
+}
 const MAX_RANGE_DAYS = 3653; // ~10 anos
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SP_FORMATTER = new Intl.DateTimeFormat('en-CA', {
@@ -69,6 +90,35 @@ interface CacheEntry {
 }
 
 const responseCache = new Map<string, CacheEntry>();
+
+/**
+ * Cache negativo curto para respostas com erro: repete a mesma falha por
+ * poucos segundos em vez de rebater em Yahoo/CVM a cada chamada, sem
+ * esconder uma série boa por 1h como faria o cache de sucesso.
+ */
+export function createNegativeCache(ttlMs: number, maxEntries = 64) {
+  const entries = new Map<string, CacheEntry>();
+  return {
+    get(key: string, now = Date.now()): unknown | null {
+      const entry = entries.get(key);
+      if (!entry) return null;
+      if (entry.expiresAt <= now) {
+        entries.delete(key);
+        return null;
+      }
+      return entry.body;
+    },
+    set(key: string, body: unknown, now = Date.now()): void {
+      entries.set(key, { body, expiresAt: now + ttlMs });
+      if (entries.size > maxEntries) {
+        const oldest = entries.keys().next().value;
+        if (oldest) entries.delete(oldest);
+      }
+    },
+  };
+}
+
+const errorCache = createNegativeCache(60_000);
 
 function firstString(value: string | string[] | undefined): string {
   if (Array.isArray(value)) return value[0] || '';
@@ -163,6 +213,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(405).json({ error: 'method-not-allowed' });
   }
 
+  // Auth antes de qualquer Yahoo/CVM/Firestore: sem sessão na whitelist,
+  // 401/403 e nada de amplificação de cota.
+  try {
+    await requireAllowedSession(req.headers.authorization);
+  } catch (error) {
+    if (error instanceof SessionAuthError) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(error.status).json({ error: error.code });
+    }
+    console.error('[history] falha de auth:', error instanceof Error ? error.message : error);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(503).json({ error: 'auth-unavailable' });
+  }
+
   const today = brazilTodayIso();
   const from = firstString(req.query.from).trim();
   // to futuro é preso a hoje: não existe série futura e range aberto
@@ -193,16 +257,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     )
   ).slice(0, MAX_FUNDS);
 
-  if (funds.length > 0) {
-    const months =
-      (Number(to.slice(0, 4)) - Number(from.slice(0, 4))) * 12 +
-      (Number(to.slice(5, 7)) - Number(from.slice(5, 7))) +
-      1;
-    if (funds.length * months > MAX_FUND_MONTHS) {
-      return res
-        .status(400)
-        .json({ error: 'fund-range-too-large', maxFundMonths: MAX_FUND_MONTHS });
-    }
+  if (funds.length > 0 && exceedsFundMonthsLimit(funds.length, from, to)) {
+    return res
+      .status(400)
+      .json({ error: 'fund-range-too-large', maxFundMonths: MAX_FUND_MONTHS });
   }
 
   if (tickers.length === 0 && funds.length === 0) {
@@ -212,8 +270,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const cacheKey = `${from}|${to}|${tickers.join(',')}|${funds.join(',')}`;
   const cached = responseCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    res.setHeader('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
     return res.status(200).json(cached.body);
+  }
+  const cachedError = errorCache.get(cacheKey);
+  if (cachedError) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json(cachedError);
   }
 
   const errors: string[] = [];
@@ -249,8 +312,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const body = { series, funds: fundSeries, errors, from, to, fetchedAt: new Date().toISOString() };
   if (errors.length > 0) {
-    // Erro não entra em cache (nem memória, nem edge): a próxima chamada
-    // tenta de novo em vez de repetir a falha por até 1h.
+    // Erro não entra no cache de sucesso; só no negativo curto (60s), para
+    // não esconder a série por 1h nem permitir martelada em Yahoo/CVM.
+    errorCache.set(cacheKey, body);
     res.setHeader('Cache-Control', 'no-store');
     return res.status(200).json(body);
   }
@@ -261,6 +325,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (oldest) responseCache.delete(oldest);
   }
 
-  res.setHeader('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
+  res.setHeader('Cache-Control', 'private, max-age=3600');
   return res.status(200).json(body);
 }

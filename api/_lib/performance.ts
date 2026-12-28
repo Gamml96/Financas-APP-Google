@@ -5,8 +5,8 @@
  * devolve séries diárias prontas para o gráfico. O cálculo roda no cliente
  * (que já carrega investimentos/operações do Firestore com a sessão do
  * usuário); o endpoint interno `api/history.ts` serve só séries públicas
- * (Yahoo/CVM), seguindo o padrão sem auth de `api/quotes.ts` — nenhum dado
- * de carteira passa por endpoint sem autenticação. Por ser interno e não
+ * (Yahoo/CVM) e exige a sessão do app (ID token + whitelist), para não
+ * amplificar cota — nenhum dado de carteira passa por ele. Por ser interno e não
  * fazer parte da API pública v1, não entra em `public/vidi-skill.md`.
  *
  * Método: TWR diário (chain-link). Retorno do dia =

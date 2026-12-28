@@ -21,17 +21,9 @@
  */
 
 import process from 'node:process';
-import {
-  X509Certificate,
-  createHash,
-  randomBytes,
-  scryptSync,
-  timingSafeEqual,
-  verify as verifySignature,
-} from 'node:crypto';
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { cert, getApps, initializeApp } from 'firebase-admin/app';
-import { Timestamp, getFirestore } from 'firebase-admin/firestore';
+import { Timestamp } from 'firebase-admin/firestore';
 import type {
   DocumentData,
   DocumentReference,
@@ -81,15 +73,16 @@ import {
   validateCategoryInput,
   type KnownCategory,
 } from './_lib/apiV11.js';
+import {
+  SessionAuthError,
+  getServerAdmin,
+  requireAllowedSession,
+} from './_lib/sessionAuth.js';
 
 export const config = { maxDuration: 45 };
 
 const TZ = 'America/Sao_Paulo';
-const DEFAULT_DB_ID = 'ai-studio-8f364394-09b6-4d90-aa4f-30e9ff874962';
-
 const API_VERSION = '1';
-// Mesmo admin hardcoded do app (App.tsx) e das firestore.rules.
-const ADMIN_EMAIL = 'gamml1996@gmail.com';
 const KEY_REGEX = /^vidi_([a-f0-9]{16})_([A-Za-z0-9_-]{43})$/;
 const MAX_KEYS_PER_USER = 10;
 const DEFAULT_RATE_LIMIT = 60;
@@ -226,135 +219,13 @@ function applyRateHeaders(res: VercelResponse, auth: AuthInfo): void {
 // Firestore
 // ---------------------------------------------------------------------------
 
-interface Admin {
-  db: Firestore;
-  projectId: string;
-}
-
-let cachedAdmin: Admin | null = null;
-
-function getAdmin(): Admin {
-  if (cachedAdmin) return cachedAdmin;
-
-  const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
-  if (!raw) throw new ApiError(500, 'server-misconfigured', 'Servidor sem credencial do Firebase.');
-
-  let serviceAccount: Record<string, unknown>;
-  try {
-    serviceAccount = JSON.parse(raw);
-  } catch {
-    throw new ApiError(500, 'server-misconfigured', 'Credencial do Firebase inválida.');
-  }
-
-  const projectId = String(serviceAccount.project_id || '');
-  if (!getApps().length) {
-    initializeApp({ credential: cert(serviceAccount as Parameters<typeof cert>[0]), projectId });
-  }
-
-  cachedAdmin = {
-    db: getFirestore(getApps()[0], process.env.FIRESTORE_DATABASE_ID || DEFAULT_DB_ID),
-    projectId,
-  };
-  return cachedAdmin;
-}
-
 function getDb(): Firestore {
-  return getAdmin().db;
-}
-
-// ---------------------------------------------------------------------------
-// Sessão do app: ID token do Firebase verificado com node:crypto
-// ---------------------------------------------------------------------------
-// `firebase-admin/auth` depende de `jwks-rsa`, que faz require() de um pacote
-// ESM e quebra no runtime da Vercel (ERR_REQUIRE_ESM). Verificamos o RS256
-// diretamente com os certificados públicos do Google, sem essa dependência.
-
-const GOOGLE_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
-const CLOCK_SKEW_SECONDS = 60;
-
-let certCache: { certs: Record<string, string>; expiresAt: number } | null = null;
-
-async function getGoogleCerts(): Promise<Record<string, string>> {
-  const now = Date.now();
-  if (certCache && certCache.expiresAt > now) return certCache.certs;
-
-  const response = await fetch(GOOGLE_CERTS_URL, { headers: { accept: 'application/json' } });
-  if (!response.ok) {
-    throw new ApiError(503, 'auth-unavailable', 'Não foi possível validar a sessão agora.');
-  }
-
-  const certs = (await response.json()) as Record<string, string>;
-  const maxAge = Number(/max-age=(\d+)/.exec(response.headers.get('cache-control') || '')?.[1] || 0);
-  certCache = { certs, expiresAt: now + (maxAge > 0 ? maxAge * 1000 : 30 * 60 * 1000) };
-  return certs;
-}
-
-function base64UrlToBuffer(value: string): Buffer {
-  return Buffer.from(value.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
-}
-
-async function verifyFirebaseIdToken(
-  token: string,
-  projectId: string
-): Promise<{ uid: string; email: string; emailVerified: boolean }> {
-  const invalid = () => new ApiError(401, 'invalid-token', 'Sessão inválida ou expirada.');
-
-  const parts = token.split('.');
-  if (parts.length !== 3) throw invalid();
-  const [headerPart, payloadPart, signaturePart] = parts;
-
-  let header: { alg?: string; kid?: string };
-  let payload: {
-    aud?: unknown;
-    iss?: unknown;
-    exp?: unknown;
-    iat?: unknown;
-    sub?: unknown;
-    email?: unknown;
-    email_verified?: unknown;
-  };
   try {
-    header = JSON.parse(base64UrlToBuffer(headerPart).toString('utf8'));
-    payload = JSON.parse(base64UrlToBuffer(payloadPart).toString('utf8'));
-  } catch {
-    throw invalid();
+    return getServerAdmin().db;
+  } catch (error) {
+    if (error instanceof SessionAuthError) throw new ApiError(error.status, error.code, error.message);
+    throw error;
   }
-
-  if (header.alg !== 'RS256' || !header.kid) throw invalid();
-  if (!projectId) {
-    throw new ApiError(500, 'server-misconfigured', 'Servidor sem project id do Firebase.');
-  }
-
-  const certs = await getGoogleCerts();
-  const certificate = certs[header.kid];
-  if (!certificate) throw invalid();
-
-  let valid = false;
-  try {
-    valid = verifySignature(
-      'RSA-SHA256',
-      Buffer.from(`${headerPart}.${payloadPart}`),
-      new X509Certificate(certificate).publicKey,
-      base64UrlToBuffer(signaturePart)
-    );
-  } catch {
-    throw invalid();
-  }
-  if (!valid) throw invalid();
-
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  if (payload.aud !== projectId) throw invalid();
-  if (payload.iss !== `https://securetoken.google.com/${projectId}`) throw invalid();
-  if (typeof payload.exp !== 'number' || payload.exp <= nowSeconds) throw invalid();
-  if (typeof payload.iat !== 'number' || payload.iat > nowSeconds + CLOCK_SKEW_SECONDS) throw invalid();
-  if (typeof payload.sub !== 'string' || payload.sub.length === 0) throw invalid();
-
-  return {
-    uid: payload.sub,
-    email: typeof payload.email === 'string' ? payload.email.toLowerCase() : '',
-    emailVerified: payload.email_verified === true,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -606,23 +477,10 @@ async function authenticate(req: VercelRequest, db: Firestore): Promise<AuthInfo
   }
 
   try {
-    const session = await verifyFirebaseIdToken(token, getAdmin().projectId);
-    // Whitelist também na API: sessão de conta Google fora de
-    // allowed_users não entra (nem para criar chave de API).
-    // Chaves vidi_ já emitidas não passam por aqui e seguem valendo.
-    if (session.email !== ADMIN_EMAIL) {
-      // Sem exigir email_verified: produção não exige nas regras e
-      // usuários atuais podem ter e-mail não verificado.
-      const allowed =
-        session.email.length > 0 &&
-        (await db.collection('allowed_users').doc(session.email).get()).exists;
-      if (!allowed) {
-        throw new ApiError(403, 'not-allowed', 'Esta conta não está autorizada a usar o Vidi.');
-      }
-    }
+    const session = await requireAllowedSession(`Bearer ${token}`);
     return { uid: session.uid, kind: 'session', scopes: [...ALL_SCOPES] };
   } catch (error) {
-    if (error instanceof ApiError) throw error;
+    if (error instanceof SessionAuthError) throw new ApiError(error.status, error.code, error.message);
     throw new ApiError(401, 'invalid-token', 'Sessão inválida ou expirada.');
   }
 }
