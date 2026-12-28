@@ -22,7 +22,6 @@ import {
   YAxis,
 } from 'recharts';
 import { cn } from '../utils/cn';
-import { assetDisplayName } from '../services/assetDisplayName';
 import {
   INVESTMENT_TYPE_INFO,
   INVESTMENT_TYPE_ORDER,
@@ -211,7 +210,7 @@ export default function PerformanceCard({
   const warnings = useMemo(() => {
     if (!data || !summary) return [];
     const list: string[] = [];
-    const nameOf = (id: string) => { const a = assets.find((x) => x.id === id); return a ? assetDisplayName(a).title : 'Ativo'; };
+    const nameOf = (id: string) => assets.find((a) => a.id === id)?.name || 'Ativo';
     for (const id of summary.portfolio.excludedAssetIds) {
       list.push(`${nameOf(id)} fora do gráfico: ${data.excludedReasons[id] || 'sem histórico'}.`);
     }
