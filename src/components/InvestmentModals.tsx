@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react';
+﻿import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import { X, Loader2, AlertCircle, Info, Calendar, Search, Check, SlidersHorizontal } from 'lucide-react';
 import { cn } from '../utils/cn';
@@ -35,8 +35,10 @@ import {
   type FixedIncomeRateType,
 } from '../services/fixedIncome';
 import {
+  fetchFundOfficialName,
   fetchLatestFundQuote,
   formatCnpj,
+  isPlaceholderFundName,
   isValidCnpj,
   normalizeCnpj,
   searchFundsByName,
@@ -160,6 +162,15 @@ export function InvestmentAssetModal({
   const [fundSearchLoading, setFundSearchLoading] = useState(false);
   const [fundSearchResults, setFundSearchResults] = useState<FundSearchResult[] | null>(null);
   const [fundSearchError, setFundSearchError] = useState<string | null>(null);
+  const [fundNameLoading, setFundNameLoading] = useState(false);
+  const [fundNameNotice, setFundNameNotice] = useState<string | null>(null);
+  // CNPJ ao qual o nome oficial atual pertence (evita nome de outro fundo).
+  const fundOfficialCnpjRef = useRef(
+    asset?.type === 'fund' && asset.fundCnpj && !isPlaceholderFundName(asset.name, asset.fundCnpj)
+      ? normalizeCnpj(asset.fundCnpj)
+      : ''
+  );
+  const fundNameRequestRef = useRef(0);
 
   // Renda fixa
   const initialFixedIncome = asset?.fixedIncome && isValidFixedIncomeConfig(asset.fixedIncome) ? asset.fixedIncome : null;
@@ -209,9 +220,49 @@ export function InvestmentAssetModal({
     }
   };
 
+  /**
+   * Busca o nome oficial na CVM pelo CNPJ e preenche o formulário (sem
+   * gravar nada: só salva quando o usuário salvar). Falha/não achado mantém
+   * o fallback "Fundo <CNPJ>" com aviso discreto, sem bloquear o cadastro.
+   * Apelido não é tocado.
+   */
+  const lookupFundName = async (rawCnpj: string): Promise<string | null> => {
+    const digits = normalizeCnpj(rawCnpj);
+    if (!isValidCnpj(digits)) return null;
+    if (fundOfficialCnpjRef.current === digits && fundOfficialName.trim()) {
+      return fundOfficialName.trim();
+    }
+    const request = ++fundNameRequestRef.current;
+    setFundNameLoading(true);
+    try {
+      const official = await fetchFundOfficialName(digits);
+      if (fundNameRequestRef.current !== request) return null;
+      if (official) {
+        fundOfficialCnpjRef.current = digits;
+        setFundOfficialName(official);
+        setFundNameNotice(null);
+        return official;
+      }
+      setFundNameNotice('Não encontrei o nome oficial desse CNPJ na CVM; o card fica como "Fundo <CNPJ>" por enquanto.');
+      return null;
+    } catch {
+      if (fundNameRequestRef.current === request) {
+        setFundNameNotice('Não foi possível consultar o nome do fundo na CVM agora; você pode salvar e tentar de novo ao editar.');
+      }
+      return null;
+    } finally {
+      if (fundNameRequestRef.current === request) setFundNameLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (asset?.type === 'fund' && asset.fundCnpj && isValidCnpj(asset.fundCnpj)) {
       void lookupFund(asset.fundCnpj, asset.fundSubclass || null);
+      // Legado "Fundo <CNPJ>": busca o oficial para preencher o Editar.
+      // Nada é gravado sem o usuário salvar.
+      if (isPlaceholderFundName(asset.name, asset.fundCnpj)) {
+        void lookupFundName(asset.fundCnpj);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -242,7 +293,9 @@ export function InvestmentAssetModal({
   const selectFundSearchResult = (result: FundSearchResult) => {
     const digits = normalizeCnpj(result.cnpj);
     setFundCnpj(formatCnpj(digits));
+    fundOfficialCnpjRef.current = digits;
     setFundOfficialName(result.name);
+    setFundNameNotice(null);
     setFundSubclass('');
     setFundQuote(null);
     setFundQuoteError(null);
@@ -394,9 +447,14 @@ export function InvestmentAssetModal({
 
     setSaving(true);
     try {
+      // Última chance de pegar o nome oficial antes de salvar pelo CNPJ.
+      let officialName = fundOfficialName.trim();
+      if (isFund && fundCnpjDigits && isPlaceholderFundName(officialName, fundCnpjDigits)) {
+        officialName = (await lookupFundName(fundCnpjDigits)) || officialName;
+      }
       const namePayload = buildAssetNamePayload(
         {
-          name: isFund ? fundOfficialName.trim() || `Fundo ${formatCnpj(fundCnpjDigits || '')}` : '',
+          name: isFund ? officialName || `Fundo ${formatCnpj(fundCnpjDigits || '')}` : '',
           type,
           ticker: info.hasTicker ? cleanTicker : undefined,
           notes: notes.trim() || undefined,
@@ -546,12 +604,17 @@ export function InvestmentAssetModal({
                     setFundCnpj(formatCnpj(digits));
                     setFundQuote(null);
                     setFundQuoteError(null);
+                    setFundNameNotice(null);
+                    if (digits !== fundOfficialCnpjRef.current) {
+                      fundOfficialCnpjRef.current = '';
+                      setFundOfficialName('');
+                    }
                     if (digits !== normalizeCnpj(asset?.fundCnpj || '')) setFundSubclass('');
                   }}
                   onBlur={() => {
                     if (fundLocked) return;
                     const digits = normalizeCnpj(fundCnpj);
-                    if (digits.length > 0 && !fundQuoteLoading) void lookupFund(digits, fundSubclass);
+                    if (digits.length > 0 && !fundQuoteLoading) { void lookupFund(digits, fundSubclass); void lookupFundName(digits); }
                   }}
                   placeholder="00.000.000/0000-00"
                   className={cn(inputClass, 'font-semibold tracking-wide')}
@@ -559,7 +622,7 @@ export function InvestmentAssetModal({
                 />
                 <button
                   type="button"
-                  onClick={() => void lookupFund(fundCnpj, fundSubclass)}
+                  onClick={() => { void lookupFund(fundCnpj, fundSubclass); void lookupFundName(fundCnpj); }}
                   disabled={fundLocked || fundQuoteLoading || !fundCnpj.trim()}
                   className={secondaryButtonClass}
                 >
@@ -570,6 +633,21 @@ export function InvestmentAssetModal({
               <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1.5">
                 É o CNPJ da classe (não o do fundo). Usado para buscar a cota oficial na CVM.
               </p>
+              {fundNameLoading && (
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-2 flex items-center gap-1.5">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" /> Buscando nome oficial na CVM...
+                </p>
+              )}
+              {!fundNameLoading && fundOfficialName.trim() && !isPlaceholderFundName(fundOfficialName, fundCnpj) && (
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-2">
+                  Nome oficial na CVM: <strong>{fundOfficialName.trim()}</strong>
+                </p>
+              )}
+              {fundNameNotice && !fundNameLoading && (
+                <p className="mt-2 text-xs text-amber-700 dark:text-amber-300 flex items-start gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" /> {fundNameNotice}
+                </p>
+              )}
               {fundQuoteLoading && (
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-2 flex items-center gap-1.5">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" /> Consultando cota na CVM...

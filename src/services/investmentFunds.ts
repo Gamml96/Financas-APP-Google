@@ -362,3 +362,43 @@ export async function searchFundsByName(query: string): Promise<FundSearchResult
     })
     .filter((item: FundSearchResult) => item.cnpj.length === 14 && item.name.length > 0);
 }
+
+/**
+ * Nome provisório gravado quando o fundo foi cadastrado só pelo CNPJ, sem
+ * passar pela busca por nome: "Fundo 00.000.000/0000-00" (ou sem CNPJ).
+ * Serve para detectar o legado e buscar o nome oficial na CVM ao editar.
+ */
+export function isPlaceholderFundName(name: unknown, cnpjRaw?: unknown): boolean {
+  const clean = String(name ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean) return true;
+  const match = /^fundo(?:\s+([\d./-]+))?$/i.exec(clean);
+  if (!match) return false;
+  if (!match[1]) return true;
+  const nameDigits = normalizeCnpj(match[1]);
+  const cnpjDigits = normalizeCnpj(cnpjRaw);
+  // Sem CNPJ de referência, qualquer "Fundo <número>" é provisório; com
+  // referência, só é provisório se for o mesmo CNPJ.
+  return !cnpjDigits || nameDigits === cnpjDigits;
+}
+
+/** Escolhe o resultado da busca CVM com o CNPJ exato (nunca um parecido). */
+export function pickExactFundResult(
+  results: FundSearchResult[],
+  cnpjRaw: unknown
+): FundSearchResult | null {
+  const digits = normalizeCnpj(cnpjRaw);
+  if (digits.length !== 14) return null;
+  return results.find((r) => normalizeCnpj(r.cnpj) === digits && r.name.trim()) || null;
+}
+
+/**
+ * Nome oficial (Denominacao_Social) da classe na CVM a partir do CNPJ.
+ * Retorna null se a CVM não tiver a classe; lança em falha de rede/servidor
+ * para quem chama decidir o aviso. Não grava nada.
+ */
+export async function fetchFundOfficialName(cnpjRaw: unknown): Promise<string | null> {
+  const digits = normalizeCnpj(cnpjRaw);
+  if (!isValidCnpj(digits)) return null;
+  const results = await searchFundsByName(formatCnpj(digits));
+  return pickExactFundResult(results, digits)?.name.trim() || null;
+}
