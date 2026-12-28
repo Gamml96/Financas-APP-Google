@@ -3,13 +3,16 @@ import {
   buildPerformanceInputs,
   chunkFunds,
   downsample,
+  fixedIncomeDailyValues,
   fundMonthsCost,
   performanceRange,
+  performanceSignature,
   sliceBenchmark,
   summarizePerformance,
   type HistoryPayload,
   type PerformanceData,
 } from '../src/services/performanceData';
+import type { IndicesData } from '../src/services/fixedIncome';
 import { buildAssetPerformance } from '../api/_lib/performance';
 import type { Investment, InvestmentOperation } from '../src/services/investments';
 
@@ -201,5 +204,254 @@ describe('summarizePerformance', () => {
     expect(sampled.length).toBeLessThanOrEqual(101);
     expect(sampled[0]).toBe(0);
     expect(sampled[sampled.length - 1]).toBe(999);
+  });
+});
+
+describe('fixedIncomeDailyValues sem operação futura', () => {
+  const asset: Investment = {
+    id: 'fi1',
+    userId: 'u1',
+    name: 'CDB 100% CDI',
+    type: 'fixed_income',
+    fixedIncome: { rateType: 'post', indexer: 'cdi', postMode: 'percent', indexPercent: 100 },
+  };
+  // CDI de 1% ao dia nos dias úteis da janela, para conta conferível.
+  const indices: IndicesData = {
+    cdi: [
+      ['2026-01-06', 1],
+      ['2026-01-07', 1],
+      ['2026-01-08', 1],
+      ['2026-01-09', 1],
+    ],
+    selic: [],
+    ipca: [],
+  };
+  const at = (day: number) => new Date(2026, 0, day, 12);
+
+  it('compra posterior ao início da janela não vale antes da data', () => {
+    const values = fixedIncomeDailyValues(
+      asset,
+      [op({ investmentId: 'fi1', date: at(7), quantity: 0, unitPrice: 0, amount: 1000 })],
+      indices,
+      '2026-01-05',
+      '2026-01-09'
+    );
+    const byDay = new Map(values.map((v) => [v.date, v.value]));
+    expect(byDay.get('2026-01-05')).toBe(0);
+    expect(byDay.get('2026-01-06')).toBe(0);
+    expect(byDay.get('2026-01-07')).toBeCloseTo(1000, 6);
+    expect(byDay.get('2026-01-09')).toBeCloseTo(1000 * 1.01 * 1.01, 6);
+  });
+
+  it('segundo aporte só entra na data dele e resgate só sai na data dele', () => {
+    const values = fixedIncomeDailyValues(
+      asset,
+      [
+        op({ investmentId: 'fi1', date: at(5), quantity: 0, unitPrice: 0, amount: 1000 }),
+        op({ investmentId: 'fi1', date: at(7), quantity: 0, unitPrice: 0, amount: 500 }),
+        op({ investmentId: 'fi1', type: 'sell', date: at(8), quantity: 0, unitPrice: 0, amount: 300 }),
+      ],
+      indices,
+      '2026-01-05',
+      '2026-01-09'
+    );
+    const byDay = new Map(values.map((v) => [v.date, v.value]));
+    // 05: só o primeiro aporte; 06: rende 1%; 07: +500 sem render ainda;
+    // 08: tudo rende 1% e o resgate sai; 09: rende 1% sobre o restante.
+    expect(byDay.get('2026-01-05')).toBeCloseTo(1000, 6);
+    expect(byDay.get('2026-01-06')).toBeCloseTo(1010, 6);
+    expect(byDay.get('2026-01-07')).toBeCloseTo(1000 * 1.01 * 1.01 + 500, 6);
+    const day8 = 1000 * 1.01 ** 3 + 500 * 1.01 - 300;
+    expect(byDay.get('2026-01-08')).toBeCloseTo(day8, 6);
+    expect(byDay.get('2026-01-09')).toBeCloseTo(day8 * 1.01, 6);
+  });
+
+  it('âncora futura não vale antes da data dela', () => {
+    const values = fixedIncomeDailyValues(
+      asset,
+      [
+        op({ investmentId: 'fi1', date: at(5), quantity: 0, unitPrice: 0, amount: 1000 }),
+        op({
+          investmentId: 'fi1',
+          type: 'adjust',
+          adjustMode: 'initial',
+          date: at(8),
+          quantity: 0,
+          unitPrice: 0,
+          amount: 2000,
+        }),
+      ],
+      indices,
+      '2026-01-05',
+      '2026-01-09'
+    );
+    const byDay = new Map(values.map((v) => [v.date, v.value]));
+    expect(byDay.get('2026-01-07')).toBeCloseTo(1000 * 1.01 * 1.01, 6);
+    expect(byDay.get('2026-01-08')).toBeCloseTo(2000, 6);
+    expect(byDay.get('2026-01-09')).toBeCloseTo(2020, 6);
+  });
+});
+
+describe('performanceSignature cobre edição', () => {
+  const asset: Investment = {
+    id: 'a1',
+    userId: 'u1',
+    name: 'CDB',
+    type: 'fixed_income',
+    fundSubclass: 'sub-a',
+    fixedIncome: { rateType: 'post', indexer: 'cdi', postMode: 'percent', indexPercent: 100 },
+  };
+  const base = performanceSignature([asset], [op({})], '2026-12-28');
+
+  it('muda ao editar quantidade, preço, data, tipo e modo de ajuste', () => {
+    expect(performanceSignature([asset], [op({ quantity: 11 })], '2026-12-28')).not.toBe(base);
+    expect(performanceSignature([asset], [op({ unitPrice: 101 })], '2026-12-28')).not.toBe(base);
+    expect(
+      performanceSignature([asset], [op({ date: new Date(2026, 0, 6, 12) })], '2026-12-28')
+    ).not.toBe(base);
+    expect(performanceSignature([asset], [op({ type: 'sell' })], '2026-12-28')).not.toBe(base);
+    const adjust = op({ type: 'adjust', adjustMode: 'reconcile' });
+    const adjustInitial = op({ type: 'adjust', adjustMode: 'initial' });
+    expect(performanceSignature([asset], [adjust], '2026-12-28')).not.toBe(
+      performanceSignature([asset], [adjustInitial], '2026-12-28')
+    );
+  });
+
+  it('muda ao editar subclasse e config de renda fixa; igual sem edição', () => {
+    expect(
+      performanceSignature([{ ...asset, fundSubclass: 'sub-b' }], [op({})], '2026-12-28')
+    ).not.toBe(base);
+    expect(
+      performanceSignature(
+        [{ ...asset, fixedIncome: { ...asset.fixedIncome!, indexPercent: 110 } }],
+        [op({})],
+        '2026-12-28'
+      )
+    ).not.toBe(base);
+    expect(performanceSignature([asset], [op({})], '2026-12-28')).toBe(base);
+  });
+});
+
+describe('benchmark alinhado ao primeiro dia com posição', () => {
+  it('classe comprada há 1 mês em 6M compara CDI/Ibov só desde a compra', () => {
+    // Ação comprada em 2026-11-28; janela de 6M começa em 2026-06-28.
+    const asset = buildAssetPerformance(
+      {
+        id: 'a1',
+        type: 'stock',
+        operations: [
+          { type: 'buy', date: '2026-11-28', quantity: 10, amount: 1000, unitPrice: 100 },
+        ],
+        prices: [
+          { date: '2026-06-28', price: 50 },
+          { date: '2026-11-28', price: 100 },
+          { date: '2026-12-28', price: 110 },
+        ],
+      },
+      '2026-06-28',
+      '2026-12-28'
+    );
+    const daily = (from: string, to: string, start: number, end: number) => {
+      const points: Array<{ date: string; index: number }> = [];
+      const startMs = Date.UTC(2026, 5, 28);
+      const totalDays = Math.round((Date.UTC(2026, 11, 28) - startMs) / 86400000);
+      for (let i = 0; i <= totalDays; i++) {
+        const dt = new Date(startMs + i * 86400000);
+        const iso = dt.toISOString().slice(0, 10);
+        if (iso < from || iso > to) continue;
+        points.push({ date: iso, index: start + ((end - start) * i) / totalDays });
+      }
+      return points;
+    };
+    const data: PerformanceData = {
+      from: '2026-06-28',
+      to: '2026-12-28',
+      assets: [asset],
+      excludedReasons: {},
+      hasUnadjusted: false,
+      // CDI sobe 12% em 6M (100 -> 112 linear); desde a compra, ~2%.
+      cdi: daily('2026-06-28', '2026-12-28', 100, 112),
+      ibov: daily('2026-06-28', '2026-12-28', 100, 130),
+      fetchedAt: '2026-12-28T12:00:00Z',
+    };
+    const summary = summarizePerformance(data, '6M', 'stock');
+    expect(summary.returnPct).toBeCloseTo(10, 4);
+    expect(summary.cdi[0].date).toBe('2026-11-28');
+    expect(summary.cdiPct).not.toBeNull();
+    expect(summary.cdiPct!).toBeLessThan(3);
+    expect(summary.ibov[0].date).toBe('2026-11-28');
+    expect(summary.ibovPct!).toBeLessThan(8);
+  });
+});
+
+describe('fundo com subclasses', () => {
+  const cnpj = '11222333000181';
+  const history: HistoryPayload = {
+    series: {},
+    funds: {
+      [cnpj]: [
+        ['2026-01-05', 10, 'sub-a'],
+        ['2026-01-06', 11, 'sub-a'],
+        ['2026-01-05', 20, 'sub-b'],
+        ['2026-01-06', 18, 'sub-b'],
+      ],
+    },
+    errors: [],
+  };
+
+  it('sem subclasse escolhida e duas na série: exclui com aviso, sem misturar', () => {
+    const asset: Investment = { id: 'a1', userId: 'u1', name: 'Fundo', type: 'fund', fundCnpj: cnpj };
+    const built = buildPerformanceInputs(
+      [asset],
+      new Map([['a1', [op({ quantity: 100, unitPrice: 10, amount: 1000 })]]]),
+      history,
+      null,
+      '2026-01-05',
+      '2026-01-06'
+    );
+    expect(built.inputs[0].prices).toBeUndefined();
+    expect(built.excludedReasons.a1).toContain('subclasse');
+    const series = buildAssetPerformance(built.inputs[0], '2026-01-05', '2026-01-06');
+    expect(series.excluded).toBe(true);
+  });
+
+  it('com subclasse escolhida usa só os pontos dela', () => {
+    const asset: Investment = {
+      id: 'a1',
+      userId: 'u1',
+      name: 'Fundo',
+      type: 'fund',
+      fundCnpj: cnpj,
+      fundSubclass: 'sub-b',
+    };
+    const built = buildPerformanceInputs(
+      [asset],
+      new Map([['a1', [op({ quantity: 50, unitPrice: 20, amount: 1000 })]]]),
+      history,
+      null,
+      '2026-01-05',
+      '2026-01-06'
+    );
+    expect(built.excludedReasons.a1).toBeUndefined();
+    expect(built.inputs[0].prices).toEqual([
+      { date: '2026-01-05', price: 20 },
+      { date: '2026-01-06', price: 18 },
+    ]);
+  });
+
+  it('fundo só em R$ com subclasses entra pelo investido, sem exclusão', () => {
+    const asset: Investment = { id: 'a1', userId: 'u1', name: 'Fundo', type: 'fund', fundCnpj: cnpj };
+    const built = buildPerformanceInputs(
+      [asset],
+      new Map([['a1', [op({ quantity: 0, unitPrice: 0, amount: 5000 })]]]),
+      history,
+      null,
+      '2026-01-05',
+      '2026-01-06'
+    );
+    expect(built.excludedReasons.a1).toBeUndefined();
+    const series = buildAssetPerformance(built.inputs[0], '2026-01-05', '2026-01-06');
+    expect(series.amountOnly).toBe(true);
+    expect(series.daily[1].value).toBe(5000);
   });
 });

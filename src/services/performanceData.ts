@@ -188,11 +188,20 @@ export function fixedIncomeDailyValues(
   const opDays = new Set(
     operations.map((op) => toIsoDate(op.date)).filter((iso) => iso >= from && iso <= to)
   );
+  // estimateFixedIncome soma TODAS as operações que recebe, prendendo as
+  // futuras ao dia estimado com fator 1 — sem filtrar, um aporte de amanhã
+  // já valia hoje na curva. Só entram operações até o dia (inclui âncora
+  // futura, que também não pode valer antes da data dela).
+  const datedOps = operations
+    .map((op) => ({ op, iso: toIsoDate(op.date) }))
+    .filter((entry) => entry.iso)
+    .sort((a, b) => (a.iso < b.iso ? -1 : a.iso > b.iso ? 1 : 0));
   const values: ValuePoint[] = [];
   for (let i = 0; i < totalDays; i++) {
     const day = msToIso(isoToMs(from) + i * DAY_MS);
     if (i % step !== 0 && day !== to && !opDays.has(day)) continue;
-    const estimate = estimateFixedIncome(asset, operations, indices, day);
+    const opsUntilDay = datedOps.filter((entry) => entry.iso <= day).map((entry) => entry.op);
+    const estimate = estimateFixedIncome(asset, opsUntilDay, indices, day);
     if (estimate && Number.isFinite(estimate.value)) {
       values.push({ date: day, value: Math.max(0, estimate.value) });
     }
@@ -250,22 +259,44 @@ export function buildPerformanceInputs(
       const cnpj = normalizeCnpj(asset.fundCnpj);
       const subclass = (asset.fundSubclass || '').trim() || null;
       const entries = isValidCnpj(cnpj) ? history.funds[cnpj] || [] : [];
-      const own = entries.filter(([, , sub]) => !subclass || sub === subclass || sub === null);
-      // Com subclasse escolhida, só os pontos dela (null = série única).
-      const chosen = subclass ? own.filter(([, , sub]) => sub === subclass || sub === null) : own;
-      if (chosen.length > 0) {
-        input.prices = chosen.map(([date, quota]) => ({ date, price: Number(quota) }));
-      } else if (!isValidCnpj(cnpj)) {
-        // Sem CNPJ: fundo só em R$ entra pelo investido (amountOnly no motor);
-        // fundo por cotas sem CNPJ não tem como acompanhar a cota.
-        const quotaOps = operations.filter(
-          (op) => op.type !== 'adjust' && op.quantity > 0 && (op.unitPrice || 0) > 0
-        );
-        if (quotaOps.length > 0 && quotaOps.length === operations.filter((op) => op.type !== 'adjust').length) {
-          excludedReasons[asset.id] = 'sem CNPJ para buscar a cota na CVM';
+      // Fundo por cotas precisa da série da subclasse certa; fundo só em R$
+      // entra pelo investido (amountOnly no motor) e não depende de cota.
+      const nonAdjust = operations.filter((op) => op.type !== 'adjust');
+      const quotaOps = nonAdjust.filter(
+        (op) => op.quantity > 0 && (op.unitPrice || 0) > 0
+      );
+      const needsQuota = quotaOps.length > 0 && quotaOps.length === nonAdjust.length;
+      const distinctSubclasses = Array.from(
+        new Set(entries.map(([, , sub]) => sub).filter((sub): sub is string => Boolean(sub)))
+      );
+      if (!subclass && distinctSubclasses.length > 1) {
+        // Misturar subclasses do mesmo CNPJ inventa uma cota que não existe.
+        // Espelha a tela de cota: sem subclasse escolhida, fica fora com aviso.
+        if (needsQuota) {
+          excludedReasons[asset.id] =
+            'fundo com mais de uma subclasse de cotas; selecione a subclasse em Editar';
         }
       } else {
-        excludedReasons[asset.id] = 'sem cota histórica na CVM';
+        // Subclasse escolhida: só os pontos dela (null = série única, quando
+        // não há ponto da subclasse). Sem escolha e uma única subclasse na
+        // série: usa só ela, sem misturar pontos null de outra série.
+        const effectiveSub = subclass || distinctSubclasses[0] || null;
+        const chosen = effectiveSub
+          ? entries.filter(([, , sub]) => sub === effectiveSub)
+          : entries.filter(([, , sub]) => sub === null);
+        const fallback =
+          chosen.length === 0 && subclass
+            ? entries.filter(([, , sub]) => sub === null)
+            : chosen;
+        if (fallback.length > 0) {
+          input.prices = fallback.map(([date, quota]) => ({ date, price: Number(quota) }));
+        } else if (!isValidCnpj(cnpj)) {
+          if (needsQuota) {
+            excludedReasons[asset.id] = 'sem CNPJ para buscar a cota na CVM';
+          }
+        } else if (needsQuota) {
+          excludedReasons[asset.id] = 'sem cota histórica na CVM';
+        }
       }
     } else if (asset.type === 'fixed_income') {
       if (!isValidFixedIncomeConfig(asset.fixedIncome)) {
@@ -290,23 +321,48 @@ export function buildPerformanceInputs(
 // recorte local, sem nova busca. Nova operação/ativo muda a assinatura.
 const dataCache = new Map<string, PerformanceData>();
 
+/**
+ * Assinatura única dos dados que alimentam a curva, usada pelo cache em
+ * memória e pelo hook da tela. Cobre tudo que muda o resultado: tipo,
+ * ticker, CNPJ, subclasse e config de renda fixa do ativo; tipo, data,
+ * quantidade, preço, valor e modo de ajuste de cada operação. Editar
+ * qualquer um desses campos muda a assinatura e força recálculo — antes,
+ * editar quantidade/preço servia a curva velha do cache.
+ */
+export function performanceSignature(
+  assets: Investment[],
+  operations: InvestmentOperation[],
+  to: string
+): string {
+  const num = (value: unknown) => String(Number(value) || 0);
+  const assetPart = assets
+    .map((a) => {
+      const fi = a.fixedIncome;
+      const fiPart = fi
+        ? [fi.rateType, fi.indexer || '', fi.postMode || '', num(fi.rate), num(fi.indexPercent), num(fi.base)].join(',')
+        : '';
+      return `${a.id}:${a.type}:${a.ticker || ''}:${a.fundCnpj || ''}:${a.fundSubclass || ''}:${fiPart}`;
+    })
+    .sort()
+    .join('|');
+  const opsPart = operations
+    .map(
+      (op) =>
+        `${op.investmentId}:${op.type}:${toIsoDate(op.date)}:${num(op.quantity)}:${num(op.unitPrice)}:${num(op.amount)}:${
+          op.type === 'adjust' ? adjustModeOf(op) : ''
+        }`
+    )
+    .sort()
+    .join('|');
+  return `${to}#${assetPart}#${opsPart}`;
+}
+
 export function performanceCacheKey(
   assets: Investment[],
   operations: InvestmentOperation[],
   to: string
 ): string {
-  const assetPart = assets
-    .map((a) => `${a.id}:${a.type}:${a.ticker || ''}:${a.fundCnpj || ''}:${a.fundSubclass || ''}`)
-    .sort()
-    .join('|');
-  let lastOp = '';
-  let amountSum = 0;
-  for (const op of operations) {
-    const iso = toIsoDate(op.date);
-    if (iso > lastOp) lastOp = iso;
-    amountSum += Math.abs(Number(op.amount) || 0);
-  }
-  return `${to}#${assetPart}#${operations.length}#${lastOp}#${Math.round(amountSum * 100)}`;
+  return performanceSignature(assets, operations, to);
 }
 
 export async function loadPerformanceData(
@@ -404,13 +460,21 @@ export interface PerformanceSummary {
   gainInPeriod: number;
 }
 
-/** Rebaseia uma série base-100 para o início do período. */
+/**
+ * Rebaseia uma série base-100 para o início do período. `alignFrom` prende
+ * o início ao primeiro dia com posição da série filtrada: classe comprada
+ * há 1 mês num recorte de 6M compara CDI/Ibovespa só desde a compra, não
+ * desde 6 meses atrás quando ela nem existia na carteira.
+ */
 export function sliceBenchmark(
   points: BenchmarkPoint[],
-  period: PerformancePeriod
+  period: PerformancePeriod,
+  alignFrom?: string | null
 ): BenchmarkPoint[] {
   if (points.length === 0) return [];
-  const start = periodStart(period, points[points.length - 1].date);
+  const periodFrom = periodStart(period, points[points.length - 1].date);
+  const start =
+    alignFrom && (!periodFrom || alignFrom > periodFrom) ? alignFrom : periodFrom;
   const sliced = start ? points.filter((point) => point.date >= start) : points;
   if (sliced.length === 0) return [];
   const base = sliced[0].index;
@@ -431,8 +495,9 @@ export function summarizePerformance(
     classFilter === 'all' ? null : classFilter
   );
   const sliced = slicePeriod(portfolio.daily, period);
-  const cdi = sliceBenchmark(data.cdi, period);
-  const ibov = sliceBenchmark(data.ibov, period);
+  const firstPositionDay = sliced.find((point) => point.value > 0)?.date || null;
+  const cdi = sliceBenchmark(data.cdi, period, firstPositionDay);
+  const ibov = sliceBenchmark(data.ibov, period, firstPositionDay);
   const returnPct = sliced.length > 0 ? sliced[sliced.length - 1].index - 100 : 0;
   const cdiPct = cdi.length > 0 ? cdi[cdi.length - 1].index - 100 : null;
   const ibovPct = ibov.length > 0 ? ibov[ibov.length - 1].index - 100 : null;

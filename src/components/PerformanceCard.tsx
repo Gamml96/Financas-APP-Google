@@ -33,6 +33,7 @@ import {
 import {
   downsample,
   loadPerformanceData,
+  performanceSignature,
   summarizePerformance,
   type PerformanceClassFilter,
   type PerformanceData,
@@ -76,17 +77,11 @@ export function usePerformanceData(
     error: null,
   });
 
+  // Mesma assinatura do cache em performanceData: editar quantidade, preço,
+  // data, modo de ajuste, subclasse ou config de renda fixa recalcula.
   const signature = useMemo(() => {
     const ops = assets.flatMap((asset) => operationsByAsset.get(asset.id) || []);
-    const opsPart = ops
-      .map((op) => `${op.investmentId}:${op.type}:${toIsoDate(op.date)}:${op.amount}:${op.quantity}`)
-      .sort()
-      .join('|');
-    const assetsPart = assets
-      .map((a) => `${a.id}:${a.type}:${a.ticker || ''}:${a.fundCnpj || ''}`)
-      .sort()
-      .join('|');
-    return `${assetsPart}#${opsPart}`;
+    return performanceSignature(assets, ops, toIsoDate(new Date()));
   }, [assets, operationsByAsset]);
 
   useEffect(() => {
