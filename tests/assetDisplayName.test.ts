@@ -3,7 +3,9 @@ import {
   assetDisplayLabel,
   assetDisplayName,
   automaticAssetName,
+  buildAssetNamePayload,
   effectiveNickname,
+  initialNicknameInput,
 } from '../src/services/assetDisplayName';
 import type { Investment } from '../src/services/investments';
 
@@ -87,5 +89,90 @@ describe('nome automático do ativo', () => {
     expect(assetDisplayLabel(asset({ name: 'PETR4', ticker: 'PETR4', nickname: 'Petro' }))).toBe(
       'Petro (PETR4)'
     );
+  });
+});
+
+describe('fiação do Editar: legado sem apagar nome', () => {
+  it('legado com nome diferente: campo abre com o apelido e salvar sem tocar preserva', () => {
+    const legacy = asset({ name: 'Petrobras PN', ticker: 'PETR4' });
+    const input = initialNicknameInput(legacy);
+    expect(input).toBe('Petrobras PN');
+
+    const payload = buildAssetNamePayload(
+      { name: '', type: 'stock', ticker: 'PETR4' },
+      input
+    );
+    expect(payload).toEqual({ name: 'PETR4', nickname: 'Petrobras PN' });
+
+    // Como fica gravado: título continua o que o usuário escreveu.
+    const saved = asset({ name: payload.name, ticker: 'PETR4', nickname: payload.nickname });
+    expect(assetDisplayName(saved).title).toBe('Petrobras PN');
+    expect(assetDisplayName(saved).subtitle).toBe('PETR4');
+  });
+
+  it('limpar o apelido grava null e volta ao nome automático', () => {
+    const legacy = asset({ name: 'Petrobras PN', ticker: 'PETR4' });
+    expect(initialNicknameInput(legacy)).toBe('Petrobras PN');
+
+    for (const cleared of ['', '   ']) {
+      const payload = buildAssetNamePayload(
+        { name: '', type: 'stock', ticker: 'PETR4' },
+        cleared
+      );
+      expect(payload).toEqual({ name: 'PETR4', nickname: null });
+      const saved = asset({ name: payload.name, ticker: 'PETR4', nickname: payload.nickname });
+      expect(assetDisplayName(saved).title).toBe('PETR4');
+      // Reabrir o Editar não ressuscita o nome legado.
+      expect(initialNicknameInput(saved)).toBe('');
+    }
+  });
+
+  it('trocar o ticker no Editar preserva o apelido legado', () => {
+    const legacy = asset({ name: 'Petrobras PN', ticker: 'PETR4' });
+    const payload = buildAssetNamePayload(
+      { name: '', type: 'stock', ticker: 'VALE3' },
+      initialNicknameInput(legacy)
+    );
+    expect(payload).toEqual({ name: 'VALE3', nickname: 'Petrobras PN' });
+  });
+
+  it('apelido digitado é gravado com trim', () => {
+    const payload = buildAssetNamePayload(
+      { name: '', type: 'stock', ticker: 'PETR4' },
+      '  Petro da reserva  '
+    );
+    expect(payload).toEqual({ name: 'PETR4', nickname: 'Petro da reserva' });
+  });
+
+  it('fundo legado: nome oficial não vira apelido e editar sem tocar preserva o oficial', () => {
+    const fund = asset({
+      name: 'XP MALLS FUNDO DE INVESTIMENTO',
+      type: 'fund',
+      fundCnpj: '12345678000190',
+    });
+    const input = initialNicknameInput(fund);
+    expect(input).toBe('');
+
+    const payload = buildAssetNamePayload(
+      { name: fund.name, type: 'fund' },
+      input
+    );
+    expect(payload).toEqual({ name: 'XP MALLS FUNDO DE INVESTIMENTO', nickname: null });
+
+    const saved = asset({ name: payload.name, type: 'fund', nickname: payload.nickname });
+    expect(assetDisplayName(saved).title).toBe('XP MALLS FUNDO DE INVESTIMENTO');
+  });
+
+  it('renda fixa legada: salvar sem tocar mantém apelido e nome automático do produto', () => {
+    const legacy = asset({
+      name: 'CDB Banco Inter',
+      type: 'fixed_income',
+      fixedIncome: { rateType: 'post', indexer: 'cdi', postMode: 'percent', indexPercent: 110, base: 252 },
+    });
+    const payload = buildAssetNamePayload(
+      { name: '', type: 'fixed_income', fixedIncome: legacy.fixedIncome },
+      initialNicknameInput(legacy)
+    );
+    expect(payload).toEqual({ name: 'Renda Fixa · 110% do CDI', nickname: 'CDB Banco Inter' });
   });
 });

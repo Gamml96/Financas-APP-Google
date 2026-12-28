@@ -19,7 +19,11 @@ import {
   todayIsoDate,
 } from '../services/investments';
 import { normalizeTicker } from '../services/investmentQuotes';
-import { assetDisplayName, automaticAssetName, effectiveNickname } from '../services/assetDisplayName';
+import {
+  assetDisplayName,
+  buildAssetNamePayload,
+  initialNicknameInput,
+} from '../services/assetDisplayName';
 import {
   fixedIncomeDescription,
   isValidFixedIncomeConfig,
@@ -92,7 +96,7 @@ function ModalShell({
 
 export interface AssetFormPayload {
   name: string;
-  nickname?: string;
+  nickname?: string | null;
   type: InvestmentType;
   ticker?: string;
   manualValue?: number;
@@ -131,7 +135,7 @@ export function InvestmentAssetModal({
   const [type, setType] = useState<InvestmentType>(asset?.type || 'stock');
   // Nome é automático (ticker/produto/oficial CVM); apelido opcional só no Editar.
   const [fundOfficialName, setFundOfficialName] = useState(asset?.type === 'fund' ? asset.name || '' : '');
-  const [nickname, setNickname] = useState(asset ? effectiveNickname(asset) || '' : '');
+  const [nickname, setNickname] = useState(asset ? initialNicknameInput(asset) : '');
   const [ticker, setTicker] = useState(asset?.ticker || '');
   const [manualValue, setManualValue] = useState(
     asset?.manualValue !== undefined && asset?.manualValue !== null
@@ -390,17 +394,20 @@ export function InvestmentAssetModal({
 
     setSaving(true);
     try {
-      const automaticName = automaticAssetName({
-        name: isFund ? fundOfficialName.trim() || `Fundo ${formatCnpj(fundCnpjDigits || '')}` : '',
-        type,
-        ticker: info.hasTicker ? cleanTicker : undefined,
-        notes: notes.trim() || undefined,
-        fixedIncome: isFixedIncome ? fixedIncomeConfig : undefined,
-      });
+      const namePayload = buildAssetNamePayload(
+        {
+          name: isFund ? fundOfficialName.trim() || `Fundo ${formatCnpj(fundCnpjDigits || '')}` : '',
+          type,
+          ticker: info.hasTicker ? cleanTicker : undefined,
+          notes: notes.trim() || undefined,
+          fixedIncome: isFixedIncome ? fixedIncomeConfig : undefined,
+        },
+        nickname
+      );
       await onSubmit(
         {
-          name: automaticName,
-          nickname: isEditing ? nickname.trim() : undefined,
+          name: namePayload.name,
+          nickname: isEditing ? namePayload.nickname : undefined,
           type,
           ticker: info.hasTicker ? cleanTicker : undefined,
           manualValue: info.usesQuotes ? undefined : manualValueNumber,

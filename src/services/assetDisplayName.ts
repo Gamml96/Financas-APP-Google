@@ -92,6 +92,33 @@ export function assetDisplayName(asset: AssetLike, officialName?: string | null)
   return { title: automatic, subtitle, automatic, nickname: null };
 }
 
+/**
+ * Valor inicial do campo Apelido no Editar: apelido efetivo (inclui o
+ * legado derivado de `name`), para editar sem tocar não apagar nada.
+ */
+export function initialNicknameInput(asset: AssetLike): string {
+  return effectiveNickname(asset) || '';
+}
+
+export interface AssetNamePayload {
+  /** Nome automático gravado em `name` */
+  name: string;
+  /** Apelido com trim; vazio vira null (decisão explícita de limpar) */
+  nickname: string | null;
+}
+
+/**
+ * Monta name + nickname do payload de edição a partir do estado do
+ * formulário. `asset` traz type/ticker/notes/fixedIncome do formulário e,
+ * para fundo, o nome oficial CVM em `name`.
+ */
+export function buildAssetNamePayload(asset: AssetLike, nicknameInput: string): AssetNamePayload {
+  return {
+    name: automaticAssetName(asset),
+    nickname: clean(nicknameInput) || null,
+  };
+}
+
 /** Texto único para ordenação/busca/exclusão: título + subtítulo. */
 export function assetDisplayLabel(asset: AssetLike, officialName?: string | null): string {
   const display = assetDisplayName(asset, officialName);

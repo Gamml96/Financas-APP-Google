@@ -71,6 +71,7 @@ import {
   validateAccountInput,
   validateCategory,
   validateCategoryInput,
+  validateNicknameInput,
   type KnownCategory,
 } from './_lib/apiV11.js';
 import {
@@ -2956,8 +2957,11 @@ async function handleCreateInvestment(
 
   try {
     const name = readString(body, 'name', { min: 1, max: 120, required: true });
-    const nicknameRaw = readString(body, 'nickname', { max: 60, fallback: '' });
-    const nickname = nicknameRaw.trim() ? nicknameRaw.trim() : null;
+    const nicknameParsed = validateNicknameInput(body, false);
+    if (nicknameParsed.ok === false) {
+      throw new ApiError(400, 'invalid-request', nicknameParsed.message);
+    }
+    const nickname = nicknameParsed.value.value;
     if (!hasOwnField(body, 'type')) {
       throw new ApiError(400, 'invalid-request', 'O campo "type" é obrigatório.');
     }
@@ -3119,9 +3123,12 @@ async function handleUpdateInvestment(
   if (hasOwnField(body, 'name')) {
     updates.name = readString(body, 'name', { min: 1, max: 120, required: true });
   }
-  if (hasOwnField(body, 'nickname')) {
-    const nicknameRaw = body.nickname === null ? '' : readString(body, 'nickname', { max: 60, fallback: '' });
-    updates.nickname = nicknameRaw.trim() ? nicknameRaw.trim() : null;
+  const nicknameParsed = validateNicknameInput(body, true);
+  if (nicknameParsed.ok === false) {
+    throw new ApiError(400, 'invalid-request', nicknameParsed.message);
+  }
+  if (nicknameParsed.value.provided) {
+    updates.nickname = nicknameParsed.value.value;
   }
 
   let nextType = current.type;
