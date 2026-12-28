@@ -17,6 +17,17 @@ import {
   normalizeCnpjDigits,
   type FundQuoteResult,
 } from './cvmFunds.js';
+import {
+  fetchTesouroQuotes,
+  isValidContractedRate,
+  isValidTesouroBondRef,
+  tesouroBondKey,
+  type TesouroBondQuote,
+  type TesouroBondRef,
+} from './tesouro.js';
+
+export type { TesouroBondQuote, TesouroBondRef };
+export { isValidTesouroBondRef };
 
 // ---------------------------------------------------------------------------
 // Tipos e utilitários
@@ -62,6 +73,7 @@ export interface Investment {
   fundCnpj?: string | null;
   fundSubclass?: string | null;
   fixedIncome?: FixedIncomeConfig | null;
+  tesouro?: TesouroBondRef | null;
   notes?: string | null;
   externalId?: string | null;
   createdAt?: unknown;
@@ -78,6 +90,8 @@ export interface InvestmentOperation {
   unitPrice: number;
   amount: number;
   quotaDate?: string | null;
+  /** Tesouro: taxa contratada da compra em % a.a. (Selic: ágio/deságio) */
+  contractedRate?: number | null;
   externalId?: string | null;
   /** Ajuste: 'reconcile' (conferência) ou 'initial' (posição inicial). Só em type='adjust' */
   adjustMode?: InvestmentAdjustMode | null;
@@ -592,6 +606,27 @@ export interface PositionAnchor {
   mode: InvestmentAdjustMode;
 }
 
+/** Lote de compra do Tesouro com taxa contratada (restante após resgates). */
+export interface TesouroLot {
+  date: string;
+  quantity: number;
+  amount: number;
+  contractedRate: number;
+}
+
+export interface TesouroCurve {
+  /** Taxa contratada média ponderada pela quantidade restante (% a.a.) */
+  contractedRate: number;
+  /** Taxa de compra atual do título (% a.a.), quando há catálogo */
+  currentRate: number | null;
+  /** Valor na curva: cada lote corrigido pela sua taxa contratada */
+  curveValue: number;
+  marketValue: number | null;
+  /** Marcação a mercado: mercado − curva (R$) */
+  markToMarketDiff: number | null;
+  markToMarketDiffPct: number | null;
+}
+
 export interface InvestmentPosition {
   quantity: number;
   averagePrice: number;
@@ -599,6 +634,8 @@ export interface InvestmentPosition {
   realizedGain: number;
   operations: InvestmentOperation[];
   fundQuotaMode?: boolean;
+  tesouroMode?: boolean;
+  tesouroLots?: TesouroLot[];
   /** Ajuste de posição mais recente que ainda vale (ignora ajustes de data futura) */
   anchor?: PositionAnchor | null;
 }
@@ -693,11 +730,20 @@ export function computePosition(
     nonAdjust.length > 0 &&
     nonAdjust.every((op) => Number(op.quantity) > 0 && Number(op.unitPrice) > 0);
 
-  if (asset.type === 'fund' && allOpsHaveQuotas) {
+  const tesouroMode = asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro);
+  if (tesouroMode || (asset.type === 'fund' && allOpsHaveQuotas)) {
     let quantity = 0;
     let totalCost = 0;
     let averageCost = 0;
     let realizedGain = 0;
+    // Lotes do Tesouro com taxa contratada: resgate baixa proporcionalmente
+    // de todos os lotes (sem FIFO), mantendo a curva coerente com a posição.
+    let tesouroLots: TesouroLot[] = [];
+    const scaleLots = (factor: number) => {
+      tesouroLots = tesouroLots
+        .map((lot) => ({ ...lot, quantity: lot.quantity * factor, amount: lot.amount * factor }))
+        .filter((lot) => lot.quantity > 1e-9);
+    };
 
     for (const op of sorted) {
       const opQuantity = Math.max(0, Number(op.quantity) || 0);
@@ -705,15 +751,47 @@ export function computePosition(
       const opUnitPrice = Math.max(0, Number(op.unitPrice) || 0);
 
       if (op.type === 'adjust') {
+        const quantityBefore = quantity;
         const state = { quantity, totalCost, averagePrice: averageCost };
         applyAdjust(state, op);
         quantity = state.quantity;
         totalCost = state.totalCost;
         averageCost = state.averagePrice;
+        if (tesouroMode) {
+          if (adjustModeOf(op) === 'initial') {
+            tesouroLots =
+              isValidContractedRate(op.contractedRate) && quantity > 0 && totalCost > 0
+                ? [
+                    {
+                      date: toIsoDateSP(op.date),
+                      quantity,
+                      amount: totalCost,
+                      contractedRate: op.contractedRate,
+                    },
+                  ]
+                : [];
+          } else if (quantityBefore > 0) {
+            scaleLots(quantity / quantityBefore);
+          } else if (
+            isValidContractedRate(op.contractedRate) &&
+            quantity > 0 &&
+            totalCost > 0
+          ) {
+            tesouroLots = [
+              {
+                date: toIsoDateSP(op.date),
+                quantity,
+                amount: totalCost,
+                contractedRate: op.contractedRate,
+              },
+            ];
+          }
+        }
         continue;
       }
 
       if (op.type === 'sell') {
+        const quantityBefore = quantity;
         const soldQuantity = Math.min(opQuantity, quantity);
         const proceeds = opQuantity > 0 ? amount * (soldQuantity / opQuantity) : 0;
         realizedGain += proceeds - soldQuantity * averageCost;
@@ -722,13 +800,24 @@ export function computePosition(
           quantity = 0;
           totalCost = 0;
           averageCost = 0;
+          tesouroLots = [];
         } else {
           totalCost = quantity * averageCost;
+          if (tesouroMode && quantityBefore > 0) scaleLots(quantity / quantityBefore);
         }
       } else {
-        totalCost += amount > 0 ? amount : opQuantity * opUnitPrice;
+        const cost = amount > 0 ? amount : opQuantity * opUnitPrice;
+        totalCost += cost;
         quantity += opQuantity;
         averageCost = quantity > 0 ? totalCost / quantity : 0;
+        if (tesouroMode && isValidContractedRate(op.contractedRate) && opQuantity > 0 && cost > 0) {
+          tesouroLots.push({
+            date: toIsoDateSP(op.date),
+            quantity: opQuantity,
+            amount: cost,
+            contractedRate: op.contractedRate,
+          });
+        }
       }
     }
 
@@ -738,7 +827,9 @@ export function computePosition(
       invested: totalCost,
       realizedGain,
       operations: sorted,
-      fundQuotaMode: true,
+      fundQuotaMode: !tesouroMode,
+      tesouroMode,
+      tesouroLots: tesouroMode ? tesouroLots : undefined,
       anchor: findLatestAnchor(sorted)?.anchor ?? null,
     };
   }
@@ -829,7 +920,13 @@ export function buildAdjustInfo(position: InvestmentPosition): AdjustInfo | null
   };
 }
 
-export type AssetValueSource = 'market' | 'fund_quota' | 'fixed_estimate' | 'manual' | 'invested';
+export type AssetValueSource =
+  | 'market'
+  | 'fund_quota'
+  | 'tesouro_market'
+  | 'fixed_estimate'
+  | 'manual'
+  | 'invested';
 
 export interface AssetMetrics {
   position: InvestmentPosition;
@@ -847,6 +944,8 @@ export interface AssetMetrics {
   estimatedValue: number | null;
   referenceDate: string | null;
   fixedIncomeQuotas?: FixedIncomeQuotaEstimate | null;
+  /** Curva × mercado do Tesouro (null sem taxa contratada em toda a posição) */
+  tesouroCurve?: TesouroCurve | null;
   lastAdjust: AdjustInfo | null;
   adjustCorrections: { value: number; quantity: number; count: number };
 }
@@ -855,6 +954,73 @@ export interface AssetMetricsOptions {
   fundQuota?: { quota: number; date?: string | null } | null;
   fixedIncomeEstimate?: number | null;
   fixedIncomeQuotas?: FixedIncomeQuotaEstimate | null;
+  tesouroQuote?: { puSell: number; date?: string | null; rateBuy?: number | null } | null;
+  /** Índices BCB para o valor na curva do Tesouro (IPCA/Selic) */
+  tesouroIndices?: IndicesData | null;
+  todayIso?: string;
+}
+
+/**
+ * Curva × mercado do Tesouro, lote a lote pela taxa contratada de cada
+ * compra. Convenções (mesmas da renda fixa comum, base 252):
+ * Prefixado (1+taxa)^(du/252); IPCA+ = IPCA do período (BCB, pró-rata no
+ * mês) × (1+taxa real)^(du/252); Selic = fator Selic diária ×
+ * (1+ágio)^(du/252). Aproximação do PU teórico oficial (VNA/convenções do
+ * título) — compara curva × mercado, não precifica resgate. Só existe
+ * quando toda a quantidade restante tem taxa contratada; sem taxa ou com
+ * cobertura parcial, retorna null em vez de inventar curva.
+ */
+export function computeTesouroCurve(input: {
+  family: TesouroBondRef['family'];
+  lots: TesouroLot[];
+  quantity: number;
+  marketValue: number | null;
+  currentRate: number | null;
+  indices: IndicesData | null | undefined;
+  todayIso: string;
+}): TesouroCurve | null {
+  const lots = input.lots.filter((lot) => lot.quantity > 1e-9 && lot.amount > 0);
+  const ratedQuantity = lots.reduce((sum, lot) => sum + lot.quantity, 0);
+  if (input.quantity <= 1e-9 || lots.length === 0) return null;
+  if (Math.abs(ratedQuantity - input.quantity) > Math.max(1e-6, input.quantity * 1e-6)) {
+    return null;
+  }
+  const indices: IndicesData = input.indices || { cdi: [], selic: [], ipca: [] };
+  let curveValue = 0;
+  let weightedRate = 0;
+  for (const lot of lots) {
+    const config: FixedIncomeConfig =
+      input.family === 'prefixado'
+        ? { rateType: 'pre', rate: lot.contractedRate, base: 252 }
+        : input.family === 'ipca'
+          ? { rateType: 'post', indexer: 'ipca', rate: lot.contractedRate, base: 252 }
+          : {
+              rateType: 'post',
+              indexer: 'selic',
+              postMode: 'spread',
+              rate: lot.contractedRate,
+              base: 252,
+            };
+    const factor =
+      !lot.date || input.todayIso <= lot.date
+        ? 1
+        : growthFactor(config, lot.date, input.todayIso, indices);
+    if (factor === null || !Number.isFinite(factor)) return null;
+    curveValue += lot.amount * factor;
+    weightedRate += lot.contractedRate * lot.quantity;
+  }
+  const marketValue =
+    input.marketValue !== null && Number.isFinite(input.marketValue) ? input.marketValue : null;
+  const diff = marketValue !== null ? marketValue - curveValue : null;
+  return {
+    contractedRate: weightedRate / ratedQuantity,
+    currentRate:
+      input.currentRate !== null && Number.isFinite(input.currentRate) ? input.currentRate : null,
+    curveValue,
+    marketValue,
+    markToMarketDiff: diff,
+    markToMarketDiffPct: diff !== null && curveValue > 0 ? (diff / curveValue) * 100 : null,
+  };
 }
 
 function readManualValue(asset: Investment): number | null {
@@ -980,6 +1146,64 @@ export function computeAssetMetrics(
       estimatedValue: null,
       referenceDate: null,
       fixedIncomeQuotas: null,
+      lastAdjust,
+      adjustCorrections,
+    };
+  }
+
+  // Tesouro Direto: títulos x PU de venda; sem PU, manual/investido sinalizado.
+  if (position.tesouroMode) {
+    const manual = readManualValue(asset);
+    const quoteCandidate = options.tesouroQuote;
+    const validQuote =
+      quoteCandidate &&
+      typeof quoteCandidate.puSell === 'number' &&
+      isFinite(quoteCandidate.puSell) &&
+      quoteCandidate.puSell > 0
+        ? quoteCandidate
+        : null;
+    // Conversão de renda fixa genérica: operação legada só com amount
+    // deixa quantity=0 com invested>0. Valor de mercado seria 0 e
+    // apagaria a posição; cai para investido sinalizado até o ajuste
+    // inicial informar a quantidade de títulos.
+    const marketValue =
+      validQuote && position.quantity > 0
+        ? position.quantity * validQuote.puSell
+        : null;
+    const currentValue = manual ?? marketValue ?? Math.max(0, position.invested);
+    const pnl = currentValue - position.invested;
+    const pnlPct = position.invested > 0 ? (pnl / position.invested) * 100 : 0;
+    const tesouroCurve = isValidTesouroBondRef(asset.tesouro)
+      ? computeTesouroCurve({
+          family: asset.tesouro.family,
+          lots: position.tesouroLots || [],
+          quantity: position.quantity,
+          marketValue,
+          currentRate:
+            validQuote && typeof validQuote.rateBuy === 'number' && isFinite(validQuote.rateBuy)
+              ? validQuote.rateBuy
+              : null,
+          indices: options.tesouroIndices,
+          todayIso: options.todayIso || todayIsoSP(),
+        })
+      : null;
+    return {
+      position,
+      quantity: position.quantity,
+      averagePrice: position.averagePrice,
+      currentPrice: validQuote ? validQuote.puSell : 0,
+      hasMarketPrice: validQuote !== null,
+      invested: position.invested,
+      currentValue,
+      pnl,
+      pnlPct,
+      realizedGain: position.realizedGain,
+      manualValue: manual,
+      valueSource: manual !== null ? 'manual' : marketValue !== null ? 'tesouro_market' : 'invested',
+      estimatedValue: marketValue,
+      referenceDate: validQuote?.date || null,
+      fixedIncomeQuotas: null,
+      tesouroCurve,
       lastAdjust,
       adjustCorrections,
     };
@@ -1377,7 +1601,7 @@ export async function fetchFundQuotesForAssets(
 // ---------------------------------------------------------------------------
 
 export interface AssetMarketDetails {
-  quoteSource: 'yahoo' | 'brapi' | 'cvm' | 'bcb' | null;
+  quoteSource: 'yahoo' | 'brapi' | 'cvm' | 'bcb' | 'tesouro' | null;
   quoteAt: string | null;
 }
 
@@ -1411,11 +1635,35 @@ export async function evaluateInvestments(
     (asset) => asset.type === 'fund' && isValidCnpj(normalizeCnpjDigits(asset.fundCnpj))
   );
   const fixedAssets = assets.filter(
-    (asset) => asset.type === 'fixed_income' && isValidFixedIncomeConfig(asset.fixedIncome)
+    (asset) =>
+      asset.type === 'fixed_income' &&
+      !isValidTesouroBondRef(asset.tesouro) &&
+      isValidFixedIncomeConfig(asset.fixedIncome)
+  );
+  const tesouroRefs = Array.from(
+    new Map(
+      assets
+        .filter((asset) => asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro))
+        .map((asset) => {
+          const ref = asset.tesouro as TesouroBondRef;
+          return [tesouroBondKey(ref), ref] as const;
+        })
+    ).values()
   );
 
   let indicesFrom = '';
-  for (const asset of fixedAssets) {
+  const indicesAssets = [
+    ...fixedAssets,
+    // Curva do Tesouro IPCA+/Selic precisa das séries do BCB desde a compra
+    ...assets.filter(
+      (asset) =>
+        asset.type === 'fixed_income' &&
+        isValidTesouroBondRef(asset.tesouro) &&
+        asset.tesouro.family !== 'prefixado' &&
+        (opsByAsset.get(asset.id) || []).some((op) => isValidContractedRate(op.contractedRate))
+    ),
+  ];
+  for (const asset of indicesAssets) {
     for (const op of opsByAsset.get(asset.id) || []) {
       const iso = toIsoDateSP(op.date);
       if (!iso) continue;
@@ -1424,7 +1672,7 @@ export async function evaluateInvestments(
   }
 
   const todayIso = todayIsoSP();
-  const [tickerResult, fundResult, indices] = await Promise.all([
+  const [tickerResult, fundResult, indices, tesouroResult] = await Promise.all([
     tickers.length > 0
       ? fetchTickerQuotes(tickers).catch(() => ({ quotes: {} as Record<string, TickerQuote>, errors: tickers }))
       : Promise.resolve({ quotes: {} as Record<string, TickerQuote>, errors: [] as string[] }),
@@ -1437,6 +1685,12 @@ export async function evaluateInvestments(
     indicesFrom
       ? fetchIndicesFrom(indicesFrom).catch(() => null)
       : Promise.resolve(null as IndicesData | null),
+    tesouroRefs.length > 0
+      ? fetchTesouroQuotes(tesouroRefs).catch(() => ({
+          quotes: {} as Record<string, TesouroBondQuote>,
+          stale: false,
+        }))
+      : Promise.resolve({ quotes: {} as Record<string, TesouroBondQuote>, stale: false }),
   ]);
 
   const warnings: string[] = [];
@@ -1459,6 +1713,7 @@ export async function evaluateInvestments(
     let fundQuota: { quota: number; date?: string | null } | null = null;
     let fixedIncomeEstimate: number | null = null;
     let fixedIncomeQuotas: FixedIncomeQuotaEstimate | null = null;
+    let tesouroQuote: { puSell: number; date?: string | null; rateBuy?: number | null } | null = null;
     let marketDetails: AssetMarketDetails = { quoteSource: null, quoteAt: null };
 
     if (isTickerInvestment(asset.type)) {
@@ -1487,6 +1742,16 @@ export async function evaluateInvestments(
       } else {
         warnings.push(`${asset.name} está sem CNPJ de fundo válido; usando valor manual ou aportes.`);
       }
+    } else if (asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro)) {
+      const quote = tesouroResult.quotes[tesouroBondKey(asset.tesouro)];
+      if (quote && quote.puSell > 0) {
+        tesouroQuote = { puSell: quote.puSell, date: quote.date, rateBuy: quote.rateBuy };
+        marketDetails = { quoteSource: 'tesouro', quoteAt: quote.date || null };
+      } else {
+        warnings.push(
+          `Sem PU atual do Tesouro para ${asset.name} (título vencido ou fora do arquivo oficial); usando valor manual ou investido.`
+        );
+      }
     } else if (asset.type === 'fixed_income') {
       if (indices && isValidFixedIncomeConfig(asset.fixedIncome)) {
         const estimate = estimateFixedIncome(asset, operationsForAsset, indices, todayIso);
@@ -1501,10 +1766,25 @@ export async function evaluateInvestments(
       }
     }
 
+    if (
+      asset.type === 'fixed_income' &&
+      isValidTesouroBondRef(asset.tesouro) &&
+      tesouroQuote
+    ) {
+      const pos = computePosition(asset, operationsForAsset);
+      if (pos.quantity <= 0 && pos.invested > 0) {
+        warnings.push(
+          `${asset.name} foi convertido para Tesouro sem quantidade de títulos nas operações antigas; usando o valor investido. Faça um ajuste de posição inicial com a quantidade para ativar o valor de mercado.`
+        );
+      }
+    }
     const metrics = computeAssetMetrics(asset, operationsForAsset, marketPrice, {
       fundQuota,
       fixedIncomeEstimate,
       fixedIncomeQuotas,
+      tesouroQuote,
+      tesouroIndices: indices,
+      todayIso,
     });
     metricsByAsset.set(asset.id, metrics);
     marketByAsset.set(asset.id, marketDetails);

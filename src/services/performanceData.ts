@@ -38,6 +38,7 @@ import {
   type IndicesData,
 } from './fixedIncome';
 import { isValidCnpj, normalizeCnpj } from './investmentFunds';
+import { isValidTesouroBondRef, tesouroBondKey } from './tesouro';
 import { normalizeTicker } from './investmentQuotes';
 import {
   adjustModeOf,
@@ -59,6 +60,8 @@ export interface HistorySeriesPayload {
 export interface HistoryPayload {
   series: Record<string, HistorySeriesPayload>;
   funds: Record<string, Array<[string, number, string | null]>>;
+  /** Série de PU de venda por título do Tesouro ("selic|2029-03-01") */
+  tesouro: Record<string, Array<[string, number]>>;
   errors: string[];
 }
 
@@ -135,7 +138,8 @@ async function fetchHistoryChunk(
   tickers: string[],
   funds: string[],
   from: string,
-  to: string
+  to: string,
+  tesouro: string[] = []
 ): Promise<HistoryPayload> {
   const user = auth.currentUser;
   if (!user) throw new Error('Sessão expirada. Entre novamente para ver o histórico.');
@@ -143,6 +147,7 @@ async function fetchHistoryChunk(
   const params = new URLSearchParams({ from, to });
   if (tickers.length > 0) params.set('tickers', tickers.join(','));
   if (funds.length > 0) params.set('funds', funds.join(','));
+  if (tesouro.length > 0) params.set('tesouro', tesouro.join(','));
   const response = await fetch(`/api/history?${params.toString()}`, {
     headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
   });
@@ -159,6 +164,7 @@ async function fetchHistoryChunk(
   return {
     series: data.series || {},
     funds: data.funds || {},
+    tesouro: data.tesouro || {},
     errors: data.errors || [],
   };
 }
@@ -298,6 +304,18 @@ export function buildPerformanceInputs(
           excludedReasons[asset.id] = 'sem cota histórica na CVM';
         }
       }
+    } else if (asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro)) {
+      // Tesouro: preço é o PU de venda oficial; quantidade são os títulos.
+      const points = toPricePoints(history.tesouro[tesouroBondKey(asset.tesouro)]);
+      const nonAdjust = operations.filter((op) => op.type !== 'adjust');
+      const quantityOps = nonAdjust.filter((op) => op.quantity > 0);
+      if (points.length === 0) {
+        excludedReasons[asset.id] = 'sem PU histórico do Tesouro (título vencido ou fora do arquivo oficial)';
+      } else if (nonAdjust.length > 0 && quantityOps.length !== nonAdjust.length) {
+        excludedReasons[asset.id] = 'operação do Tesouro sem quantidade de títulos';
+      } else {
+        input.prices = points;
+      }
     } else if (asset.type === 'fixed_income') {
       if (!isValidFixedIncomeConfig(asset.fixedIncome)) {
         excludedReasons[asset.id] = 'sem rentabilidade configurada';
@@ -341,7 +359,8 @@ export function performanceSignature(
       const fiPart = fi
         ? [fi.rateType, fi.indexer || '', fi.postMode || '', num(fi.rate), num(fi.indexPercent), num(fi.base)].join(',')
         : '';
-      return `${a.id}:${a.type}:${a.ticker || ''}:${a.fundCnpj || ''}:${a.fundSubclass || ''}:${fiPart}`;
+      const tesouroPart = isValidTesouroBondRef(a.tesouro) ? tesouroBondKey(a.tesouro) : '';
+      return `${a.id}:${a.type}:${a.ticker || ''}:${a.fundCnpj || ''}:${a.fundSubclass || ''}:${fiPart}:${tesouroPart}`;
     })
     .sort()
     .join('|');
@@ -400,23 +419,34 @@ export async function loadPerformanceData(
     () => loadCachedIndices(from, { allowStale: true })
   );
 
+  const tesouroKeys = Array.from(
+    new Set(
+      assets
+        .filter((asset) => asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro))
+        .map((asset) => tesouroBondKey(asset.tesouro as { family: 'selic' | 'prefixado' | 'ipca'; maturity: string }))
+    )
+  );
+
   const chunks = chunkFunds(fundCnpjs, from, to);
-  const history: HistoryPayload = { series: {}, funds: {}, errors: [] };
+  const history: HistoryPayload = { series: {}, funds: {}, tesouro: {}, errors: [] };
   if (chunks.length === 0) {
-    const payload = await fetchHistoryChunk([...tickers, 'IBOV'], [], from, to);
+    const payload = await fetchHistoryChunk([...tickers, 'IBOV'], [], from, to, tesouroKeys);
     Object.assign(history.series, payload.series);
+    Object.assign(history.tesouro, payload.tesouro);
     history.errors.push(...payload.errors);
   } else {
-    // Tickers+IBOV vão na primeira chamada; as demais só fundos.
+    // Tickers+IBOV+Tesouro vão na primeira chamada; as demais só fundos.
     for (let i = 0; i < chunks.length; i++) {
       const payload = await fetchHistoryChunk(
         i === 0 ? [...tickers, 'IBOV'] : [],
         chunks[i],
         from,
-        to
+        to,
+        i === 0 ? tesouroKeys : []
       );
       Object.assign(history.series, payload.series);
       Object.assign(history.funds, payload.funds);
+      Object.assign(history.tesouro, payload.tesouro);
       history.errors.push(...payload.errors);
     }
   }

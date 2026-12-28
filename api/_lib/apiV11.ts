@@ -509,3 +509,98 @@ export function validateNicknameInput(
   }
   return { ok: true, value: { provided: true, value: trimmed || null } };
 }
+
+// ---------------------------------------------------------------------------
+// Tesouro Direto (fase 1): validação do campo `tesouro` da API v1
+// ---------------------------------------------------------------------------
+
+export type TesouroFamilyInput = 'selic' | 'prefixado' | 'ipca';
+
+export interface TesouroBondInput {
+  family: TesouroFamilyInput;
+  maturity: string;
+}
+
+export interface TesouroFieldInput {
+  provided: boolean;
+  value: TesouroBondInput | null;
+}
+
+/**
+ * Valida `tesouro: { family, maturity }`. Ausente = não fornecido (PATCH
+ * preserva); null = limpar (volta a ser renda fixa comum, exigindo
+ * fixedIncome); objeto inválido = erro. Só as famílias da fase 1
+ * (sem juros semestrais, Renda+, Educa+ ou IGPM).
+ */
+export function validateTesouroInput(
+  body: Record<string, unknown>
+): ValidationResult<TesouroFieldInput> {
+  const provided = Object.prototype.hasOwnProperty.call(body, 'tesouro');
+  if (!provided) return { ok: true, value: { provided: false, value: null } };
+  const raw = body.tesouro;
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: { provided: true, value: null } };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ok: false,
+      message:
+        '"tesouro" deve ser um objeto { "family": "selic"|"prefixado"|"ipca", "maturity": "YYYY-MM-DD" } ou null.',
+    };
+  }
+  const source = raw as Record<string, unknown>;
+  const family = source.family;
+  if (family !== 'selic' && family !== 'prefixado' && family !== 'ipca') {
+    return {
+      ok: false,
+      message:
+        '"tesouro.family" deve ser "selic", "prefixado" ou "ipca" (títulos com juros semestrais, Renda+, Educa+ e IGPM ainda não são suportados).',
+    };
+  }
+  const maturity = typeof source.maturity === 'string' ? source.maturity.trim() : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(maturity)) {
+    return { ok: false, message: '"tesouro.maturity" deve ser a data de vencimento em YYYY-MM-DD.' };
+  }
+  const [y, m, d] = maturity.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    return { ok: false, message: '"tesouro.maturity" não é uma data válida.' };
+  }
+  return { ok: true, value: { provided: true, value: { family, maturity } } };
+}
+
+export interface ContractedRateFieldInput {
+  provided: boolean;
+  value: number | null;
+}
+
+/**
+ * Valida `contractedRate` (taxa contratada da compra do Tesouro, % a.a.;
+ * Selic = ágio/deságio, pode ser negativo). Ausente = não fornecido (PATCH
+ * preserva); null = limpar (posição fica sem curva); número fora da faixa
+ * ou não-número = erro.
+ */
+export function validateContractedRateInput(
+  body: Record<string, unknown>
+): ValidationResult<ContractedRateFieldInput> {
+  const provided = Object.prototype.hasOwnProperty.call(body, 'contractedRate');
+  if (!provided) return { ok: true, value: { provided: false, value: null } };
+  const raw = body.contractedRate;
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: { provided: true, value: null } };
+  }
+  const parsed =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim() !== ''
+        ? Number(raw.trim())
+        : NaN;
+  if (!Number.isFinite(parsed) || parsed <= -100 || parsed > 1000) {
+    return {
+      ok: false,
+      message:
+        '"contractedRate" deve ser a taxa contratada em % ao ano (ex.: 8.25; no Tesouro Selic é o ágio/deságio, ex.: 0.06 ou -0.05).',
+    };
+  }
+  return { ok: true, value: { provided: true, value: parsed } };
+}
