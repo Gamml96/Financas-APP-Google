@@ -82,6 +82,17 @@ import {
   type FundQuote,
   type FundQuoteTarget,
 } from '../services/investmentFunds';
+import PerformanceCard, {
+  AssetSparkline,
+  periodLabel,
+  usePerformanceData,
+  type PerformanceViewMode,
+} from './PerformanceCard';
+import {
+  assetPeriodSparkline,
+  type PerformanceClassFilter,
+  type PerformancePeriod,
+} from '../services/performanceData';
 import {
   InvestmentAssetModal,
   InvestmentOperationModal,
@@ -259,6 +270,10 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     type: InvestmentOperationType;
     operation?: InvestmentOperation;
   } | null>(null);
+
+  const [perfViewMode, setPerfViewMode] = useState<PerformanceViewMode>('return');
+  const [perfPeriod, setPerfPeriod] = useState<PerformancePeriod>('6M');
+  const [perfClassFilter, setPerfClassFilter] = useState<PerformanceClassFilter>('all');
 
   const [viewMode, setViewMode] = useState<InvestmentsViewMode>(readInitialInvestmentsViewMode);
   const [tableSort, setTableSort] = useState<InvestmentSortState>({ key: 'name', direction: 'asc' });
@@ -519,6 +534,33 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   }, [assets, operationsByAsset, quotes, fundQuotes, indices]);
 
   const summary = useMemo(() => summarizePortfolio(assets, metricsByAsset), [assets, metricsByAsset]);
+
+  // Rentabilidade histórica/patrimônio (fase 2): busca preguiçosa ao abrir
+  // a tela; período/classe são recorte local sobre o cache em memória.
+  const performanceState = usePerformanceData(
+    assets,
+    operationsByAsset,
+    !loadingAssets && !loadingOperations
+  );
+
+  const sparkByAsset = useMemo(() => {
+    const map = new Map<
+      string,
+      { points: Array<{ date: string; index: number }>; returnPct: number; excluded: boolean; amountOnly: boolean }
+    >();
+    if (!performanceState.data) return map;
+    for (const assetSeries of performanceState.data.assets) {
+      if (perfClassFilter !== 'all' && assetSeries.type !== perfClassFilter) continue;
+      const spark = assetPeriodSparkline(assetSeries, perfPeriod);
+      map.set(assetSeries.id, {
+        points: spark.points,
+        returnPct: spark.returnPct,
+        excluded: assetSeries.excluded,
+        amountOnly: Boolean(assetSeries.amountOnly),
+      });
+    }
+    return map;
+  }, [performanceState.data, perfPeriod, perfClassFilter]);
 
   const sortedAssets = useMemo(
     () =>
@@ -986,6 +1028,19 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
             />
           </div>
 
+          {/* Rentabilidade histórica / evolução do patrimônio */}
+          <PerformanceCard
+            assets={assets}
+            state={performanceState}
+            viewMode={perfViewMode}
+            onViewModeChange={setPerfViewMode}
+            period={perfPeriod}
+            onPeriodChange={setPerfPeriod}
+            classFilter={perfClassFilter}
+            onClassFilterChange={setPerfClassFilter}
+            formatCurrency={formatCurrency}
+          />
+
           {/* Distribuição por classe */}
           {summary.byType.length > 0 && (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm">
@@ -1104,6 +1159,8 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
                       metrics={metrics}
                       quote={quote}
                       formatCurrency={formatCurrency}
+                      spark={sparkByAsset.get(asset.id)}
+                      sparkPeriodLabel={periodLabel(perfPeriod)}
                       onClick={() => setDetailAssetId(asset.id)}
                     />
                   );
@@ -1234,12 +1291,21 @@ function AssetCard({
   metrics,
   quote,
   formatCurrency,
+  spark,
+  sparkPeriodLabel,
   onClick,
 }: {
   asset: Investment;
   metrics: AssetMetrics;
   quote?: Quote;
   formatCurrency: (value: number) => string;
+  spark?: {
+    points: Array<{ date: string; index: number }>;
+    returnPct: number;
+    excluded: boolean;
+    amountOnly: boolean;
+  };
+  sparkPeriodLabel: string;
   onClick: () => void;
 }) {
   const info = INVESTMENT_TYPE_INFO[asset.type];
@@ -1424,6 +1490,29 @@ function AssetCard({
           </p>
         </div>
       </div>
+
+      {spark && (
+        <div className="flex items-center justify-between gap-3 w-full">
+          {spark.excluded ? (
+            <p className="text-[10px] text-slate-400 dark:text-slate-500">
+              Sem histórico para o gráfico
+            </p>
+          ) : (
+            <>
+              <AssetSparkline points={spark.points} returnPct={spark.returnPct} />
+              <div className="text-right">
+                <p className={cn('text-xs font-bold', pnlToneClass(spark.returnPct))}>
+                  {formatPercent(spark.returnPct)}
+                </p>
+                <p className="text-[10px] text-slate-400 dark:text-slate-500">
+                  em {sparkPeriodLabel}
+                  {spark.amountOnly ? ' · só em R$' : ''}
+                </p>
+              </div>
+            </>
+          )}
+        </div>
+      )}
     </button>
   );
 }
