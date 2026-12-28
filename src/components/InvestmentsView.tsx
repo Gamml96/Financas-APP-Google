@@ -95,7 +95,6 @@ import {
   type TesouroBondQuote,
   type TesouroBondRef,
 } from '../services/tesouro';
-import { buildOperationDocData, operationSaveErrorMessage } from '../services/operationSave';
 import PerformanceCard, {
   AssetSparkline,
   periodLabel,
@@ -933,28 +932,30 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     }
 
     try {
-      const docData = buildOperationDocData({
-        type: payload.type,
-        quantity: nextQuantity,
-        unitPrice: nextUnitPrice,
-        amount: payload.amount,
-        quotaDate: nextQuotaDate,
-        contractedRate: tesouroRef ? payload.contractedRate ?? null : null,
-        adjustMode: payload.adjustMode,
-        editing: Boolean(editingOperation),
-      });
       if (editingOperation) {
         await updateDoc(doc(db, 'investmentOperations', editingOperation.id), {
-          ...docData,
+          type: payload.type,
           date: Timestamp.fromDate(payload.date),
+          quantity: nextQuantity,
+          unitPrice: nextUnitPrice,
+          amount: payload.amount,
+          quotaDate: nextQuotaDate,
+          contractedRate: tesouroRef ? payload.contractedRate ?? null : null,
           updatedAt: Timestamp.now(),
         });
       } else {
         await addDoc(collection(db, 'investmentOperations'), {
           userId,
           investmentId: asset.id,
-          ...docData,
+          type: payload.type,
           date: Timestamp.fromDate(payload.date),
+          quantity: nextQuantity,
+          unitPrice: nextUnitPrice,
+          amount: payload.amount,
+          ...(nextQuotaDate ? { quotaDate: nextQuotaDate } : {}),
+          ...(tesouroRef && payload.contractedRate != null
+            ? { contractedRate: payload.contractedRate }
+            : {}),
           createdAt: Timestamp.now(),
         });
       }
@@ -987,7 +988,11 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       }
     } catch (error) {
       console.error('[investments] erro ao salvar operação:', error);
-      throw new Error(operationSaveErrorMessage(error, Boolean(editingOperation)));
+      throw new Error(
+        editingOperation
+          ? 'Não foi possível atualizar o lançamento. Confira sua conexão e tente novamente.'
+          : 'Não foi possível salvar a operação. Confira sua conexão e tente novamente.'
+      );
     }
   };
 
