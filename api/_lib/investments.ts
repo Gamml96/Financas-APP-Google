@@ -54,6 +54,7 @@ export interface Investment {
   id: string;
   userId: string;
   name: string;
+  nickname?: string | null;
   ticker?: string | null;
   type: InvestmentType;
   manualValue?: number | null;

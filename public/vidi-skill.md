@@ -1,7 +1,7 @@
 ---
 name: vidi-financas
 description: Use o Vidi (Finanças APP) pela API v1 — lançar despesas/receitas, consultar saldos e vencimentos, registrar pagamento de fatura, marcar débitos como pagos/abertos e gerenciar contas, categorias e investimentos, sempre confirmando com o usuário antes de gravar.
-version: 2026-12-26
+version: 2026-12-28
 ---
 
 # Vidi — Finanças APP (skill para assistentes)
@@ -193,7 +193,10 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   lucro/prejuízo, alocação por tipo), cada posição (nome, tipo, ticker,
   quantidade, preço médio, preço atual, valor investido/atual, fonte e hora da
   cotação) e suas operações. Filtros: `?type=stock|fii|etf|fund|fixed_income&ticker=XXXX11`.
-- `POST /investments` `{ "name": "...", "type": "fii", "ticker": "KNRI11", "notes": "..." }`
+- `POST /investments` `{ "name": "KNRI11", "type": "fii", "ticker": "KNRI11", "notes": "..." }`
+  — `name` é o nome automático do ativo (ticker, nome oficial do fundo ou
+  produto de renda fixa); apelido opcional vai em `"nickname": "..."`
+  (também aceito no `PATCH`, `null` limpa) e é o que aparece em destaque no app.
 - `GET|PATCH|DELETE /investments/:id` — a API **não** muda o `type` de posição
   que já tem operações. Para corrigir o tipo: leia a posição e as operações,
   crie a substituta com o tipo certo, copie todas as operações, confira

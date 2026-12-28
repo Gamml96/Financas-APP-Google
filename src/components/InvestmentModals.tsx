@@ -20,6 +20,11 @@ import {
 } from '../services/investments';
 import { normalizeTicker } from '../services/investmentQuotes';
 import {
+  assetDisplayName,
+  buildAssetNamePayload,
+  initialNicknameInput,
+} from '../services/assetDisplayName';
+import {
   fixedIncomeDescription,
   isValidFixedIncomeConfig,
   normalizeFixedIncomeConfig,
@@ -91,6 +96,7 @@ function ModalShell({
 
 export interface AssetFormPayload {
   name: string;
+  nickname?: string | null;
   type: InvestmentType;
   ticker?: string;
   manualValue?: number;
@@ -127,7 +133,9 @@ export function InvestmentAssetModal({
 }: InvestmentAssetModalProps) {
   const isEditing = Boolean(asset);
   const [type, setType] = useState<InvestmentType>(asset?.type || 'stock');
-  const [name, setName] = useState(asset?.name || '');
+  // Nome é automático (ticker/produto/oficial CVM); apelido opcional só no Editar.
+  const [fundOfficialName, setFundOfficialName] = useState(asset?.type === 'fund' ? asset.name || '' : '');
+  const [nickname, setNickname] = useState(asset ? initialNicknameInput(asset) : '');
   const [ticker, setTicker] = useState(asset?.ticker || '');
   const [manualValue, setManualValue] = useState(
     asset?.manualValue !== undefined && asset?.manualValue !== null
@@ -234,7 +242,7 @@ export function InvestmentAssetModal({
   const selectFundSearchResult = (result: FundSearchResult) => {
     const digits = normalizeCnpj(result.cnpj);
     setFundCnpj(formatCnpj(digits));
-    if (!name.trim()) setName(result.name);
+    setFundOfficialName(result.name);
     setFundSubclass('');
     setFundQuote(null);
     setFundQuoteError(null);
@@ -290,11 +298,6 @@ export function InvestmentAssetModal({
     e.preventDefault();
     setError(null);
 
-    const trimmedName = name.trim();
-    if (!trimmedName) {
-      setError('Informe um nome para o investimento.');
-      return;
-    }
 
     const cleanTicker = normalizeTicker(ticker);
     if (info.hasTicker) {
@@ -391,9 +394,20 @@ export function InvestmentAssetModal({
 
     setSaving(true);
     try {
+      const namePayload = buildAssetNamePayload(
+        {
+          name: isFund ? fundOfficialName.trim() || `Fundo ${formatCnpj(fundCnpjDigits || '')}` : '',
+          type,
+          ticker: info.hasTicker ? cleanTicker : undefined,
+          notes: notes.trim() || undefined,
+          fixedIncome: isFixedIncome ? fixedIncomeConfig : undefined,
+        },
+        nickname
+      );
       await onSubmit(
         {
-          name: trimmedName,
+          name: namePayload.name,
+          nickname: isEditing ? namePayload.nickname : undefined,
           type,
           ticker: info.hasTicker ? cleanTicker : undefined,
           manualValue: info.usesQuotes ? undefined : manualValueNumber,
@@ -468,30 +482,29 @@ export function InvestmentAssetModal({
           )}
         </div>
 
-        <div>
-          <label htmlFor="investment-name" className={labelClass}>
-            Nome do investimento
-          </label>
-          <input
-            id="investment-name"
-            type="text"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder={
-              type === 'fixed_income'
-                ? 'Ex.: CDB Banco Inter 110% CDI'
-                : type === 'fund'
-                  ? 'Ex.: Fundo Multimercado XP'
-                  : type === 'fii'
-                    ? 'Ex.: Maxi Renda'
-                    : type === 'etf'
-                      ? 'Ex.: IVVB11'
-                      : 'Ex.: Petrobras PN'
-            }
-            className={inputClass}
-            autoFocus
-          />
-        </div>
+        {isEditing ? (
+          <div>
+            <label htmlFor="investment-nickname" className={labelClass}>
+              Apelido (opcional)
+            </label>
+            <input
+              id="investment-nickname"
+              type="text"
+              value={nickname}
+              onChange={(e) => setNickname(e.target.value)}
+              placeholder="Ex.: Reserva, Viagem — vazio usa o nome automático"
+              className={inputClass}
+              maxLength={60}
+            />
+            <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1.5">
+              O nome do card é automático pelo ativo; o apelido só aparece em destaque se você preencher.
+            </p>
+          </div>
+        ) : (
+          <p className="text-[11px] text-slate-400 dark:text-slate-500">
+            O nome do card é automático pelo ativo (ticker, fundo ou produto). Apelido opcional fica no Editar, depois de cadastrar.
+          </p>
+        )}
 
         {info.hasTicker && (
           <div>
@@ -1287,9 +1300,9 @@ export function InvestmentOperationModal({
                   : isSell
                     ? info.sellLabel
                     : 'Ajustar posição'}{' '}
-              · {asset.ticker || asset.name}
+              · {assetDisplayName(asset).title}
             </h2>
-            <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{asset.name}</p>
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{assetDisplayName(asset).subtitle || assetDisplayName(asset).automatic}</p>
           </div>
           <button
             type="button"

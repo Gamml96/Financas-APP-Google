@@ -7,6 +7,7 @@ import {
   validateAccountInput,
   validateCategory,
   validateCategoryInput,
+  validateNicknameInput,
   type KnownCategory,
   type SummaryTransaction,
 } from '../api/_lib/apiV11';
@@ -238,5 +239,68 @@ describe('validateCategoryInput', () => {
     expect(cleared.ok && cleared.value.parentId).toBeNull();
     expect(validateCategoryInput({ name: 'X', type: 'ambos' }, false).ok).toBe(false);
     expect(validateCategoryInput({}, true).ok).toBe(false);
+  });
+});
+
+describe('validateNicknameInput (contrato nickname da API v1)', () => {
+  it('POST: texto é gravado com trim; ausente/null/vazio não grava apelido', () => {
+    expect(validateNicknameInput({ nickname: '  Petro da reserva  ' }, false)).toEqual({
+      ok: true,
+      value: { provided: true, value: 'Petro da reserva' },
+    });
+    expect(validateNicknameInput({}, false)).toEqual({
+      ok: true,
+      value: { provided: false, value: null },
+    });
+    for (const empty of [null, '', '   ']) {
+      expect(validateNicknameInput({ nickname: empty }, false)).toEqual({
+        ok: true,
+        value: { provided: true, value: null },
+      });
+    }
+  });
+
+  it('PATCH: ausente preserva (provided=false); null/vazio limpa', () => {
+    expect(validateNicknameInput({ name: 'PETR4' }, true)).toEqual({
+      ok: true,
+      value: { provided: false, value: null },
+    });
+    for (const empty of [null, '', '   ']) {
+      expect(validateNicknameInput({ nickname: empty }, true)).toEqual({
+        ok: true,
+        value: { provided: true, value: null },
+      });
+    }
+    expect(validateNicknameInput({ nickname: ' Shoppings ' }, true)).toEqual({
+      ok: true,
+      value: { provided: true, value: 'Shoppings' },
+    });
+  });
+
+  it('limite de 60 caracteres vale após o trim, nos dois métodos', () => {
+    const exactly60 = 'a'.repeat(60);
+    expect(validateNicknameInput({ nickname: ` ${exactly60} ` }, false)).toEqual({
+      ok: true,
+      value: { provided: true, value: exactly60 },
+    });
+    for (const partial of [false, true]) {
+      const tooLong = validateNicknameInput({ nickname: 'a'.repeat(61) }, partial);
+      expect(tooLong.ok).toBe(false);
+      if (tooLong.ok === false) {
+        expect(tooLong.message).toBe('O campo "nickname" excede 60 caracteres.');
+      }
+    }
+  });
+
+  it('não-texto é erro (400 no handler), nos dois métodos', () => {
+    for (const partial of [false, true]) {
+      for (const invalid of [42, true, ['Petro'], { apelido: 'Petro' }]) {
+        const result = validateNicknameInput({ nickname: invalid }, partial);
+        expect(result.ok).toBe(false);
+        if (result.ok === false) {
+          expect(result.message).toBe('O campo "nickname" deve ser texto.');
+        }
+      }
+    }
   });
 });

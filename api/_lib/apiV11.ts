@@ -463,3 +463,49 @@ export function validateCategoryInput(
   }
   return { ok: true, value };
 }
+
+// ---------------------------------------------------------------------------
+// Apelido do investimento (nickname)
+// ---------------------------------------------------------------------------
+
+export const NICKNAME_MAX_LENGTH = 60;
+
+export interface NicknameInput {
+  /** Campo presente no corpo (no PATCH, ausente = preservar o atual) */
+  provided: boolean;
+  /** Apelido com trim; null = sem apelido (limpar no PATCH, não gravar no POST) */
+  value: string | null;
+}
+
+/**
+ * Contrato do `nickname` na API v1 (POST/PATCH de investimento):
+ * ausente preserva (PATCH) / não grava (POST); null, vazio ou só espaços
+ * limpa; texto é gravado com trim até 60 caracteres; não-texto ou acima
+ * do limite é erro 400 no handler.
+ */
+export function validateNicknameInput(
+  body: Record<string, unknown>,
+  partial: boolean
+): ValidationResult<NicknameInput> {
+  const provided = Object.prototype.hasOwnProperty.call(body, 'nickname');
+  if (!provided) {
+    // POST e PATCH tratam igual aqui; quem chama decide pelo `provided`.
+    void partial;
+    return { ok: true, value: { provided: false, value: null } };
+  }
+  const raw = body.nickname;
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: { provided: true, value: null } };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, message: 'O campo "nickname" deve ser texto.' };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > NICKNAME_MAX_LENGTH) {
+    return {
+      ok: false,
+      message: `O campo "nickname" excede ${NICKNAME_MAX_LENGTH} caracteres.`,
+    };
+  }
+  return { ok: true, value: { provided: true, value: trimmed || null } };
+}
