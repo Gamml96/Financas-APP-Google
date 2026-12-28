@@ -2153,6 +2153,7 @@ function hydrateInvestment(id: string, data: DocumentData): InvestmentRecord {
     id,
     userId: String(data.userId || ''),
     name: String(data.name || ''),
+    nickname: typeof data.nickname === 'string' && data.nickname.trim() ? data.nickname : null,
     type,
     ticker: typeof data.ticker === 'string' ? data.ticker : null,
     manualValue: typeof data.manualValue === 'number' ? data.manualValue : null,
@@ -2223,6 +2224,7 @@ function serializeInvestment(
   const payload: Record<string, unknown> = {
     id: asset.id,
     name: asset.name,
+    nickname: asset.nickname ?? null,
     type: asset.type,
     typeLabel: INVESTMENT_TYPE_LABELS[asset.type] || asset.type,
     ticker: asset.ticker || null,
@@ -2954,6 +2956,8 @@ async function handleCreateInvestment(
 
   try {
     const name = readString(body, 'name', { min: 1, max: 120, required: true });
+    const nicknameRaw = readString(body, 'nickname', { max: 60, fallback: '' });
+    const nickname = nicknameRaw.trim() ? nicknameRaw.trim() : null;
     if (!hasOwnField(body, 'type')) {
       throw new ApiError(400, 'invalid-request', 'O campo "type" é obrigatório.');
     }
@@ -3053,6 +3057,7 @@ async function handleCreateInvestment(
       assetData.manualValue = manualValue;
       assetData.manualValueAt = now;
     }
+    if (nickname) assetData.nickname = nickname;
     if (notesField.value) assetData.notes = notesField.value;
     if (externalId) assetData.externalId = externalId;
 
@@ -3113,6 +3118,10 @@ async function handleUpdateInvestment(
 
   if (hasOwnField(body, 'name')) {
     updates.name = readString(body, 'name', { min: 1, max: 120, required: true });
+  }
+  if (hasOwnField(body, 'nickname')) {
+    const nicknameRaw = body.nickname === null ? '' : readString(body, 'nickname', { max: 60, fallback: '' });
+    updates.nickname = nicknameRaw.trim() ? nicknameRaw.trim() : null;
   }
 
   let nextType = current.type;

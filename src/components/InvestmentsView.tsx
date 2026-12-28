@@ -60,6 +60,7 @@ import {
   parseDecimalInput,
 } from '../services/investments';
 import { normalizeTicker, loadCachedQuotes, fetchQuotes, type Quote } from '../services/investmentQuotes';
+import { assetDisplayLabel, assetDisplayName } from '../services/assetDisplayName';
 import {
   estimateFixedIncome,
   estimateFixedIncomeQuotas,
@@ -567,7 +568,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       [...assets].sort((a, b) => {
         const typeDiff = INVESTMENT_TYPE_ORDER.indexOf(a.type) - INVESTMENT_TYPE_ORDER.indexOf(b.type);
         if (typeDiff !== 0) return typeDiff;
-        return a.name.localeCompare(b.name, 'pt-BR');
+        return assetDisplayName(a).title.localeCompare(assetDisplayName(b).title, 'pt-BR');
       }),
     [assets]
   );
@@ -583,12 +584,12 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     return [...assets].sort((a, b) => {
       let cmp: number;
       if (tableSort.key === 'name') {
-        cmp = a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+        cmp = assetDisplayName(a).title.localeCompare(assetDisplayName(b).title, 'pt-BR', { sensitivity: 'base' });
       } else {
         cmp = metricValue(a, tableSort.key) - metricValue(b, tableSort.key);
       }
       if (cmp === 0) {
-        cmp = a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+        cmp = assetDisplayName(a).title.localeCompare(assetDisplayName(b).title, 'pt-BR', { sensitivity: 'base' });
         if (cmp === 0) cmp = a.id.localeCompare(b.id);
       }
       return cmp * direction;
@@ -649,6 +650,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       if (assetBeingEdited) {
         await updateDoc(doc(db, 'investments', assetBeingEdited.id), {
           name: payload.name,
+          nickname: payload.nickname?.trim() ? payload.nickname.trim() : null,
           type: payload.type,
           ticker: payload.ticker ?? null,
           manualValue: payload.manualValue ?? null,
@@ -839,7 +841,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   };
 
   const handleDeleteAsset = async (asset: Investment) => {
-    if (!window.confirm(`Excluir "${asset.name}" e todo o histórico de operações?`)) return;
+    if (!window.confirm(`Excluir "${assetDisplayLabel(asset)}" e todo o histórico de operações?`)) return;
     try {
       const assetOperations = operationsByAsset.get(asset.id) || [];
       for (let i = 0; i < assetOperations.length; i += 400) {
@@ -1315,6 +1317,7 @@ function AssetCard({
   const quoteTime = quote ? formatQuoteTime(quote.updatedAt) : null;
   const isFund = asset.type === 'fund';
   const fiDescription = asset.type === 'fixed_income' ? fixedIncomeDescription(asset.fixedIncome) : '';
+  const display = assetDisplayName(asset, quote?.name);
 
   return (
     <button
@@ -1326,12 +1329,12 @@ function AssetCard({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <span className={cn('w-2 h-2 rounded-full shrink-0', info.barClass)} />
-            <p className="font-bold text-slate-900 dark:text-slate-100 truncate">{asset.name}</p>
+            <p className="font-bold text-slate-900 dark:text-slate-100 truncate">{display.title}</p>
           </div>
           <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-            {asset.ticker && (
-              <span className="text-[11px] font-bold tracking-wide text-slate-500 dark:text-slate-400">
-                {asset.ticker}
+            {display.subtitle && (
+              <span className="text-[11px] font-semibold tracking-wide text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
+                {display.subtitle}
               </span>
             )}
             {isFund && asset.fundCnpj && (
@@ -1559,6 +1562,7 @@ function InvestmentDetailModal({
   const canSell =
     info.usesQuotes || fundQuotaMode ? metrics.quantity > 1e-9 : metrics.invested > 0.005;
   const fiDescription = isFixedIncome ? fixedIncomeDescription(asset.fixedIncome) : '';
+  const display = assetDisplayName(asset, quote?.name);
   const fiBase = isFixedIncome && asset.fixedIncome ? fixedIncomeBaseLabel(asset.fixedIncome) : '';
   const fiEstimate = isFixedIncome
     ? estimateFixedIncome(asset, metrics.position.operations, indices, toIsoDate(new Date()))
@@ -1639,10 +1643,10 @@ function InvestmentDetailModal({
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100 break-words">{asset.name}</h2>
-                {asset.ticker && (
-                  <span className="text-xs font-bold tracking-wide px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                    {asset.ticker}
+                <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100 break-words">{display.title}</h2>
+                {display.subtitle && (
+                  <span className="text-xs font-semibold tracking-wide px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                    {display.subtitle}
                   </span>
                 )}
                 <span className={cn('text-[10px] font-bold px-2 py-0.5 rounded-full', info.chipClass)}>
@@ -2206,6 +2210,7 @@ function InvestmentsTable({
               const tone = pnlToneClass(metrics.pnl);
               const fiDescription =
                 asset.type === 'fixed_income' ? fixedIncomeDescription(asset.fixedIncome) : '';
+              const display = assetDisplayName(asset);
               return (
                 <tr
                   key={asset.id}
@@ -2224,12 +2229,12 @@ function InvestmentsTable({
                           }}
                           className="text-left text-sm font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors"
                         >
-                          {asset.name}
+                          {display.title}
                         </button>
                         <div className="flex items-center gap-1.5 flex-wrap mt-1">
-                          {asset.ticker && (
-                            <span className="text-[10px] font-bold tracking-wide text-slate-500 dark:text-slate-400">
-                              {asset.ticker}
+                          {display.subtitle && (
+                            <span className="text-[10px] font-semibold tracking-wide text-slate-500 dark:text-slate-400">
+                              {display.subtitle}
                             </span>
                           )}
                           {isFund && asset.fundCnpj && (

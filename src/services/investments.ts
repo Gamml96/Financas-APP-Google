@@ -25,6 +25,8 @@ export interface Investment {
   id: string;
   userId: string;
   name: string;
+  /** Apelido opcional; sem ele o nome é automático (ticker/produto) */
+  nickname?: string | null;
   ticker?: string;
   type: InvestmentType;
   /** Valor atual total (R$) para fundos e renda fixa — usado como fallback/override manual */
