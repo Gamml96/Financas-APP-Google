@@ -441,4 +441,148 @@ describe('correções da revisão (mustFix)', () => {
     expect(asset.daily[2].netContributed).toBe(11005);
     expect(asset.daily[2].value - asset.daily[2].netContributed).toBe(50);
   });
+
+  it('fundo com aporte só em R$ (quantity 0) vale pelo investido, nunca R$ 0', () => {
+    // Modelo atual (computePosition): fundo sem cotas nas operações é
+    // amount-only — investido é a soma dos amounts e o valor é o investido
+    // (manual ?? invested), sem conversão por cota. Mesmo com série de
+    // cotas disponível, o motor espelha isso: patrimônio = aportado,
+    // retorno 0, sinalizado amountOnly — nunca R$ 0 silencioso.
+    const fundo = buildAssetPerformance(
+      {
+        id: 'fundo-rs',
+        type: 'fund',
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 0, amount: 10000 },
+          { type: 'sell', date: '2026-01-03', quantity: 0, amount: 2000 },
+        ],
+        prices: [
+          { date: '2026-01-01', price: 10 },
+          { date: '2026-01-02', price: 11 },
+          { date: '2026-01-03', price: 11 },
+        ],
+      },
+      '2026-01-01',
+      '2026-01-03'
+    );
+    expect(fundo.excluded).toBe(false);
+    expect(fundo.amountOnly).toBe(true);
+    expect(fundo.daily.map((d) => d.value)).toEqual([10000, 10000, 8000]);
+    expect(fundo.daily.map((d) => d.netContributed)).toEqual([10000, 10000, 8000]);
+    expect(fundo.daily.map((d) => d.index)).toEqual([100, 100, 100]);
+
+    // Sem série de cotas também entra pelo investido, não some da curva.
+    const semCota = buildAssetPerformance(
+      {
+        id: 'fundo-sem-cota',
+        type: 'fund',
+        operations: [{ type: 'buy', date: '2026-01-01', quantity: 0, amount: 5000 }],
+        prices: null,
+      },
+      '2026-01-01',
+      '2026-01-03'
+    );
+    expect(semCota.excluded).toBe(false);
+    expect(semCota.daily.map((d) => d.value)).toEqual([5000, 5000, 5000]);
+
+    // Agregado: fundo parado em R$ 10.000 + ação 1.000 -> 1.200 (+20%).
+    // Peso do fundo entra no patrimônio e dilui o retorno: +200/11.000.
+    const acao = buildAssetPerformance(
+      stock({
+        id: 'acao2',
+        operations: [{ type: 'buy', date: '2026-01-01', quantity: 100, amount: 1000 }],
+        prices: [
+          { date: '2026-01-01', price: 10 },
+          { date: '2026-01-02', price: 12 },
+          { date: '2026-01-03', price: 12 },
+        ],
+      }),
+      '2026-01-01',
+      '2026-01-03'
+    );
+    const fundoParado = buildAssetPerformance(
+      {
+        id: 'fundo-parado',
+        type: 'fund',
+        operations: [{ type: 'buy', date: '2026-01-01', quantity: 0, amount: 10000 }],
+        prices: null,
+      },
+      '2026-01-01',
+      '2026-01-03'
+    );
+    const portfolio = aggregatePerformance([acao, fundoParado]);
+    expect(portfolio.daily.map((d) => d.value)).toEqual([11000, 11200, 11200]);
+    expect(portfolio.daily.map((d) => d.netContributed)).toEqual([11000, 11000, 11000]);
+    expect(portfolio.returnPct).toBeCloseTo(1.8182, 3);
+    expect(portfolio.gain).toBe(200);
+    expect(portfolio.excludedAssetIds).toEqual([]);
+  });
+
+  it('renda fixa: reconcile com quantidade de âncora não vira retorno nem dobra o aportado', () => {
+    // Aporte só em R$ (quantity 0, como a renda fixa nasce) e conferência
+    // informando quantidade de âncora + valor corrigido. Antes: delta=0
+    // (prevQuantity=0) fazia o salto virar retorno e applyOp somava
+    // qtyDiff x unit ao aportado, dobrando a conta.
+    const asset = buildAssetPerformance(
+      {
+        id: 'rf3',
+        type: 'fixed_income',
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 0, amount: 10000 },
+          {
+            type: 'adjust',
+            date: '2026-01-03',
+            quantity: 10000,
+            amount: 11055,
+            adjustMode: 'reconcile',
+          },
+        ],
+        values: [
+          { date: '2026-01-01', value: 10000 },
+          { date: '2026-01-02', value: 10050 },
+          { date: '2026-01-03', value: 11055 },
+          { date: '2026-01-04', value: 11110.275 },
+        ],
+      },
+      '2026-01-01',
+      '2026-01-04'
+    );
+    expect(asset.daily.map((d) => d.index)).toEqual([100, 100.5, 100.5, 101.0025]);
+    expect(asset.daily[2].adjusted).toBe(true);
+    // Aportado acompanha só o salto neutralizado (10.000 + 1.005), igual ao
+    // reconcile só de valor — não dobra para ~21.055.
+    expect(asset.daily[2].netContributed).toBe(11005);
+    expect(asset.daily[2].value - asset.daily[2].netContributed).toBe(50);
+    expect(asset.daily[3].netContributed).toBe(11005);
+
+    // Âncora antes da janela: aportado já nasce com o salto neutralizado.
+    const depois = buildAssetPerformance(
+      {
+        id: 'rf3',
+        type: 'fixed_income',
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 0, amount: 10000 },
+          {
+            type: 'adjust',
+            date: '2026-01-03',
+            quantity: 10000,
+            amount: 11055,
+            adjustMode: 'reconcile',
+          },
+        ],
+        values: [
+          { date: '2026-01-01', value: 10000 },
+          { date: '2026-01-02', value: 10050 },
+          { date: '2026-01-03', value: 11055 },
+          { date: '2026-01-04', value: 11110.275 },
+          { date: '2026-01-05', value: 11165.83 },
+        ],
+      },
+      '2026-01-04',
+      '2026-01-05'
+    );
+    expect(depois.daily.map((d) => d.netContributed)).toEqual([11005, 11005]);
+    expect(depois.daily[0].value - depois.daily[0].netContributed).toBeCloseTo(105.28, 2);
+    expect(depois.daily.map((d) => d.index)).toEqual([100, 100.5]);
+  });
 });

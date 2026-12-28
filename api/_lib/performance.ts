@@ -22,7 +22,9 @@
  * distorceria o patrimônio histórico antes de split/provento. Sem
  * `returnPrices`, o retorno usa o próprio close (só variação de preço).
  * Posição ainda sem preço conhecido é valorizada pelo custo médio
- * (backfill), nunca a R$ 0.
+ * (backfill), nunca a R$ 0. Fundo só em R$ (operações sem cotas, modelo
+ * amount-only de computePosition) vale pelo investido com retorno 0 e
+ * sinalização `amountOnly`, espelhando computeAssetMetrics.
  */
 
 export type PerformanceAssetType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_income';
@@ -92,6 +94,12 @@ export interface AssetPerformance {
   type: PerformanceAssetType;
   /** Fora da curva (sem histórico de preço/valor) */
   excluded: boolean;
+  /**
+   * Fundo só em R$ (operações sem cotas, como em computePosition): vale
+   * pelo investido, retorno 0 — a UI deve sinalizar que não acompanha a
+   * cota. Nunca vale R$ 0 silencioso.
+   */
+  amountOnly?: boolean;
   /** Primeiro dia com posição ou fluxo; null se nunca houve */
   firstDate: string | null;
   /**
@@ -220,8 +228,28 @@ export function buildAssetPerformance(
   }
   const hasValues = valueByDay.size > 0;
   const hasPrices = priceByDay.size > 0 || returnPriceByDay.size > 0;
-  if (!hasValues && !hasPrices) {
-    return { id: asset.id, type: asset.type, excluded: true, firstDate, reliableFrom, daily: [] };
+  // Fundo só em R$: mesma regra de computePosition — fundo em que nem toda
+  // operação tem cotas (quantity e unitPrice > 0) é amount-only, quantity 0
+  // e investido = soma dos amounts; computeAssetMetrics valora pelo
+  // investido (manual ?? invested), sem converter por cota. O motor
+  // espelha: patrimônio = investido, retorno 0, sinalizado em amountOnly.
+  // Sem isso, value = quantity x preço = R$ 0 distorceria patrimônio e o
+  // peso no TWR agregado. Série de valores do chamador tem precedência.
+  const nonAdjustOps = ops.filter((op) => op.type !== 'adjust');
+  const allOpsHaveQuotas =
+    nonAdjustOps.length > 0 &&
+    nonAdjustOps.every((op) => Number(op.quantity) > 0 && Number(op.unitPrice) > 0);
+  const amountOnlyFund = asset.type === 'fund' && !hasValues && ops.length > 0 && !allOpsHaveQuotas;
+  if (!hasValues && !hasPrices && !amountOnlyFund) {
+    return {
+      id: asset.id,
+      type: asset.type,
+      excluded: true,
+      amountOnly: false,
+      firstDate,
+      reliableFrom,
+      daily: [],
+    };
   }
 
   const opsByDay = new Map<string, PerformanceOperation[]>();
@@ -237,6 +265,8 @@ export function buildAssetPerformance(
   let quantity = 0;
   let totalCost = 0;
   let netContributed = 0;
+  /** Valor da posição em modo amount-only (fundo só em R$): o investido. */
+  let amountValue = 0;
   const avgCost = () => (quantity > 0 ? totalCost / quantity : 0);
 
   interface OpEffect {
@@ -245,15 +275,42 @@ export function buildAssetPerformance(
     reconcileQtyDiff: number;
     /** Reconcile só de valor (quantidade 0): salto neutralizado à parte */
     amountOnlyAdjust: boolean;
+    /** Salto de valor de ajuste amount-only (neutralizado, ganho não salta) */
+    adjustDelta: number;
   }
+  const noAdjust = { reconcileQtyDiff: 0, amountOnlyAdjust: false, adjustDelta: 0 };
   const applyOp = (op: PerformanceOperation): OpEffect => {
     const amount = Math.abs(Number(op.amount) || 0);
     const opQty = Math.max(0, Number(op.quantity) || 0);
+    if (amountOnlyFund) {
+      // Espelha computePosition (ramo não-ticker): buy soma, sell subtrai,
+      // adjust fixa o investido no amount informado. Reconcile move o
+      // aportado junto com o salto, para o ganho não saltar.
+      if (op.type === 'buy') {
+        amountValue += amount;
+        netContributed += amount;
+        return { flow: amount, ...noAdjust };
+      }
+      if (op.type === 'sell') {
+        amountValue = Math.max(0, amountValue - amount);
+        netContributed -= amount;
+        return { flow: -amount, ...noAdjust };
+      }
+      if (op.adjustMode === 'initial') {
+        amountValue = amount;
+        netContributed = amount;
+        return { flow: 0, ...noAdjust };
+      }
+      const adjustDelta = amount - amountValue;
+      amountValue = amount;
+      netContributed += adjustDelta;
+      return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta };
+    }
     if (op.type === 'buy') {
       quantity += opQty;
       totalCost += amount;
       netContributed += amount;
-      return { flow: amount, reconcileQtyDiff: 0, amountOnlyAdjust: false };
+      return { flow: amount, ...noAdjust };
     }
     if (op.type === 'sell') {
       const sold = Math.min(opQty, quantity);
@@ -264,30 +321,64 @@ export function buildAssetPerformance(
         totalCost = 0;
       }
       netContributed -= amount;
-      return { flow: -amount, reconcileQtyDiff: 0, amountOnlyAdjust: false };
+      return { flow: -amount, ...noAdjust };
     }
     if (op.adjustMode === 'initial') {
       quantity = opQty;
       totalCost = amount;
       // Reancora o aportado no custo informado: ganho anterior sai da conta.
       netContributed = amount;
-      return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: false };
+      return { flow: 0, ...noAdjust };
     }
     // reconcile: mantém o custo médio; aportado anda qtyDiff x custo médio,
     // para o ganho em R$ não saltar junto com a correção de quantidade.
-    if (opQty <= 0) return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true };
+    if (opQty <= 0) return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta: 0 };
+    if (hasValues && quantity <= 0) {
+      // Renda fixa nasceu só em R$ (quantity 0) e a conferência informa a
+      // quantidade de âncora: não é correção proporcional de posição
+      // existente, é estabelecimento de âncora (estimateFixedIncomeQuotas:
+      // cota base = valor/quantidade). Tratar como reconcile só de valor:
+      // o salto inteiro é neutralizado no loop e o aportado acompanha só
+      // o salto — somar qtyDiff x unit aqui dobraria o aportado.
+      quantity = opQty;
+      totalCost = amount;
+      return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta: 0 };
+    }
     const unit = avgCost() || Math.max(0, Number(op.unitPrice) || 0) || amount / opQty;
     const qtyDiff = opQty - quantity;
     quantity = opQty;
     totalCost = quantity * unit;
     netContributed += qtyDiff * unit;
-    return { flow: 0, reconcileQtyDiff: qtyDiff, amountOnlyAdjust: false };
+    return { flow: 0, reconcileQtyDiff: qtyDiff, amountOnlyAdjust: false, adjustDelta: 0 };
   };
 
-  // Operações anteriores à janela entram no estado inicial.
-  for (const op of ops) {
-    if (op.date >= from) break;
-    applyOp(op);
+  // Operações anteriores à janela entram no estado inicial. Reconcile só
+  // de valor/âncora pré-janela também neutraliza o salto no aportado,
+  // usando a série de valores em volta do dia do ajuste — senão o ganho
+  // já nasce distorcido no primeiro dia da janela.
+  const sortedValueEntries = [...valueByDay.entries()].sort();
+  const valueAtOrBefore = (day: string): number => {
+    let found = 0;
+    for (const [entryDay, value] of sortedValueEntries) {
+      if (entryDay > day) break;
+      found = value;
+    }
+    return found;
+  };
+  for (const [day, dayOps] of [...opsByDay.entries()].sort()) {
+    if (day >= from) break;
+    let flow = 0;
+    let amountOnlyAdjust = false;
+    let initialAdjust = false;
+    for (const op of dayOps) {
+      const effect = applyOp(op);
+      flow += effect.flow;
+      amountOnlyAdjust = amountOnlyAdjust || effect.amountOnlyAdjust;
+      if (op.type === 'adjust' && op.adjustMode === 'initial') initialAdjust = true;
+    }
+    if (hasValues && amountOnlyAdjust && !initialAdjust) {
+      netContributed += valueAtOrBefore(day) - flow - valueAtOrBefore(addDays(day, -1));
+    }
   }
 
   // Últimos preços conhecidos antes da janela (forward-fill inicial; quem
@@ -317,7 +408,11 @@ export function buildAssetPerformance(
 
   const raw: RawDaily[] = [];
   let prevQuantity = quantity;
-  let prevValue = hasValues ? lastValue : quantity * effClose();
+  let prevValue = hasValues
+    ? lastValue
+    : amountOnlyFund
+      ? Math.max(0, amountValue)
+      : quantity * effClose();
   let prevReturnValue = quantity * effReturn();
   for (const day of enumerateDays(from, to)) {
     const close = priceByDay.get(day);
@@ -333,6 +428,7 @@ export function buildAssetPerformance(
     let flow = 0;
     let reconcileQtyDiff = 0;
     let amountOnlyAdjust = false;
+    let adjustDelta = 0;
     let adjusted = false;
     let initialAdjust = false;
     for (const op of opsByDay.get(day) || []) {
@@ -340,14 +436,22 @@ export function buildAssetPerformance(
       flow += effect.flow;
       reconcileQtyDiff += effect.reconcileQtyDiff;
       amountOnlyAdjust = amountOnlyAdjust || effect.amountOnlyAdjust;
+      adjustDelta += effect.adjustDelta;
       if (op.type === 'adjust') adjusted = true;
       if (op.type === 'adjust' && op.adjustMode === 'initial') initialAdjust = true;
     }
 
-    const value = hasValues ? lastValue : quantity * effClose();
+    const value = hasValues
+      ? lastValue
+      : amountOnlyFund
+        ? Math.max(0, amountValue)
+        : quantity * effClose();
     let dailyReturn = 0;
     if (!initialAdjust && prevValue > 0) {
-      if (hasValues) {
+      if (amountOnlyFund) {
+        // Valor = investido: fluxo e salto de ajuste explicam tudo, retorno 0.
+        dailyReturn = (value - flow - adjustDelta - prevValue) / prevValue;
+      } else if (hasValues) {
         // Salto de reconcile não é retorno: com quantidade corrigida, o
         // salto esperado é proporcional à posição; só de valor, é o salto
         // inteiro acima do fluxo (e o aportado acompanha, ganho não salta).
@@ -381,6 +485,7 @@ export function buildAssetPerformance(
     id: asset.id,
     type: asset.type,
     excluded: false,
+    amountOnly: amountOnlyFund,
     firstDate,
     reliableFrom,
     daily: withIndex(raw),
