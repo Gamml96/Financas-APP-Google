@@ -8,7 +8,17 @@
  */
 
 import type { FixedIncomeConfig, FixedIncomeQuotaEstimate } from './fixedIncome';
-import { isValidTesouroBondRef, type TesouroBondRef } from './tesouro';
+import {
+  computeTesouroCurve,
+  isValidContractedRate,
+  isValidTesouroBondRef,
+  type TesouroBondRef,
+  type TesouroCurve,
+  type TesouroCurveIndices,
+  type TesouroLot,
+} from './tesouro';
+
+export type { TesouroCurve, TesouroLot };
 
 export type { TesouroBondRef };
 
@@ -60,8 +70,10 @@ export interface InvestmentOperation {
   unitPrice: number;
   /** Valor total da operação em R$ */
   amount: number;
-  /** Data-base da cota usada na conversão (fundos), YYYY-MM-DD */
+  /** Data-base da cota/PU usada na conversão (fundos/Tesouro), YYYY-MM-DD */
   quotaDate?: string;
+  /** Tesouro: taxa contratada da compra em % a.a. (Selic: ágio/deságio) */
+  contractedRate?: number | null;
   /** Ajuste: 'reconcile' (conferência) ou 'initial' (posição inicial). Só em type='adjust' */
   adjustMode?: InvestmentAdjustMode;
   /** Ajuste: quanto a posição em R$ foi corrigida em relação à estimativa do app */
@@ -226,6 +238,8 @@ export interface InvestmentPosition {
   fundQuotaMode?: boolean;
   /** true quando a posição é Tesouro Direto (quantidade de títulos) */
   tesouroMode?: boolean;
+  /** Lotes de compra do Tesouro com taxa contratada (restante após resgates) */
+  tesouroLots?: TesouroLot[];
   /** Ajuste de posição mais recente que ainda vale (ignora ajustes de data futura) */
   anchor?: PositionAnchor | null;
 }
@@ -335,6 +349,14 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
     let totalCost = 0;
     let averageCost = 0;
     let realizedGain = 0;
+    // Lotes do Tesouro com taxa contratada: resgate baixa proporcionalmente
+    // de todos os lotes (sem FIFO), mantendo a curva coerente com a posição.
+    let tesouroLots: TesouroLot[] = [];
+    const scaleLots = (factor: number) => {
+      tesouroLots = tesouroLots
+        .map((lot) => ({ ...lot, quantity: lot.quantity * factor, amount: lot.amount * factor }))
+        .filter((lot) => lot.quantity > 1e-9);
+    };
 
     for (const op of sorted) {
       const opQuantity = Math.max(0, Number(op.quantity) || 0);
@@ -342,15 +364,47 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
       const opUnitPrice = Math.max(0, Number(op.unitPrice) || 0);
 
       if (op.type === 'adjust') {
+        const quantityBefore = quantity;
         const state = { quantity, totalCost, averagePrice: averageCost };
         applyAdjust(state, op);
         quantity = state.quantity;
         totalCost = state.totalCost;
         averageCost = state.averagePrice;
+        if (tesouroMode) {
+          if (adjustModeOf(op) === 'initial') {
+            tesouroLots =
+              isValidContractedRate(op.contractedRate) && quantity > 0 && totalCost > 0
+                ? [
+                    {
+                      date: toIsoDate(op.date),
+                      quantity,
+                      amount: totalCost,
+                      contractedRate: op.contractedRate,
+                    },
+                  ]
+                : [];
+          } else if (quantityBefore > 0) {
+            scaleLots(quantity / quantityBefore);
+          } else if (
+            isValidContractedRate(op.contractedRate) &&
+            quantity > 0 &&
+            totalCost > 0
+          ) {
+            tesouroLots = [
+              {
+                date: toIsoDate(op.date),
+                quantity,
+                amount: totalCost,
+                contractedRate: op.contractedRate,
+              },
+            ];
+          }
+        }
         continue;
       }
 
       if (op.type === 'sell') {
+        const quantityBefore = quantity;
         const soldQuantity = Math.min(opQuantity, quantity);
         const proceeds = opQuantity > 0 ? amount * (soldQuantity / opQuantity) : 0;
         realizedGain += proceeds - soldQuantity * averageCost;
@@ -359,13 +413,24 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
           quantity = 0;
           totalCost = 0;
           averageCost = 0;
+          tesouroLots = [];
         } else {
           totalCost = quantity * averageCost;
+          if (tesouroMode && quantityBefore > 0) scaleLots(quantity / quantityBefore);
         }
       } else {
-        totalCost += amount > 0 ? amount : opQuantity * opUnitPrice;
+        const cost = amount > 0 ? amount : opQuantity * opUnitPrice;
+        totalCost += cost;
         quantity += opQuantity;
         averageCost = quantity > 0 ? totalCost / quantity : 0;
+        if (tesouroMode && isValidContractedRate(op.contractedRate) && opQuantity > 0 && cost > 0) {
+          tesouroLots.push({
+            date: toIsoDate(op.date),
+            quantity: opQuantity,
+            amount: cost,
+            contractedRate: op.contractedRate,
+          });
+        }
       }
     }
 
@@ -377,6 +442,7 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
       operations: sorted,
       fundQuotaMode: !tesouroMode,
       tesouroMode,
+      tesouroLots: tesouroMode ? tesouroLots : undefined,
       anchor: findLatestAnchor(sorted)?.anchor ?? null,
     };
   }
@@ -481,6 +547,8 @@ export interface AssetMetrics {
   referenceDate: string | null;
   /** Cotas calculadas de renda fixa (cota virtual base R$ 1,00) */
   fixedIncomeQuotas?: FixedIncomeQuotaEstimate | null;
+  /** Curva × mercado do Tesouro (null sem taxa contratada em toda a posição) */
+  tesouroCurve?: TesouroCurve | null;
   /** Ajuste de posição mais recente que vale hoje */
   lastAdjust: AdjustInfo | null;
   /** Total já corrigido por ajustes de posição (R$ e unidades/cotas) */
@@ -511,8 +579,12 @@ export interface AssetMetricsOptions {
   fixedIncomeEstimate?: number | null;
   /** Cotas calculadas de renda fixa */
   fixedIncomeQuotas?: FixedIncomeQuotaEstimate | null;
-  /** PU de venda atual do Tesouro Direto */
-  tesouroQuote?: { puSell: number; date?: string | null } | null;
+  /** PU de venda atual do Tesouro Direto (+ taxa de compra atual) */
+  tesouroQuote?: { puSell: number; date?: string | null; rateBuy?: number | null } | null;
+  /** Índices BCB para o valor na curva do Tesouro (IPCA/Selic) */
+  tesouroIndices?: TesouroCurveIndices | null;
+  /** Hoje (YYYY-MM-DD) para a curva; padrão: data local */
+  todayIso?: string;
 }
 
 function readManualValue(asset: Investment): number | null {
@@ -668,6 +740,23 @@ export function computeAssetMetrics(
     const currentValue = manual ?? marketValue ?? Math.max(0, position.invested);
     const pnl = currentValue - position.invested;
     const pnlPct = position.invested > 0 ? (pnl / position.invested) * 100 : 0;
+    // Curva × mercado fica dentro do card/detalhe; o valor atual e a
+    // rentabilidade seguem pela marcação a mercado (PU de venda).
+    const tesouroCurve =
+      isValidTesouroBondRef(asset.tesouro)
+        ? computeTesouroCurve({
+            family: asset.tesouro.family,
+            lots: position.tesouroLots || [],
+            quantity: position.quantity,
+            marketValue,
+            currentRate:
+              validQuote && typeof validQuote.rateBuy === 'number' && isFinite(validQuote.rateBuy)
+                ? validQuote.rateBuy
+                : null,
+            indices: options.tesouroIndices,
+            todayIso: options.todayIso || toIsoDate(new Date()),
+          })
+        : null;
     return {
       position,
       quantity: position.quantity,
@@ -684,6 +773,7 @@ export function computeAssetMetrics(
       estimatedValue: marketValue,
       referenceDate: validQuote?.date || null,
       fixedIncomeQuotas: null,
+      tesouroCurve,
       lastAdjust,
       adjustCorrections,
     };

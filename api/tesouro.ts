@@ -6,6 +6,10 @@
  *                  puBuy, puSell }], stale, fetchedAt }
  * GET /api/tesouro?bonds=selic|2029-03-01,prefixado|2031-01-01
  *   -> { quotes: { "selic|2029-03-01": {...} }, errors: [...], stale }
+ * GET /api/tesouro?bond=ipca|2032-08-15&date=2024-03-10
+ *   -> { puSell, puDate, exact } — PU de venda na data (ou anterior mais
+ *      próximo) para derivar a quantidade de uma compra/resgate pelo valor;
+ *      sem PU até a data, puSell null (quantidade manual).
  *
  * Fonte: Tesouro Transparente (ver api/_lib/tesouro.ts). Endpoint interno
  * autenticado como /api/history: sem sessão na whitelist, 401/403 antes
@@ -19,6 +23,7 @@ import { brazilTodayIso } from './_lib/cvmFunds.js';
 import { SessionAuthError, requireAllowedSession } from './_lib/sessionAuth.js';
 import {
   loadTesouroBonds,
+  loadTesouroPuForDate,
   parseTesouroBondKey,
   tesouroBondKey,
   tesouroCatalog,
@@ -50,6 +55,34 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     console.error('[tesouro] falha de auth:', error instanceof Error ? error.message : error);
     res.setHeader('Cache-Control', 'no-store');
     return res.status(503).json({ error: 'auth-unavailable' });
+  }
+
+  const rawBond = firstString(req.query.bond).trim();
+  const rawDate = firstString(req.query.date).trim();
+  if (rawBond || rawDate) {
+    const ref = parseTesouroBondKey(rawBond);
+    if (!ref || !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      return res.status(400).json({ error: 'invalid-bond-date' });
+    }
+    if (rawDate > brazilTodayIso()) {
+      return res.status(400).json({ error: 'future-date' });
+    }
+    try {
+      const picked = await loadTesouroPuForDate(ref, rawDate);
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return res.status(200).json(
+        picked
+          ? { puSell: picked.puSell, puDate: picked.puDate, exact: picked.exact }
+          : { puSell: null, puDate: null, exact: false }
+      );
+    } catch (error) {
+      console.error(
+        '[tesouro] falha ao consultar PU na data:',
+        error instanceof Error ? error.message : error
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(502).json({ error: 'tesouro-unavailable' });
+    }
   }
 
   const rawBonds = firstString(req.query.bonds).trim();

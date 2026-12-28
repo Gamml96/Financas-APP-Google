@@ -568,3 +568,39 @@ export function validateTesouroInput(
   }
   return { ok: true, value: { provided: true, value: { family, maturity } } };
 }
+
+export interface ContractedRateFieldInput {
+  provided: boolean;
+  value: number | null;
+}
+
+/**
+ * Valida `contractedRate` (taxa contratada da compra do Tesouro, % a.a.;
+ * Selic = ágio/deságio, pode ser negativo). Ausente = não fornecido (PATCH
+ * preserva); null = limpar (posição fica sem curva); número fora da faixa
+ * ou não-número = erro.
+ */
+export function validateContractedRateInput(
+  body: Record<string, unknown>
+): ValidationResult<ContractedRateFieldInput> {
+  const provided = Object.prototype.hasOwnProperty.call(body, 'contractedRate');
+  if (!provided) return { ok: true, value: { provided: false, value: null } };
+  const raw = body.contractedRate;
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: { provided: true, value: null } };
+  }
+  const parsed =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim() !== ''
+        ? Number(raw.trim())
+        : NaN;
+  if (!Number.isFinite(parsed) || parsed <= -100 || parsed > 1000) {
+    return {
+      ok: false,
+      message:
+        '"contractedRate" deve ser a taxa contratada em % ao ano (ex.: 8.25; no Tesouro Selic é o ágio/deságio, ex.: 0.06 ou -0.05).',
+    };
+  }
+  return { ok: true, value: { provided: true, value: parsed } };
+}

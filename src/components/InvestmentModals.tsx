@@ -47,6 +47,7 @@ import {
 } from '../services/investmentFunds';
 import {
   fetchTesouroCatalog,
+  isValidContractedRate,
   isValidTesouroBondRef,
   parseTesouroBondKey,
   tesouroBondKey,
@@ -66,6 +67,13 @@ function formatIsoDateBR(iso: string | null | undefined): string {
   if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '—';
   const [y, m, d] = iso.split('-');
   return `${d}/${m}/${y}`;
+}
+
+/** Rótulo do campo de taxa contratada por família do Tesouro. */
+function contractedRateLabel(family: TesouroBondRef['family'] | undefined): string {
+  if (family === 'selic') return 'Ágio/deságio contratado (% a.a.)';
+  if (family === 'ipca') return 'Taxa contratada — IPCA + (% a.a.)';
+  return 'Taxa contratada (% a.a.)';
 }
 
 function formatQuota(value: number): string {
@@ -126,9 +134,12 @@ export interface AssetFormPayload {
 export interface InitialOperationPayload {
   type: 'buy';
   date: Date;
+  /** Tesouro: 0 = derivar pelo PU oficial do dia da compra */
   quantity: number;
   unitPrice: number;
   amount: number;
+  /** Tesouro: taxa contratada da compra em % a.a. */
+  contractedRate?: number | null;
 }
 
 interface InvestmentAssetModalProps {
@@ -161,6 +172,7 @@ export function InvestmentAssetModal({
   const [initialQuantity, setInitialQuantity] = useState('');
   const [initialPrice, setInitialPrice] = useState('');
   const [initialAmount, setInitialAmount] = useState('');
+  const [initialRate, setInitialRate] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -475,15 +487,20 @@ export function InvestmentAssetModal({
             amount: Math.round(quantity * unitPrice * 100) / 100,
           };
         }
-      } else if (isTesouro && (initialQuantity.trim() || initialAmount.trim())) {
-        const quantity = parseDecimalInput(initialQuantity);
+      } else if (isTesouro && (initialQuantity.trim() || initialAmount.trim() || initialRate.trim())) {
         const amount = parseDecimalInput(initialAmount);
-        if (!isFinite(quantity) || quantity <= 0) {
-          setError('Informe a quantidade de títulos (aceita fração, ex.: 0,35).');
-          return;
-        }
+        const contractedRate = parseDecimalInput(initialRate);
+        const quantity = initialQuantity.trim() ? parseDecimalInput(initialQuantity) : 0;
         if (!isFinite(amount) || amount <= 0) {
           setError('Informe o valor pago pelos títulos.');
+          return;
+        }
+        if (!isValidContractedRate(contractedRate)) {
+          setError('Informe a taxa contratada da compra em % ao ano (ex.: 8,25; no Selic, o ágio/deságio).');
+          return;
+        }
+        if (initialQuantity.trim() && (!isFinite(quantity) || quantity <= 0)) {
+          setError('Quantidade de títulos inválida. Deixe em branco para derivar pelo PU do dia.');
           return;
         }
         const roundedAmount = Math.round(amount * 100) / 100;
@@ -491,8 +508,9 @@ export function InvestmentAssetModal({
           type: 'buy',
           date: fromIsoDate(initialDate),
           quantity,
-          unitPrice: Math.round((roundedAmount / quantity) * 1e8) / 1e8,
+          unitPrice: quantity > 0 ? Math.round((roundedAmount / quantity) * 1e8) / 1e8 : 0,
           amount: roundedAmount,
+          contractedRate,
         };
       } else if (initialAmount.trim()) {
         const amount = parseDecimalInput(initialAmount);
@@ -1163,7 +1181,7 @@ export function InvestmentAssetModal({
                 {isFund
                   ? 'O valor será convertido em cotas pela cota da CVM na data informada.'
                   : isTesouro
-                    ? 'Informe a quantidade de títulos (aceita fração) e o valor pago.'
+                    ? 'Informe o valor pago e a taxa contratada; a quantidade é derivada pelo PU oficial do dia da compra (ou informe a quantidade do extrato).'
                     : 'Pode deixar em branco e lançar depois dentro do investimento.'}
               </p>
             </div>
@@ -1187,20 +1205,6 @@ export function InvestmentAssetModal({
             {isTesouro ? (
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor="investment-initial-qty" className={labelClass}>
-                    Quantidade de títulos
-                  </label>
-                  <input
-                    id="investment-initial-qty"
-                    type="text"
-                    inputMode="decimal"
-                    value={initialQuantity}
-                    onChange={(e) => setInitialQuantity(e.target.value)}
-                    placeholder="Ex.: 0,35"
-                    className={inputClass}
-                  />
-                </div>
-                <div>
                   <label htmlFor="investment-initial-amount" className={labelClass}>
                     Valor pago (R$)
                   </label>
@@ -1211,6 +1215,34 @@ export function InvestmentAssetModal({
                     value={initialAmount}
                     onChange={(e) => setInitialAmount(e.target.value)}
                     placeholder="Ex.: 5000,00"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="investment-initial-rate" className={labelClass}>
+                    {contractedRateLabel(selectedTesouro?.family)}
+                  </label>
+                  <input
+                    id="investment-initial-rate"
+                    type="text"
+                    inputMode="decimal"
+                    value={initialRate}
+                    onChange={(e) => setInitialRate(e.target.value)}
+                    placeholder={selectedTesouro?.family === 'selic' ? 'Ex.: 0,06' : 'Ex.: 8,25'}
+                    className={inputClass}
+                  />
+                </div>
+                <div className="col-span-2">
+                  <label htmlFor="investment-initial-qty" className={labelClass}>
+                    Quantidade de títulos (opcional)
+                  </label>
+                  <input
+                    id="investment-initial-qty"
+                    type="text"
+                    inputMode="decimal"
+                    value={initialQuantity}
+                    onChange={(e) => setInitialQuantity(e.target.value)}
+                    placeholder="Em branco = derivar pelo PU do dia da compra"
                     className={inputClass}
                   />
                 </div>
@@ -1306,9 +1338,12 @@ export function InvestmentAssetModal({
 export interface OperationFormPayload {
   type: InvestmentOperationType;
   date: Date;
+  /** Tesouro compra/resgate: 0 = derivar pelo PU oficial do dia */
   quantity: number;
   unitPrice: number;
   amount: number;
+  /** Tesouro: taxa contratada da compra em % a.a. (null limpa) */
+  contractedRate?: number | null;
   /** Ajuste: 'reconcile' (conferência) ou 'initial' (posição inicial) */
   adjustMode?: InvestmentAdjustMode;
 }
@@ -1376,6 +1411,11 @@ export function InvestmentOperationModal({
   const [amount, setAmount] = useState(
     operation ? String(operation.amount ?? 0).replace('.', ',') : ''
   );
+  const [contractedRate, setContractedRate] = useState(
+    operation && typeof operation.contractedRate === 'number'
+      ? String(operation.contractedRate).replace('.', ',')
+      : ''
+  );
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -1390,6 +1430,7 @@ export function InvestmentOperationModal({
   const parsedQuantity = parseDecimalInput(quantity);
   const parsedPrice = parseDecimalInput(unitPrice);
   const parsedAmount = parseDecimalInput(amount);
+  const parsedRate = parseDecimalInput(contractedRate);
   const total = isFinite(parsedQuantity) && parsedQuantity > 0 && isFinite(parsedPrice) && parsedPrice > 0
     ? parsedQuantity * parsedPrice
     : 0;
@@ -1486,6 +1527,10 @@ export function InvestmentOperationModal({
           setError('Em "Redefinir posição", informe também o valor na corretora.');
           return;
         }
+        if (isTesouro && contractedRate.trim() && !isValidContractedRate(parsedRate)) {
+          setError('Taxa contratada inválida. Informe em % ao ano ou deixe em branco.');
+          return;
+        }
         setSaving(true);
         try {
           await onSubmit({
@@ -1494,6 +1539,11 @@ export function InvestmentOperationModal({
             quantity: parsedQuantity,
             unitPrice: adjAmount > 0 ? Math.round((adjAmount / parsedQuantity) * 1e8) / 1e8 : 0,
             amount: adjAmount,
+            contractedRate: isTesouro
+              ? contractedRate.trim()
+                ? parsedRate
+                : null
+              : undefined,
             adjustMode,
           });
           onClose();
@@ -1564,15 +1614,23 @@ export function InvestmentOperationModal({
     }
 
     if (isTesouro) {
-      if (!isFinite(parsedQuantity) || parsedQuantity <= 0) {
-        setError('Informe a quantidade de títulos (aceita fração, ex.: 0,35).');
-        return;
-      }
       if (!isFinite(parsedAmount) || parsedAmount <= 0) {
         setError(`Informe o valor ${isBuy ? 'pago' : 'resgatado'} maior que zero.`);
         return;
       }
-      if (!isBuy && parsedQuantity > basePosition.quantity + 1e-9) {
+      if (isBuy && !isValidContractedRate(parsedRate)) {
+        setError(
+          'Informe a taxa contratada da compra em % ao ano (ex.: 8,25; no Selic, o ágio/deságio).'
+        );
+        return;
+      }
+      // Quantidade opcional: em branco, deriva pelo PU oficial do dia.
+      const hasQuantity = quantity.trim().length > 0;
+      if (hasQuantity && (!isFinite(parsedQuantity) || parsedQuantity <= 0)) {
+        setError('Quantidade de títulos inválida. Deixe em branco para derivar pelo PU do dia.');
+        return;
+      }
+      if (!isBuy && hasQuantity && parsedQuantity > basePosition.quantity + 1e-9) {
         setError(
           editing
             ? `Você possui apenas ${formatQuantity(basePosition.quantity)} títulos fora este lançamento.`
@@ -1581,14 +1639,17 @@ export function InvestmentOperationModal({
         return;
       }
       const roundedAmount = Math.round(parsedAmount * 100) / 100;
+      const finalQuantity = hasQuantity ? parsedQuantity : 0;
       setSaving(true);
       try {
         await onSubmit({
           type: opType,
           date: fromIsoDate(date),
-          quantity: parsedQuantity,
-          unitPrice: Math.round((roundedAmount / parsedQuantity) * 1e8) / 1e8,
+          quantity: finalQuantity,
+          unitPrice:
+            finalQuantity > 0 ? Math.round((roundedAmount / finalQuantity) * 1e8) / 1e8 : 0,
           amount: roundedAmount,
+          contractedRate: isBuy ? parsedRate : null,
         });
         onClose();
       } catch (err) {
@@ -1792,11 +1853,80 @@ export function InvestmentOperationModal({
           />
         </div>
 
-        {usesQuotes || isTesouro || (isAdjust && asset.type !== 'fixed_income') ? (
+        {isTesouro ? (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="operation-price" className={labelClass}>
+                  {isAdjust
+                    ? 'Valor total (R$)'
+                    : isBuy
+                      ? 'Valor pago (R$)'
+                      : 'Valor resgatado (R$)'}
+                </label>
+                <input
+                  id="operation-price"
+                  type="text"
+                  inputMode="decimal"
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                  placeholder="Ex.: 5000,00"
+                  className={inputClass}
+                  autoFocus
+                />
+              </div>
+              {!isSell && (
+                <div>
+                  <label htmlFor="operation-rate" className={labelClass}>
+                    {contractedRateLabel(
+                      isValidTesouroBondRef(asset.tesouro) ? asset.tesouro.family : undefined
+                    )}
+                    {isAdjust ? ' (opcional)' : ''}
+                  </label>
+                  <input
+                    id="operation-rate"
+                    type="text"
+                    inputMode="decimal"
+                    value={contractedRate}
+                    onChange={(e) => setContractedRate(e.target.value)}
+                    placeholder={
+                      isValidTesouroBondRef(asset.tesouro) && asset.tesouro.family === 'selic'
+                        ? 'Ex.: 0,06'
+                        : 'Ex.: 8,25'
+                    }
+                    className={inputClass}
+                  />
+                </div>
+              )}
+            </div>
+            <div>
+              <label htmlFor="operation-quantity" className={labelClass}>
+                Quantidade de títulos{isAdjust ? '' : ' (opcional)'}
+              </label>
+              <input
+                id="operation-quantity"
+                type="text"
+                inputMode="decimal"
+                value={quantity}
+                onChange={(e) => setQuantity(e.target.value)}
+                placeholder={
+                  isAdjust ? 'Ex.: 0,35' : 'Em branco = derivar pelo PU oficial do dia'
+                }
+                className={inputClass}
+              />
+              {!isAdjust && (
+                <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1.5">
+                  Sem quantidade, ela é calculada pelo PU de venda oficial da data da operação
+                  (ou do dia útil anterior). Informe a do extrato se quiser o número exato.
+                </p>
+              )}
+            </div>
+          </div>
+        ) : usesQuotes || (isAdjust && asset.type !== 'fixed_income') ? (
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label htmlFor="operation-quantity" className={labelClass}>
-                {isTesouro ? 'Quantidade de títulos' : 'Quantidade'}
+                Quantidade
                 {isAdjust && asset.type === 'fund' ? ' (opcional)' : ''}
               </label>
               <input
@@ -1805,30 +1935,22 @@ export function InvestmentOperationModal({
                 inputMode="decimal"
                 value={quantity}
                 onChange={(e) => setQuantity(e.target.value)}
-                placeholder={isTesouro ? 'Ex.: 0,35' : 'Ex.: 10'}
+                placeholder="Ex.: 10"
                 className={inputClass}
                 autoFocus
               />
             </div>
             <div>
               <label htmlFor="operation-price" className={labelClass}>
-                {isAdjust
-                  ? 'Valor total (R$)'
-                  : isTesouro
-                    ? isBuy
-                      ? 'Valor pago (R$)'
-                      : 'Valor resgatado (R$)'
-                    : 'Preço unitário (R$)'}
+                {isAdjust ? 'Valor total (R$)' : 'Preço unitário (R$)'}
               </label>
               <input
                 id="operation-price"
                 type="text"
                 inputMode="decimal"
-                value={isAdjust || isTesouro ? amount : unitPrice}
-                onChange={(e) =>
-                  isAdjust || isTesouro ? setAmount(e.target.value) : setUnitPrice(e.target.value)
-                }
-                placeholder={isAdjust || isTesouro ? 'Ex.: 1000,00' : 'Ex.: 35,50'}
+                value={isAdjust ? amount : unitPrice}
+                onChange={(e) => (isAdjust ? setAmount(e.target.value) : setUnitPrice(e.target.value))}
+                placeholder={isAdjust ? 'Ex.: 1000,00' : 'Ex.: 35,50'}
                 className={inputClass}
               />
             </div>

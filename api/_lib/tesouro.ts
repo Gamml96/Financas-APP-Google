@@ -660,3 +660,73 @@ function refreshSeries(
   seriesInflight.set(key, promise);
   return promise;
 }
+
+// ---------------------------------------------------------------------------
+// PU na data da operação (derivação de quantidade) e taxa contratada
+// ---------------------------------------------------------------------------
+
+/**
+ * Taxa contratada da compra em % a.a.: Prefixado = taxa total, IPCA+ = juro
+ * real, Selic = ágio/deságio sobre a Selic (pode ser negativo). Faixa larga
+ * só para barrar erro de digitação; o fator (1 + taxa) exige taxa > -100.
+ */
+export function isValidContractedRate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > -100 && value <= 1000;
+}
+
+export interface TesouroPuOnDate {
+  /** PU de venda usado (R$ por título) */
+  puSell: number;
+  /** Data-base do PU (YYYY-MM-DD); pode ser anterior à operação */
+  puDate: string;
+  /** true quando o PU é exatamente da data pedida */
+  exact: boolean;
+}
+
+/**
+ * Último PU publicado até a data (fim de semana/feriado usa o anterior).
+ * Sem ponto até a data, retorna null — quem chama pede quantidade manual,
+ * nunca inventa PU.
+ */
+export function pickTesouroPuOnOrBefore(
+  points: Array<[string, number]>,
+  dateIso: string
+): TesouroPuOnDate | null {
+  let best: [string, number] | null = null;
+  for (const point of points) {
+    if (point[0] > dateIso) break;
+    if (point[1] > 0) best = point;
+  }
+  if (!best) return null;
+  return { puSell: best[1], puDate: best[0], exact: best[0] === dateIso };
+}
+
+/**
+ * Quantidade de títulos derivada do valor e do PU do dia da operação.
+ * Usa o PU de venda da série oficial (a série histórica guardada é a de
+ * venda); o extrato pode diferir pelo spread compra/venda do dia.
+ */
+export function deriveTesouroQuantity(
+  amount: number,
+  points: Array<[string, number]>,
+  dateIso: string
+): { quantity: number; puSell: number; puDate: string; exact: boolean } | null {
+  if (!(amount > 0)) return null;
+  const picked = pickTesouroPuOnOrBefore(points, dateIso);
+  if (!picked) return null;
+  return {
+    quantity: Math.round((amount / picked.puSell) * 1e8) / 1e8,
+    puSell: picked.puSell,
+    puDate: picked.puDate,
+    exact: picked.exact,
+  };
+}
+
+/** PU de venda na data (ou anterior mais próximo) via série oficial. */
+export async function loadTesouroPuForDate(
+  ref: TesouroBondRef,
+  dateIso: string
+): Promise<TesouroPuOnDate | null> {
+  const byKey = await loadTesouroSeries([ref], dateIso, dateIso);
+  return pickTesouroPuOnOrBefore(byKey[tesouroBondKey(ref)] || [], dateIso);
+}

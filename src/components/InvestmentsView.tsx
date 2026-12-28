@@ -84,10 +84,14 @@ import {
   type FundQuoteTarget,
 } from '../services/investmentFunds';
 import {
+  deriveTesouroQuantity,
+  fetchTesouroPuForDate,
   fetchTesouroQuotes,
+  isValidContractedRate,
   isValidTesouroBondRef,
   loadCachedTesouroQuotes,
   tesouroBondKey,
+  tesouroContractedRateLabel,
   type TesouroBondQuote,
   type TesouroBondRef,
 } from '../services/tesouro';
@@ -220,6 +224,51 @@ async function getFundConversion(
     quotaDate: quote.date,
     quota: quote.quota,
     date: quote.date,
+  };
+}
+
+interface TesouroConversion {
+  quantity: number;
+  unitPrice: number;
+  quotaDate: string;
+  exact: boolean;
+}
+
+/**
+ * Deriva a quantidade de títulos pelo PU de venda oficial do dia da
+ * operação (ou anterior mais próximo). Sem PU até a data, erro pedindo a
+ * quantidade manual — nunca inventa quantidade.
+ */
+async function getTesouroConversion(
+  ref: TesouroBondRef,
+  date: Date,
+  amount: number
+): Promise<TesouroConversion> {
+  const dateIso = toIsoDate(date);
+  if (!dateIso) throw new Error('Data da operação inválida.');
+  if (dateIso > toIsoDate(new Date())) {
+    throw new Error('Data futura não tem PU para derivar a quantidade; informe a quantidade manualmente.');
+  }
+  let picked;
+  try {
+    picked = await fetchTesouroPuForDate(ref, dateIso);
+  } catch (error) {
+    console.warn('[investments] falha ao consultar PU do Tesouro na data:', error);
+    throw new Error('Não foi possível consultar o PU do Tesouro agora. Tente novamente ou informe a quantidade manualmente.');
+  }
+  const derived = picked
+    ? deriveTesouroQuantity(amount, [[picked.puDate, picked.puSell]], dateIso)
+    : null;
+  if (!derived) {
+    throw new Error(
+      `Não encontrei PU oficial deste título até ${formatIsoDateBR(dateIso)} para derivar a quantidade. Informe a quantidade de títulos manualmente.`
+    );
+  }
+  return {
+    quantity: derived.quantity,
+    unitPrice: derived.puSell,
+    quotaDate: derived.puDate,
+    exact: derived.exact,
   };
 }
 
@@ -517,7 +566,17 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
 
   const indicesFrom = useMemo(() => {
     let earliest = '';
-    for (const asset of fixedIncomeAssets) {
+    // Curva do Tesouro IPCA+/Selic também usa as séries do BCB desde a compra
+    const curveAssets = assets.filter(
+      (asset) =>
+        asset.type === 'fixed_income' &&
+        isValidTesouroBondRef(asset.tesouro) &&
+        asset.tesouro.family !== 'prefixado' &&
+        (operationsByAsset.get(asset.id) || []).some((op) =>
+          isValidContractedRate(op.contractedRate)
+        )
+    );
+    for (const asset of [...fixedIncomeAssets, ...curveAssets]) {
       for (const op of operationsByAsset.get(asset.id) || []) {
         const iso = toIsoDate(op.date);
         if (!iso) continue;
@@ -525,7 +584,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       }
     }
     return earliest;
-  }, [fixedIncomeAssets, operationsByAsset]);
+  }, [assets, fixedIncomeAssets, operationsByAsset]);
 
   const refreshIndices = async (force = false) => {
     if (!indicesFrom) return;
@@ -578,7 +637,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       let fundQuota: { quota: number; date?: string | null } | null = null;
       let fixedIncomeEstimate: number | null = null;
       let fixedIncomeQuotas: FixedIncomeQuotaEstimate | null = null;
-      let tesouroQuote: { puSell: number; date?: string | null } | null = null;
+      let tesouroQuote: { puSell: number; date?: string | null; rateBuy?: number | null } | null = null;
 
       if (isTickerInvestment(asset.type)) {
         // cotações de renda variável já vêm em quote
@@ -587,7 +646,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         if (fq) fundQuota = { quota: fq.quota, date: fq.date };
       } else if (asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro)) {
         const quote = tesouroQuotes[tesouroBondKey(asset.tesouro)];
-        if (quote) tesouroQuote = { puSell: quote.puSell, date: quote.date };
+        if (quote) tesouroQuote = { puSell: quote.puSell, date: quote.date, rateBuy: quote.rateBuy };
       } else if (asset.type === 'fixed_income') {
         const estimate = estimateFixedIncome(asset, ops, indices, todayIso);
         fixedIncomeEstimate = estimate ? estimate.value : null;
@@ -601,6 +660,8 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           fixedIncomeEstimate,
           fixedIncomeQuotas,
           tesouroQuote,
+          tesouroIndices: indices,
+          todayIso,
         })
       );
     }
@@ -709,6 +770,19 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     }
 
     let convertedInitial: (InitialOperationPayload & { quotaDate?: string }) | undefined = initialOperation;
+    if (initialOperation && tesouroRef && !(initialOperation.quantity > 0)) {
+      const conversion = await getTesouroConversion(
+        tesouroRef,
+        initialOperation.date,
+        initialOperation.amount
+      );
+      convertedInitial = {
+        ...initialOperation,
+        quantity: conversion.quantity,
+        unitPrice: conversion.unitPrice,
+        quotaDate: conversion.quotaDate,
+      };
+    }
     if (initialOperation && isFund) {
       const conversion = await getFundConversion(
         fundCnpjDigits || '',
@@ -773,6 +847,9 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
             unitPrice: convertedInitial.unitPrice,
             amount: convertedInitial.amount,
             ...(convertedInitial.quotaDate ? { quotaDate: convertedInitial.quotaDate } : {}),
+            ...(convertedInitial.contractedRate != null
+              ? { contractedRate: convertedInitial.contractedRate }
+              : {}),
             createdAt: Timestamp.now(),
           });
         }
@@ -806,6 +883,23 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     const shouldConvertFund = isFund && (!editingOperation || editingQuotaFund);
 
     let conversion: FundConversion | null = null;
+    let tesouroConversion: TesouroConversion | null = null;
+    const tesouroRef =
+      asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro) ? asset.tesouro : null;
+    if (tesouroRef && payload.type !== 'adjust' && !(payload.quantity > 0)) {
+      tesouroConversion = await getTesouroConversion(tesouroRef, payload.date, payload.amount);
+      if (payload.type === 'sell') {
+        const baseOps = editingOperation
+          ? (operationsByAsset.get(asset.id) || []).filter((op) => op.id !== editingOperation.id)
+          : operationsByAsset.get(asset.id) || [];
+        const baseQuantity = computeAssetMetrics(asset, baseOps, null).quantity;
+        if (tesouroConversion.quantity > baseQuantity + 1e-9) {
+          throw new Error(
+            `O resgate de ${formatCurrency(payload.amount)} equivale a ${formatQuantity(tesouroConversion.quantity)} títulos pelo PU do dia, mais que os ${formatQuantity(baseQuantity)} em carteira.`
+          );
+        }
+      }
+    }
     if (shouldConvertFund) {
       conversion = await getFundConversion(
         asset.fundCnpj || '',
@@ -822,6 +916,10 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       nextQuantity = conversion.quantity;
       nextUnitPrice = conversion.unitPrice;
       nextQuotaDate = conversion.quotaDate;
+    } else if (tesouroConversion) {
+      nextQuantity = tesouroConversion.quantity;
+      nextUnitPrice = tesouroConversion.unitPrice;
+      nextQuotaDate = tesouroConversion.quotaDate;
     } else if (isFund && editingOperation) {
       // Fundo legado (sem cotas): preserva o formato original do lançamento
       nextQuantity = Number(editingOperation.quantity) || 0;
@@ -842,6 +940,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           unitPrice: nextUnitPrice,
           amount: payload.amount,
           quotaDate: nextQuotaDate,
+          contractedRate: tesouroRef ? payload.contractedRate ?? null : null,
           updatedAt: Timestamp.now(),
         });
       } else {
@@ -854,6 +953,9 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           unitPrice: nextUnitPrice,
           amount: payload.amount,
           ...(nextQuotaDate ? { quotaDate: nextQuotaDate } : {}),
+          ...(tesouroRef && payload.contractedRate != null
+            ? { contractedRate: payload.contractedRate }
+            : {}),
           createdAt: Timestamp.now(),
         });
       }
@@ -864,12 +966,19 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           type: 'success',
           message: conversion
             ? `Lançamento atualizado: ${payload.type === 'buy' ? 'aporte' : 'resgate'} de ${formatCurrency(payload.amount)} convertido em ${formatQuantity(conversion.quantity)} cotas pela cota de ${formatIsoDateBR(conversion.date)} (R$ ${formatQuotaValue(conversion.quota)}).`
-            : 'Lançamento atualizado.',
+            : tesouroConversion
+              ? `Lançamento atualizado: ${formatQuantity(tesouroConversion.quantity)} títulos pelo PU de ${formatIsoDateBR(tesouroConversion.quotaDate)}${tesouroConversion.exact ? '' : ' (dia útil anterior)'}.`
+              : 'Lançamento atualizado.',
         });
       } else if (conversion) {
         setFeedback({
           type: 'success',
           message: `${payload.type === 'buy' ? 'Aporte' : 'Resgate'} de ${formatCurrency(payload.amount)} convertido em ${formatQuantity(conversion.quantity)} cotas pela cota de ${formatIsoDateBR(conversion.date)} (R$ ${formatQuotaValue(conversion.quota)}).`,
+        });
+      } else if (tesouroConversion) {
+        setFeedback({
+          type: 'success',
+          message: `${payload.type === 'buy' ? 'Compra' : 'Resgate'} de ${formatCurrency(payload.amount)} = ${formatQuantity(tesouroConversion.quantity)} títulos pelo PU de ${formatIsoDateBR(tesouroConversion.quotaDate)}${tesouroConversion.exact ? '' : ' (dia útil anterior)'}.`,
         });
       } else {
         setFeedback({
@@ -1596,6 +1705,19 @@ function AssetCard({
               PU oficial de {formatIsoDateBR(metrics.referenceDate)}
             </p>
           )}
+          {isTesouro && metrics.tesouroCurve?.markToMarketDiff != null && (
+            <p
+              className={cn(
+                'text-[10px] font-semibold',
+                pnlToneClass(metrics.tesouroCurve.markToMarketDiff)
+              )}
+            >
+              Marcação vs curva: {formatSignedCurrency(metrics.tesouroCurve.markToMarketDiff, formatCurrency)}
+              {metrics.tesouroCurve.markToMarketDiffPct != null
+                ? ` (${formatPercent(metrics.tesouroCurve.markToMarketDiffPct)})`
+                : ''}
+            </p>
+          )}
           {asset.type === 'fixed_income' && metrics.valueSource === 'invested' && (
             <p className="text-[10px] text-amber-600 dark:text-amber-400">
               {isTesouro ? 'Sem PU do Tesouro (valor investido)' : 'Sem estimativa automática'}
@@ -1998,6 +2120,52 @@ function InvestmentDetailModal({
             </div>
           )}
 
+          {/* Curva × mercado do Tesouro (taxa contratada de cada compra) */}
+          {isTesouro && metrics.tesouroCurve && isValidTesouroBondRef(asset.tesouro) && (
+            <div className="px-4 py-3 rounded-xl bg-emerald-50/60 dark:bg-emerald-900/10 border border-emerald-100 dark:border-emerald-800/40 text-xs text-slate-600 dark:text-slate-300 space-y-1.5">
+              <p className="font-bold text-slate-800 dark:text-slate-200">Curva × mercado</p>
+              <div className="flex items-center justify-between gap-3">
+                <span>Taxa contratada (média das compras)</span>
+                <strong>
+                  {tesouroContractedRateLabel(asset.tesouro.family, metrics.tesouroCurve.contractedRate)}
+                </strong>
+              </div>
+              {metrics.tesouroCurve.currentRate != null && (
+                <div className="flex items-center justify-between gap-3">
+                  <span>Taxa atual do título</span>
+                  <strong>
+                    {tesouroContractedRateLabel(asset.tesouro.family, metrics.tesouroCurve.currentRate)}
+                  </strong>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-3">
+                <span>Valor na curva (se levar até o vencimento)</span>
+                <strong>{formatCurrency(metrics.tesouroCurve.curveValue)}</strong>
+              </div>
+              {metrics.tesouroCurve.marketValue != null && (
+                <div className="flex items-center justify-between gap-3">
+                  <span>Valor a mercado (PU de venda)</span>
+                  <strong>{formatCurrency(metrics.tesouroCurve.marketValue)}</strong>
+                </div>
+              )}
+              {metrics.tesouroCurve.markToMarketDiff != null && (
+                <div className="flex items-center justify-between gap-3">
+                  <span>Marcação a mercado</span>
+                  <strong className={pnlToneClass(metrics.tesouroCurve.markToMarketDiff)}>
+                    {formatSignedCurrency(metrics.tesouroCurve.markToMarketDiff, formatCurrency)}
+                    {metrics.tesouroCurve.markToMarketDiffPct != null
+                      ? ` (${formatPercent(metrics.tesouroCurve.markToMarketDiffPct)})`
+                      : ''}
+                  </strong>
+                </div>
+              )}
+              <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                Curva aproximada pela taxa contratada de cada compra (sem IR/custódia). O valor
+                atual e a rentabilidade usam a marcação a mercado.
+              </p>
+            </div>
+          )}
+
           {/* Estimativa de renda fixa */}
           {isFixedIncome && !isTesouro && (
             <div className="px-4 py-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-900/10 border border-indigo-100 dark:border-indigo-800/40 text-xs text-slate-600 dark:text-slate-300 space-y-1.5">
@@ -2233,6 +2401,18 @@ function InvestmentDetailModal({
                             }`
                           ) : isFund ? (
                             'Movimentação de aporte/resgate (sem cotas registradas)'
+                          ) : isTesouro && Number(operation.quantity) > 0 ? (
+                            <>
+                              {formatQuantity(operation.quantity)} títulos ×{' '}
+                              {formatCurrency(operation.unitPrice)}
+                              {isValidContractedRate(operation.contractedRate) &&
+                              isValidTesouroBondRef(asset.tesouro)
+                                ? ` · taxa contratada ${tesouroContractedRateLabel(asset.tesouro.family, operation.contractedRate)}`
+                                : ''}
+                              {operation.quotaDate
+                                ? ` · PU de ${formatIsoDateBR(operation.quotaDate)}`
+                                : ''}
+                            </>
                           ) : (
                             'Movimentação de renda fixa'
                           )}

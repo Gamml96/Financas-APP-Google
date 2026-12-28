@@ -73,10 +73,12 @@ import {
   validateAccountInput,
   validateCategory,
   validateCategoryInput,
+  validateContractedRateInput,
   validateNicknameInput,
   validateTesouroInput,
   type KnownCategory,
 } from './_lib/apiV11.js';
+import { deriveTesouroQuantity, loadTesouroSeries, tesouroBondKey } from './_lib/tesouro.js';
 import {
   SessionAuthError,
   getServerAdmin,
@@ -1960,6 +1962,7 @@ interface OperationDraft {
   unitPrice: number;
   amount: number;
   quotaDate: string | null;
+  contractedRate?: number | null;
   adjustMode?: InvestmentAdjustMode | null;
   correctionValue?: number | null;
   correctionQuantity?: number | null;
@@ -2186,6 +2189,10 @@ function hydrateOperation(id: string, data: DocumentData): OperationRecord {
     unitPrice: Number(data.unitPrice) || 0,
     amount: Number(data.amount) || 0,
     quotaDate: typeof data.quotaDate === 'string' ? data.quotaDate : null,
+    contractedRate:
+      typeof data.contractedRate === 'number' && Number.isFinite(data.contractedRate)
+        ? data.contractedRate
+        : null,
     adjustMode: data.adjustMode === 'initial' ? 'initial' : data.adjustMode === 'reconcile' ? 'reconcile' : null,
     correctionValue: Number.isFinite(data.correctionValue) ? Number(data.correctionValue) : null,
     correctionQuantity: Number.isFinite(data.correctionQuantity) ? Number(data.correctionQuantity) : null,
@@ -2206,6 +2213,7 @@ function serializeOperation(op: OperationRecord) {
     unitPrice: op.unitPrice,
     amount: round2(op.amount),
     quotaDate: op.quotaDate ?? null,
+    contractedRate: op.contractedRate ?? null,
     adjustMode: op.adjustMode ?? null,
     correctionValue: op.correctionValue ?? null,
     correctionQuantity: op.correctionQuantity ?? null,
@@ -2251,6 +2259,22 @@ function serializeInvestment(
       realizedGain: round2(metrics.realizedGain),
       fundQuotaMode: Boolean(metrics.position.fundQuotaMode),
       tesouroMode: Boolean(metrics.position.tesouroMode),
+      // Curva × mercado do Tesouro (null sem taxa contratada em toda a posição)
+      contractedRate: metrics.tesouroCurve ? round8(metrics.tesouroCurve.contractedRate) : null,
+      currentRate: metrics.tesouroCurve?.currentRate ?? null,
+      curveValue: metrics.tesouroCurve ? round2(metrics.tesouroCurve.curveValue) : null,
+      marketValue:
+        metrics.tesouroCurve?.marketValue != null
+          ? round2(metrics.tesouroCurve.marketValue)
+          : null,
+      markToMarketDiff:
+        metrics.tesouroCurve?.markToMarketDiff != null
+          ? round2(metrics.tesouroCurve.markToMarketDiff)
+          : null,
+      markToMarketDiffPct:
+        metrics.tesouroCurve?.markToMarketDiffPct != null
+          ? round2(metrics.tesouroCurve.markToMarketDiffPct)
+          : null,
     },
     quantity: metrics.quantity,
     averagePrice: metrics.averagePrice,
@@ -2530,6 +2554,52 @@ async function computeAdjustCorrection(
   }
 }
 
+/**
+ * Compra/resgate do Tesouro só com valor: quantidade derivada pelo PU de
+ * venda oficial do dia da operação (ou anterior mais próximo, sinalizado
+ * em quotaDate). Sem PU até a data, erro pedindo quantity manual — nunca
+ * inventa quantidade.
+ */
+async function convertTesouroAmountToQuantity(
+  asset: InvestmentRecord,
+  date: Date,
+  amount: number
+): Promise<{ quantity: number; unitPrice: number; quotaDate: string }> {
+  if (!isValidTesouroBondRef(asset.tesouro)) {
+    throw new ApiError(400, 'invalid-request', 'Investimento sem título do Tesouro configurado.');
+  }
+  const dateIso = toIsoDateSP(date);
+  if (!dateIso) throw new ApiError(400, 'invalid-request', 'Data da operação inválida.');
+  if (dateIso > todayIsoSP()) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      'Data futura não tem PU para derivar a quantidade; informe "quantity" manualmente.'
+    );
+  }
+  let points: Array<[string, number]> = [];
+  try {
+    const byKey = await loadTesouroSeries([asset.tesouro], dateIso, dateIso);
+    points = byKey[tesouroBondKey(asset.tesouro)] || [];
+  } catch (error) {
+    console.warn('[api/v1 investments] falha ao consultar PU do Tesouro na data:', error);
+    throw new ApiError(
+      502,
+      'tesouro-pu-unavailable',
+      'Não foi possível consultar o PU do Tesouro agora. Tente novamente ou informe "quantity" manualmente.'
+    );
+  }
+  const derived = deriveTesouroQuantity(amount, points, dateIso);
+  if (!derived) {
+    throw new ApiError(
+      422,
+      'tesouro-pu-unavailable',
+      `Não encontrei PU oficial deste título até ${dateIso} para derivar a quantidade. Informe "quantity" manualmente.`
+    );
+  }
+  return { quantity: derived.quantity, unitPrice: derived.puSell, quotaDate: derived.puDate };
+}
+
 export async function parseOperationDraft(
   asset: InvestmentRecord,
   editing: OperationRecord | null,
@@ -2557,6 +2627,30 @@ export async function parseOperationDraft(
 
   const hasValue = (value: unknown) =>
     value !== undefined && value !== null && value !== '';
+
+  const isTesouroAsset = isValidTesouroBondRef(asset.tesouro);
+  const contractedRateParsed = validateContractedRateInput(body);
+  if (contractedRateParsed.ok === false) {
+    throw new ApiError(400, 'invalid-request', contractedRateParsed.message);
+  }
+  if (contractedRateParsed.value.value !== null && !isTesouroAsset) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"contractedRate" só vale para operações de Tesouro Direto.'
+    );
+  }
+  if (contractedRateParsed.value.value !== null && type === 'sell') {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"contractedRate" é a taxa da compra; resgate não leva taxa contratada.'
+    );
+  }
+  // Ausente preserva a taxa gravada editando; null limpa (sem curva).
+  const contractedRate: number | null = contractedRateParsed.value.provided
+    ? contractedRateParsed.value.value
+    : editing?.contractedRate ?? null;
 
   if (type === 'adjust') {
     const adjustMode = parseAdjustModeField(body.adjustMode);
@@ -2601,6 +2695,7 @@ export async function parseOperationDraft(
         unitPrice: amount > 0 ? round8(amount / quantity) : 0,
         amount,
         quotaDate: null,
+        contractedRate: isTesouroAsset ? contractedRate : null,
         adjustMode,
         correctionValue: correction.correctionValue,
         correctionQuantity: correction.correctionQuantity,
@@ -2655,6 +2750,7 @@ export async function parseOperationDraft(
       unitPrice,
       amount,
       quotaDate,
+      contractedRate: null,
       adjustMode,
       correctionValue: correction.correctionValue,
       correctionQuantity: correction.correctionQuantity,
@@ -2663,6 +2759,29 @@ export async function parseOperationDraft(
   }
 
   if (isTickerInvestment(asset.type) || isValidTesouroBondRef(asset.tesouro)) {
+    // Tesouro, operação nova só com valor (e taxa contratada na compra):
+    // quantidade derivada pelo PU oficial do dia. Editando, amount sem
+    // quantity mantém a quantidade gravada e recalcula o PU (abaixo).
+    if (
+      isTesouroAsset &&
+      !editing &&
+      !(hasOwnField(body, 'quantity') && hasValue(body.quantity)) &&
+      hasOwnField(body, 'amount') &&
+      hasValue(body.amount)
+    ) {
+      const amount = round2(readPositiveNumber(body.amount, 'amount'));
+      const conversion = await convertTesouroAmountToQuantity(asset, date, amount);
+      return {
+        type,
+        date,
+        dateProvided,
+        quantity: conversion.quantity,
+        unitPrice: conversion.unitPrice,
+        amount,
+        quotaDate: conversion.quotaDate,
+        contractedRate: type === 'buy' ? contractedRate : null,
+      };
+    }
     const qtyRaw = hasOwnField(body, 'quantity') && hasValue(body.quantity)
       ? body.quantity
       : editing
@@ -2731,7 +2850,16 @@ export async function parseOperationDraft(
     if (!(amount > 0)) {
       throw new ApiError(400, 'invalid-request', 'O valor total da operação deve ser maior que zero.');
     }
-    return { type, date, dateProvided, quantity, unitPrice, amount, quotaDate: null };
+    return {
+      type,
+      date,
+      dateProvided,
+      quantity,
+      unitPrice,
+      amount,
+      quotaDate: editing?.quotaDate ?? null,
+      contractedRate: isTesouroAsset && type === 'buy' ? contractedRate : null,
+    };
   }
 
   const amountCandidate =
@@ -2765,6 +2893,7 @@ export async function parseOperationDraft(
         unitPrice: Math.max(0, Number(editing.unitPrice) || 0),
         amount,
         quotaDate: editing.quotaDate ? String(editing.quotaDate) : null,
+        contractedRate: null,
       };
     }
     const conversion = await convertFundAmountToQuotas(asset, date, amount);
@@ -2776,11 +2905,12 @@ export async function parseOperationDraft(
       unitPrice: conversion.unitPrice,
       amount,
       quotaDate: conversion.quotaDate || null,
+      contractedRate: null,
     };
   }
 
   // Renda fixa: acompanha apenas o valor aportado/resgatado (sem cotas próprias).
-  return { type, date, dateProvided, quantity: 0, unitPrice: 0, amount, quotaDate: null };
+  return { type, date, dateProvided, quantity: 0, unitPrice: 0, amount, quotaDate: null, contractedRate: null };
 }
 
 async function assertSellAllowed(
@@ -3161,6 +3291,7 @@ async function handleCreateInvestment(
         updatedAt: now,
       };
       if (initialDraft.quotaDate) opData.quotaDate = initialDraft.quotaDate;
+      if (initialDraft.contractedRate != null) opData.contractedRate = initialDraft.contractedRate;
       batch.set(opRef, opData);
       initialOpRecord = hydrateOperation(opRef.id, opData);
     }
@@ -3426,6 +3557,7 @@ async function handleCreateInvestmentOperation(
       updatedAt: now,
     };
     if (draft.quotaDate) opData.quotaDate = draft.quotaDate;
+    if (draft.contractedRate != null) opData.contractedRate = draft.contractedRate;
     if (externalId) opData.externalId = externalId;
     if (draft.adjustMode) opData.adjustMode = draft.adjustMode;
     if (draft.correctionValue !== null && draft.correctionValue !== undefined) {
@@ -3493,6 +3625,7 @@ async function handleUpdateInvestmentOperation(
     unitPrice: draft.unitPrice,
     amount: draft.amount,
     quotaDate: draft.quotaDate,
+    contractedRate: draft.contractedRate ?? null,
     adjustMode: draft.adjustMode ?? null,
     correctionValue: draft.correctionValue ?? null,
     correctionQuantity: draft.correctionQuantity ?? null,

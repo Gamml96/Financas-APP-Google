@@ -212,15 +212,31 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   `referenceDate` = data-base do PU (último dia útil publicado). Sem PU
   (título vencido/fora do arquivo oficial), o valor cai para manual ou
   investido e vem um aviso em `warnings` — nunca trate como zero.
-  Operações do Tesouro são por quantidade de títulos (aceita fração):
-  `{ "type": "buy", "date": "2026-12-23", "quantity": 0.35, "amount": 5000 }`
-  (`unitPrice`/PU da operação é derivado; também aceita `quantity` +
-  `unitPrice`). Editando operação, `amount` sem `unitPrice` recalcula o PU;
-  os dois juntos precisam ser consistentes
-  (`quantity × unitPrice = amount`), senão retorna 400. Converter renda
-  fixa comum (operações só com `amount`) para Tesouro deixa a quantidade
-  zerada: o valor fica no investido com aviso até um ajuste `initial` com
-  a quantidade de títulos. Resgate maior que a quantidade em carteira retorna
+  Compra do Tesouro informa **valor e taxa contratada**:
+  `{ "type": "buy", "date": "2024-03-10", "amount": 5000, "contractedRate": 8.25 }`
+  — a quantidade de títulos é derivada pelo PU de venda oficial do dia da
+  compra (ou do dia útil anterior, sinalizado em `quotaDate` na operação).
+  `contractedRate` é % ao ano: Prefixado = taxa total, IPCA+ = juro real
+  (ex.: 8.25 = IPCA + 8,25%), Selic = ágio/deságio (ex.: 0.06 ou -0.05).
+  Sem PU oficial até a data, retorna `422 tesouro-pu-unavailable` pedindo
+  `quantity` manual. Também aceita `quantity` (fração) + `amount` ou
+  `quantity` + `unitPrice`, com ou sem `contractedRate` — mas sem taxa
+  contratada em toda a posição não há valor na curva. Resgate aceita só
+  `amount` (quantidade derivada pelo PU do dia) ou `quantity` + `amount`;
+  resgate não leva `contractedRate`. Editando operação, `amount` sem
+  `unitPrice` recalcula o PU mantendo a quantidade; os dois juntos precisam
+  ser consistentes (`quantity × unitPrice = amount`), senão retorna 400;
+  `contractedRate` ausente preserva a taxa gravada e `null` limpa. Com taxa
+  contratada em toda a posição, `position` traz `contractedRate` (média
+  ponderada das compras), `currentRate` (taxa atual do título),
+  `curveValue` (valor na curva, lote a lote pela taxa de cada compra),
+  `marketValue` (títulos × PU de venda) e `markToMarketDiff` /
+  `markToMarketDiffPct` (mercado − curva). O valor atual e a rentabilidade
+  usam a marcação a mercado; a curva é referência de levar até o vencimento
+  (aproximação sem IR/custódia). Converter renda fixa comum (operações só
+  com `amount`) para Tesouro deixa a quantidade zerada: o valor fica no
+  investido com aviso até um ajuste `initial` com a quantidade de títulos.
+  Resgate maior que a quantidade em carteira retorna
   `422 insufficient-position`.
 - Operações: `GET|POST /investments/:id/operations`,
   `GET|PATCH|DELETE /investments/:id/operations/:operationId`.
