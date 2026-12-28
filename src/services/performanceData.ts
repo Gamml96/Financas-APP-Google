@@ -1,0 +1,470 @@
+/**
+ * Dados da rentabilidade histórica / evolução do patrimônio (Fase 2).
+ *
+ * Busca as séries públicas no endpoint interno autenticado `/api/history`
+ * (Yahoo close/adjclose + cotas CVM) e o CDI em `/api/indices`, monta os
+ * inputs do motor puro da fase 1 (`api/_lib/performance.ts`, importado
+ * direto — é código sem I/O, o Vite inclui no bundle da tela lazy de
+ * Investimentos) e devolve séries prontas para o gráfico.
+ *
+ * Nenhum dado de carteira sai do cliente: o endpoint só recebe tickers,
+ * CNPJs de fundos e o range de datas, com o ID token da sessão.
+ */
+
+import {
+  aggregatePerformance,
+  assetSparkline,
+  buildAssetPerformance,
+  cdiIndexSeries,
+  periodStart,
+  pointsIndexSeries,
+  slicePeriod,
+  type AssetPerformance,
+  type BenchmarkPoint,
+  type DailyPoint,
+  type PerformanceAssetInput,
+  type PerformanceAssetType,
+  type PerformancePeriod,
+  type PortfolioPerformance,
+  type PricePoint,
+  type ValuePoint,
+} from '../../api/_lib/performance';
+import { auth } from '../firebase';
+import {
+  estimateFixedIncome,
+  fetchIndices,
+  isValidFixedIncomeConfig,
+  loadCachedIndices,
+  type IndicesData,
+} from './fixedIncome';
+import { isValidCnpj, normalizeCnpj } from './investmentFunds';
+import { normalizeTicker } from './investmentQuotes';
+import {
+  adjustModeOf,
+  isTickerInvestment,
+  toIsoDate,
+  type Investment,
+  type InvestmentOperation,
+} from './investments';
+
+export type { PerformancePeriod };
+export type PerformanceClassFilter = PerformanceAssetType | 'all';
+
+export interface HistorySeriesPayload {
+  points: Array<[string, number]>;
+  returnPoints: Array<[string, number]>;
+  adjusted: boolean;
+}
+
+export interface HistoryPayload {
+  series: Record<string, HistorySeriesPayload>;
+  funds: Record<string, Array<[string, number, string | null]>>;
+  errors: string[];
+}
+
+export interface PerformanceData {
+  from: string;
+  to: string;
+  /** Série diária por ativo (janela cheia; recorte por período é local) */
+  assets: AssetPerformance[];
+  /** Motivo legível de exclusão por ativo, quando fora da curva */
+  excludedReasons: Record<string, string>;
+  /** true quando algum ticker veio sem adjclose (retorno só de preço) */
+  hasUnadjusted: boolean;
+  cdi: BenchmarkPoint[];
+  ibov: BenchmarkPoint[];
+  fetchedAt: string;
+}
+
+const MAX_FUND_MONTHS = 366;
+const MAX_RANGE_DAYS = 3650;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function isoToMs(iso: string): number {
+  const [y, m, d] = iso.split('-').map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+
+function msToIso(ms: number): string {
+  const dt = new Date(ms);
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    dt.getUTCDate()
+  ).padStart(2, '0')}`;
+}
+
+/** Custo em fundo-meses (meses inclusivos + 1 de forward-fill), como no servidor. */
+export function fundMonthsCost(fundCount: number, from: string, to: string): number {
+  const months =
+    (Number(to.slice(0, 4)) - Number(from.slice(0, 4))) * 12 +
+    (Number(to.slice(5, 7)) - Number(from.slice(5, 7))) +
+    1;
+  return fundCount * (months + 1);
+}
+
+/**
+ * Divide os CNPJs em grupos que respeitam o teto de 366 fundo-meses por
+ * requisição. Um fundo sozinho nunca estoura (range máximo ~122 meses).
+ */
+export function chunkFunds(cnpjs: string[], from: string, to: string): string[][] {
+  const perFund = fundMonthsCost(1, from, to);
+  const maxPerChunk = Math.max(1, Math.floor(MAX_FUND_MONTHS / Math.max(1, perFund)));
+  const chunks: string[][] = [];
+  for (let i = 0; i < cnpjs.length; i += maxPerChunk) {
+    chunks.push(cnpjs.slice(i, i + maxPerChunk));
+  }
+  return chunks;
+}
+
+/** Janela de busca: da operação mais antiga até hoje, presa a ~10 anos. */
+export function performanceRange(
+  operations: InvestmentOperation[],
+  todayIso: string
+): { from: string; to: string } | null {
+  let earliest = '';
+  for (const op of operations) {
+    const iso = toIsoDate(op.date);
+    if (!iso || iso > todayIso) continue;
+    if (!earliest || iso < earliest) earliest = iso;
+  }
+  if (!earliest) return null;
+  const floor = msToIso(isoToMs(todayIso) - MAX_RANGE_DAYS * DAY_MS);
+  return { from: earliest < floor ? floor : earliest, to: todayIso };
+}
+
+async function fetchHistoryChunk(
+  tickers: string[],
+  funds: string[],
+  from: string,
+  to: string
+): Promise<HistoryPayload> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sessão expirada. Entre novamente para ver o histórico.');
+  const token = await user.getIdToken();
+  const params = new URLSearchParams({ from, to });
+  if (tickers.length > 0) params.set('tickers', tickers.join(','));
+  if (funds.length > 0) params.set('funds', funds.join(','));
+  const response = await fetch(`/api/history?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+  });
+  if (response.status === 401) {
+    throw new Error('Sessão expirada. Entre novamente para ver o histórico.');
+  }
+  if (response.status === 403) {
+    throw new Error('Sua conta não está autorizada a consultar o histórico.');
+  }
+  if (!response.ok) {
+    throw new Error(`Não foi possível buscar o histórico agora (${response.status}).`);
+  }
+  const data = (await response.json()) as Partial<HistoryPayload>;
+  return {
+    series: data.series || {},
+    funds: data.funds || {},
+    errors: data.errors || [],
+  };
+}
+
+function toPricePoints(points: Array<[string, number]> | undefined): PricePoint[] {
+  return (points || [])
+    .filter((p) => Array.isArray(p) && typeof p[0] === 'string' && Number(p[1]) > 0)
+    .map(([date, price]) => ({ date, price: Number(price) }));
+}
+
+/**
+ * Valores diários estimados da renda fixa. Em janelas muito longas amostra
+ * a cada 3 dias (mais dias de operação e o último), porque
+ * estimateFixedIncome por dia varre os índices a cada chamada; o motor
+ * faz forward-fill entre os pontos.
+ */
+export function fixedIncomeDailyValues(
+  asset: Investment,
+  operations: InvestmentOperation[],
+  indices: IndicesData | null,
+  from: string,
+  to: string
+): ValuePoint[] {
+  if (!indices || !isValidFixedIncomeConfig(asset.fixedIncome)) return [];
+  const totalDays = Math.round((isoToMs(to) - isoToMs(from)) / DAY_MS) + 1;
+  const step = totalDays > 1100 ? 3 : 1;
+  const opDays = new Set(
+    operations.map((op) => toIsoDate(op.date)).filter((iso) => iso >= from && iso <= to)
+  );
+  const values: ValuePoint[] = [];
+  for (let i = 0; i < totalDays; i++) {
+    const day = msToIso(isoToMs(from) + i * DAY_MS);
+    if (i % step !== 0 && day !== to && !opDays.has(day)) continue;
+    const estimate = estimateFixedIncome(asset, operations, indices, day);
+    if (estimate && Number.isFinite(estimate.value)) {
+      values.push({ date: day, value: Math.max(0, estimate.value) });
+    }
+  }
+  return values;
+}
+
+export interface BuiltInputs {
+  inputs: PerformanceAssetInput[];
+  excludedReasons: Record<string, string>;
+  hasUnadjusted: boolean;
+}
+
+/** Monta os inputs do motor a partir dos ativos/operações e das séries buscadas. */
+export function buildPerformanceInputs(
+  assets: Investment[],
+  operationsByAsset: Map<string, InvestmentOperation[]>,
+  history: HistoryPayload,
+  indices: IndicesData | null,
+  from: string,
+  to: string
+): BuiltInputs {
+  const inputs: PerformanceAssetInput[] = [];
+  const excludedReasons: Record<string, string> = {};
+  let hasUnadjusted = false;
+
+  for (const asset of assets) {
+    const ops = operationsByAsset.get(asset.id) || [];
+    const operations = ops
+      .map((op) => ({
+        type: op.type,
+        date: toIsoDate(op.date),
+        quantity: Number(op.quantity) || 0,
+        amount: Math.abs(Number(op.amount) || 0),
+        unitPrice: Number(op.unitPrice) || null,
+        adjustMode: op.type === 'adjust' ? adjustModeOf(op) : null,
+      }))
+      .filter((op) => op.date && op.date <= to);
+
+    const input: PerformanceAssetInput = { id: asset.id, type: asset.type, operations };
+
+    if (isTickerInvestment(asset.type)) {
+      const ticker = normalizeTicker(asset.ticker || '');
+      const series = ticker ? history.series[ticker] : undefined;
+      if (!ticker) {
+        excludedReasons[asset.id] = 'sem ticker cadastrado';
+      } else if (!series || series.points.length === 0) {
+        excludedReasons[asset.id] = 'sem histórico de cotação';
+      } else {
+        input.prices = toPricePoints(series.points);
+        input.returnPrices = toPricePoints(series.returnPoints);
+        if (!series.adjusted) hasUnadjusted = true;
+      }
+    } else if (asset.type === 'fund') {
+      const cnpj = normalizeCnpj(asset.fundCnpj);
+      const subclass = (asset.fundSubclass || '').trim() || null;
+      const entries = isValidCnpj(cnpj) ? history.funds[cnpj] || [] : [];
+      const own = entries.filter(([, , sub]) => !subclass || sub === subclass || sub === null);
+      // Com subclasse escolhida, só os pontos dela (null = série única).
+      const chosen = subclass ? own.filter(([, , sub]) => sub === subclass || sub === null) : own;
+      if (chosen.length > 0) {
+        input.prices = chosen.map(([date, quota]) => ({ date, price: Number(quota) }));
+      } else if (!isValidCnpj(cnpj)) {
+        // Sem CNPJ: fundo só em R$ entra pelo investido (amountOnly no motor);
+        // fundo por cotas sem CNPJ não tem como acompanhar a cota.
+        const quotaOps = operations.filter(
+          (op) => op.type !== 'adjust' && op.quantity > 0 && (op.unitPrice || 0) > 0
+        );
+        if (quotaOps.length > 0 && quotaOps.length === operations.filter((op) => op.type !== 'adjust').length) {
+          excludedReasons[asset.id] = 'sem CNPJ para buscar a cota na CVM';
+        }
+      } else {
+        excludedReasons[asset.id] = 'sem cota histórica na CVM';
+      }
+    } else if (asset.type === 'fixed_income') {
+      if (!isValidFixedIncomeConfig(asset.fixedIncome)) {
+        excludedReasons[asset.id] = 'sem rentabilidade configurada';
+      } else if (!indices) {
+        excludedReasons[asset.id] = 'índices do Banco Central indisponíveis';
+      } else {
+        input.values = fixedIncomeDailyValues(asset, ops, indices, from, to);
+        if (input.values.length === 0) {
+          excludedReasons[asset.id] = 'sem estimativa de valor no período';
+        }
+      }
+    }
+
+    inputs.push(input);
+  }
+
+  return { inputs, excludedReasons, hasUnadjusted };
+}
+
+// Cache em memória por assinatura dos dados: trocar período/classe é
+// recorte local, sem nova busca. Nova operação/ativo muda a assinatura.
+const dataCache = new Map<string, PerformanceData>();
+
+export function performanceCacheKey(
+  assets: Investment[],
+  operations: InvestmentOperation[],
+  to: string
+): string {
+  const assetPart = assets
+    .map((a) => `${a.id}:${a.type}:${a.ticker || ''}:${a.fundCnpj || ''}:${a.fundSubclass || ''}`)
+    .sort()
+    .join('|');
+  let lastOp = '';
+  let amountSum = 0;
+  for (const op of operations) {
+    const iso = toIsoDate(op.date);
+    if (iso > lastOp) lastOp = iso;
+    amountSum += Math.abs(Number(op.amount) || 0);
+  }
+  return `${to}#${assetPart}#${operations.length}#${lastOp}#${Math.round(amountSum * 100)}`;
+}
+
+export async function loadPerformanceData(
+  assets: Investment[],
+  operationsByAsset: Map<string, InvestmentOperation[]>,
+  todayIso: string
+): Promise<PerformanceData | null> {
+  const allOps = assets.flatMap((asset) => operationsByAsset.get(asset.id) || []);
+  const range = performanceRange(allOps, todayIso);
+  if (!range) return null;
+  const { from, to } = range;
+
+  const cacheKey = performanceCacheKey(assets, allOps, to);
+  const cached = dataCache.get(cacheKey);
+  if (cached) return cached;
+
+  const tickers = Array.from(
+    new Set(
+      assets
+        .filter((asset) => isTickerInvestment(asset.type))
+        .map((asset) => normalizeTicker(asset.ticker || ''))
+        .filter(Boolean)
+    )
+  );
+  const fundCnpjs = Array.from(
+    new Set(
+      assets
+        .filter((asset) => asset.type === 'fund' && isValidCnpj(asset.fundCnpj))
+        .map((asset) => normalizeCnpj(asset.fundCnpj))
+    )
+  );
+
+  // Índices (CDI + estimativa de renda fixa) em paralelo com o histórico.
+  const indicesPromise = fetchIndices(from).catch(
+    () => loadCachedIndices(from, { allowStale: true })
+  );
+
+  const chunks = chunkFunds(fundCnpjs, from, to);
+  const history: HistoryPayload = { series: {}, funds: {}, errors: [] };
+  if (chunks.length === 0) {
+    const payload = await fetchHistoryChunk([...tickers, 'IBOV'], [], from, to);
+    Object.assign(history.series, payload.series);
+    history.errors.push(...payload.errors);
+  } else {
+    // Tickers+IBOV vão na primeira chamada; as demais só fundos.
+    for (let i = 0; i < chunks.length; i++) {
+      const payload = await fetchHistoryChunk(
+        i === 0 ? [...tickers, 'IBOV'] : [],
+        chunks[i],
+        from,
+        to
+      );
+      Object.assign(history.series, payload.series);
+      Object.assign(history.funds, payload.funds);
+      history.errors.push(...payload.errors);
+    }
+  }
+
+  const indices = await indicesPromise;
+  const built = buildPerformanceInputs(assets, operationsByAsset, history, indices, from, to);
+  const assetSeries = built.inputs.map((input) => buildAssetPerformance(input, from, to));
+
+  const data: PerformanceData = {
+    from,
+    to,
+    assets: assetSeries,
+    excludedReasons: built.excludedReasons,
+    hasUnadjusted: built.hasUnadjusted,
+    cdi: indices ? cdiIndexSeries(indices.cdi, from, to) : [],
+    ibov: pointsIndexSeries(toPricePoints(history.series.IBOV?.points), from, to),
+    fetchedAt: new Date().toISOString(),
+  };
+  if (dataCache.size > 8) dataCache.clear();
+  dataCache.set(cacheKey, data);
+  return data;
+}
+
+// ---------------------------------------------------------------------------
+// Recorte por período/classe e resumo (puros, testáveis)
+// ---------------------------------------------------------------------------
+
+export interface PerformanceSummary {
+  portfolio: PortfolioPerformance;
+  sliced: DailyPoint[];
+  cdi: BenchmarkPoint[];
+  ibov: BenchmarkPoint[];
+  returnPct: number;
+  cdiPct: number | null;
+  ibovPct: number | null;
+  /** Diferença para o CDI em pontos percentuais */
+  diffVsCdiPp: number | null;
+  /** Aportes líquidos dentro do período (aportes - resgates) */
+  netFlows: number;
+  /** Ganho em R$ gerado dentro do período */
+  gainInPeriod: number;
+}
+
+/** Rebaseia uma série base-100 para o início do período. */
+export function sliceBenchmark(
+  points: BenchmarkPoint[],
+  period: PerformancePeriod
+): BenchmarkPoint[] {
+  if (points.length === 0) return [];
+  const start = periodStart(period, points[points.length - 1].date);
+  const sliced = start ? points.filter((point) => point.date >= start) : points;
+  if (sliced.length === 0) return [];
+  const base = sliced[0].index;
+  if (base <= 0) return sliced;
+  return sliced.map((point) => ({
+    date: point.date,
+    index: Math.round((point.index / base) * 100 * 10000) / 10000,
+  }));
+}
+
+export function summarizePerformance(
+  data: PerformanceData,
+  period: PerformancePeriod,
+  classFilter: PerformanceClassFilter
+): PerformanceSummary {
+  const portfolio = aggregatePerformance(
+    data.assets,
+    classFilter === 'all' ? null : classFilter
+  );
+  const sliced = slicePeriod(portfolio.daily, period);
+  const cdi = sliceBenchmark(data.cdi, period);
+  const ibov = sliceBenchmark(data.ibov, period);
+  const returnPct = sliced.length > 0 ? sliced[sliced.length - 1].index - 100 : 0;
+  const cdiPct = cdi.length > 0 ? cdi[cdi.length - 1].index - 100 : null;
+  const ibovPct = ibov.length > 0 ? ibov[ibov.length - 1].index - 100 : null;
+  const netFlows = sliced.reduce((sum, point) => sum + point.flow, 0);
+  const gainOf = (point: DailyPoint) => point.value - point.netContributed;
+  const gainInPeriod =
+    sliced.length > 0 ? gainOf(sliced[sliced.length - 1]) - gainOf(sliced[0]) : 0;
+  return {
+    portfolio,
+    sliced,
+    cdi,
+    ibov,
+    returnPct,
+    cdiPct,
+    ibovPct,
+    diffVsCdiPp: cdiPct === null ? null : returnPct - cdiPct,
+    netFlows,
+    gainInPeriod,
+  };
+}
+
+/** Sparkline + % do ativo no período (retorno acumulado das rodadas). */
+export function assetPeriodSparkline(asset: AssetPerformance, period: PerformancePeriod) {
+  return assetSparkline(asset, period, 40);
+}
+
+/** Amostra pontos para o gráfico não renderizar milhares de nós. */
+export function downsample<T>(points: T[], maxPoints = 220): T[] {
+  if (points.length <= maxPoints) return points;
+  const step = Math.ceil(points.length / maxPoints);
+  const out: T[] = [];
+  for (let i = 0; i < points.length; i += step) out.push(points[i]);
+  if (out[out.length - 1] !== points[points.length - 1]) out.push(points[points.length - 1]);
+  return out;
+}
