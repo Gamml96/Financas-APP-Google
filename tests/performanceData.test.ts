@@ -187,6 +187,52 @@ describe('summarizePerformance', () => {
     expect(summarizePerformance(data, 'ALL', 'fii').sliced).toHaveLength(0);
   });
 
+  it('ganho do período não distorce com reâncora initial dentro do recorte', () => {
+    // Compra 10 x R$ 100 = R$ 1.000; sobe a R$ 150 (+R$ 500); reâncora
+    // initial em R$ 1.500 (zera o ganho acumulado na conta de aportado);
+    // sobe a R$ 160 (+R$ 100). Ganho gerado no recorte: R$ 600, TWR +60%.
+    const operations = [
+      { type: 'buy' as const, date: '2026-01-05', quantity: 10, amount: 1000, unitPrice: 100 },
+      {
+        type: 'adjust' as const,
+        adjustMode: 'initial' as const,
+        date: '2026-01-07',
+        quantity: 10,
+        amount: 1500,
+        unitPrice: 150,
+      },
+    ];
+    const prices = [
+      { date: '2026-01-05', price: 100 },
+      { date: '2026-01-06', price: 150 },
+      { date: '2026-01-07', price: 150 },
+      { date: '2026-01-08', price: 160 },
+    ];
+    const makeData = (from: string): PerformanceData => ({
+      from,
+      to: '2026-01-08',
+      assets: [
+        buildAssetPerformance({ id: 'a1', type: 'stock', operations, prices }, from, '2026-01-08'),
+      ],
+      excludedReasons: {},
+      hasUnadjusted: false,
+      cdi: [],
+      ibov: [],
+      fetchedAt: '2026-01-08T12:00:00Z',
+    });
+
+    const full = summarizePerformance(makeData('2026-01-05'), 'ALL', 'all');
+    expect(full.returnPct).toBeCloseTo(60, 3);
+    expect(full.gainInPeriod).toBeCloseTo(600, 2);
+    expect(full.netFlows).toBe(1000);
+
+    // Recorte começando já com +R$ 500 de ganho: só os +R$ 100 posteriores
+    // à reâncora contam (antes da correção o resumo dava -400).
+    const sliced = summarizePerformance(makeData('2026-01-06'), 'ALL', 'all');
+    expect(sliced.returnPct).toBeCloseTo(6.6667, 3);
+    expect(sliced.gainInPeriod).toBeCloseTo(100, 2);
+  });
+
   it('sliceBenchmark rebaseia para 100 no início do período', () => {
     const points = [
       { date: '2026-01-01', index: 100 },

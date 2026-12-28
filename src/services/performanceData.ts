@@ -502,9 +502,17 @@ export function summarizePerformance(
   const cdiPct = cdi.length > 0 ? cdi[cdi.length - 1].index - 100 : null;
   const ibovPct = ibov.length > 0 ? ibov[ibov.length - 1].index - 100 : null;
   const netFlows = sliced.reduce((sum, point) => sum + point.flow, 0);
-  const gainOf = (point: DailyPoint) => point.value - point.netContributed;
-  const gainInPeriod =
-    sliced.length > 0 ? gainOf(sliced[sliced.length - 1]) - gainOf(sliced[0]) : 0;
+  // Ganho em R$ somando o retorno diário sobre o patrimônio do dia
+  // anterior, a partir do segundo dia do recorte (o primeiro é a base do
+  // índice rebaseado, como no returnPct). É a conta que bate com o TWR:
+  // aporte/resgate já estão fora do dailyReturn, e reâncora `initial`
+  // dentro do período tem retorno zero no dia sem apagar o ganho gerado
+  // antes dela — ao contrário de (value - netContributed) fim - início,
+  // que a reâncora distorce ao resetar o aportado.
+  let gainInPeriod = 0;
+  for (let i = 1; i < sliced.length; i++) {
+    gainInPeriod += sliced[i - 1].value * sliced[i].dailyReturn;
+  }
   return {
     portfolio,
     sliced,
