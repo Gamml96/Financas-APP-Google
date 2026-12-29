@@ -320,7 +320,7 @@ describe('fila de propostas', () => {
       derivativeSide: 'buy',
       derivativeExpiry: '2027-01-15',
     });
-    expect(byRow.get(3)?.newAsset).toMatchObject({ name: 'ABCD', type: 'stock' });
+    expect(byRow.get(3)?.newAsset).toMatchObject({ name: 'ABCD3', ticker: 'ABCD3', type: 'stock' });
     // ETF de Tesouro Selic é ETF, não título do Tesouro
     expect(byRow.get(4)).toMatchObject({ status: 'new', kind: 'buy' });
     expect(byRow.get(4)?.newAsset).toMatchObject({ ticker: 'LFTS11', type: 'etf' });

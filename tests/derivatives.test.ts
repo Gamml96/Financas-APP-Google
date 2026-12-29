@@ -5,6 +5,7 @@ import {
   isB3Holiday,
   optionExpiryForYear,
   parseOptionCode,
+  underlyingTicker,
 } from '../src/services/derivatives';
 import {
   computePosition,
@@ -397,8 +398,8 @@ describe('importação B3 de opções', () => {
       []
     );
     expect(proposals[0].status).toBe('new');
-    expect(proposals[0].newAsset).toMatchObject({ name: 'CXSE', type: 'stock' });
-    expect(proposals[0].assetLabel).toBe('CXSE');
+    expect(proposals[0].newAsset).toMatchObject({ name: 'CXSE3', ticker: 'CXSE3', type: 'stock' });
+    expect(proposals[0].assetLabel).toBe('CXSE3');
   });
 
   it('base ambígua (PETR3/PETR4) vai para revisão', () => {
@@ -549,5 +550,34 @@ describe('API e gravação de derivativo', () => {
     });
     expect(converted.derivativeCode).toBeNull();
     expect(converted.derivativeSide).toBeNull();
+  });
+});
+
+
+describe('underlyingTicker: raiz da série -> ativo-base real', () => {
+  it('mapa dos cards sem base do Gabriel', () => {
+    expect(underlyingTicker('BBDC')).toBe('BBDC4');
+    expect(underlyingTicker('BRAV')).toBe('BRAV3');
+    expect(underlyingTicker('COGN')).toBe('COGN3');
+    expect(underlyingTicker('CXSE')).toBe('CXSE3');
+    expect(underlyingTicker('CYRE')).toBe('CYRE3');
+    expect(underlyingTicker('JBSS')).toBe('JBSS3');
+    expect(underlyingTicker('LREN')).toBe('LREN3');
+  });
+  it('raiz fora do mapa cai para ON; entrada inválida volta como veio', () => {
+    expect(underlyingTicker('ABCD')).toBe('ABCD3');
+    expect(underlyingTicker('brav')).toBe('BRAV3');
+    expect(underlyingTicker('')).toBe('');
+  });
+  it('importação B3 sem base cria card do ativo-base, não da raiz', () => {
+    const rows = [{
+      Data: '15/02/2026', 'Entrada/Saída': 'Credito',
+      Movimentação: 'Compra', Produto: 'Opção de Compra - BRAVB123 - BRAVA',
+      Instituição: 'CORRETORA X', Quantidade: 100,
+      'Preço unitário': 1, 'Valor da Operação': 100,
+    }];
+    const [proposal] = buildB3Proposals(rows, [], []);
+    expect(proposal.newAsset).toMatchObject({ name: 'BRAV3', ticker: 'BRAV3', type: 'stock' });
+    expect(proposal.assetLabel).toBe('BRAV3');
   });
 });

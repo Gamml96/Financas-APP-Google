@@ -23,6 +23,7 @@ import { normalizeTicker } from './investmentQuotes';
 import {
   inferOptionExpiry,
   parseOptionCode,
+  underlyingTicker,
   type DerivativeSide,
   type OptionType,
 } from './derivatives';
@@ -465,7 +466,9 @@ function matchDerivativeBase(
     return { asset: candidates[0], ambiguous: candidates.length > 1, candidates };
   }
   const standalone = assets.find(
-    (a) => !a.ticker && a.name.trim().toUpperCase() === underlying
+    (a) =>
+      (!a.ticker || normalizeTicker(a.ticker) === underlying) &&
+      a.name.trim().toUpperCase() === underlying
   );
   return { asset: standalone, ambiguous: false, candidates: standalone ? [standalone] : [] };
 }
@@ -898,14 +901,18 @@ export function buildB3Proposals(
       base.assetLabel = assetLabel(existing);
       base.assetType = existing.type;
     } else if (isDerivative && parsed.derivative) {
-      // Série sem ativo-base: cria card próprio (encerrado, só com as
-      // opções) ao aprovar, em vez de descartar a operação.
+      // Série sem ativo-base cadastrado: cria o card do ativo-base real
+      // (ticker negociável, ex.: BRAV -> BRAV3; BBDC -> BBDC4), encerrado
+      // com quantidade zero e os derivativos dentro — nunca card com a
+      // raiz solta, que não é papel negociável.
+      const baseTicker = underlyingTicker(parsed.derivative.underlying);
       base.newAsset = {
-        name: parsed.derivative.underlying,
+        name: baseTicker,
+        ticker: baseTicker,
         type: 'stock',
-        notes: `Card de opções de ${parsed.derivative.underlying} (sem ativo-base cadastrado)`,
+        notes: `Ativo-base das opções ${parsed.derivative.underlying} (criado pela importação B3, sem posição na ação)`,
       };
-      base.assetLabel = parsed.derivative.underlying;
+      base.assetLabel = baseTicker;
     } else if (parsed.type) {
       base.newAsset = {
         name: parsed.ticker || parsed.name,

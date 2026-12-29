@@ -117,6 +117,48 @@ export function isOptionCode(raw: unknown): boolean {
   return parseOptionCode(raw) !== null;
 }
 
+/**
+ * Raiz da série -> ticker negociável do ativo-base. A raiz sozinha não é
+ * papel negociável: BBDC é Bradesco PN (BBDC4), JBSS era JBS ON (JBSS3,
+ * hoje BDR JBSS32 — o card histórico mantém o ticker da época das séries).
+ * Raiz fora do mapa cai para ON (raiz+3), classe padrão da maioria; o
+ * card nasce encerrado (quantidade zero) e Gabriel pode corrigir o
+ * ticker no Editar se a base for outra classe.
+ */
+export const OPTION_UNDERLYING_TICKERS: Record<string, string> = {
+  BBDC: 'BBDC4',
+  BRAV: 'BRAV3',
+  COGN: 'COGN3',
+  CXSE: 'CXSE3',
+  CYRE: 'CYRE3',
+  JBSS: 'JBSS3',
+  LREN: 'LREN3',
+  // PN/unit líquidas com opção: raiz+3 seria papel errado ou inexistente.
+  PETR: 'PETR4',
+  ITUB: 'ITUB4',
+  ITSA: 'ITSA4',
+  CMIG: 'CMIG4',
+  ELET: 'ELET3',
+  GGBR: 'GGBR4',
+  GOAU: 'GOAU4',
+  KLBN: 'KLBN11',
+  TAEE: 'TAEE11',
+  BPAC: 'BPAC11',
+  SANB: 'SANB11',
+  BRAP: 'BRAP4',
+  FESA: 'FESA4',
+  PINE: 'PINE4',
+  SAPR: 'SAPR11',
+  ALUP: 'ALUP11',
+  ENGI: 'ENGI11',
+};
+
+export function underlyingTicker(underlying: unknown): string {
+  const root = String(underlying ?? '').trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9]{3}$/.test(root)) return root;
+  return OPTION_UNDERLYING_TICKERS[root] ?? `${root}3`;
+}
+
 // ---------------------------------------------------------------------------
 // Calendário (datas civis YYYY-MM-DD, aritmética em UTC sobre o dia civil)
 // ---------------------------------------------------------------------------
