@@ -118,6 +118,7 @@ import {
   type B3InitialPosition,
   type B3Proposal,
 } from '../services/b3Import';
+import IrDarfCard from './IrDarfCard';
 import PerformanceCard, {
   AssetSparkline,
   periodLabel,
@@ -1469,6 +1470,9 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
             onClassFilterChange={setPerfClassFilter}
             formatCurrency={formatCurrency}
           />
+
+          {/* IR / DARF mensal */}
+          <IrDarfCard userId={userId} assets={assets} operations={operations} formatCurrency={formatCurrency} />
 
           {/* Distribuição por classe */}
           {summary.byType.length > 0 && (

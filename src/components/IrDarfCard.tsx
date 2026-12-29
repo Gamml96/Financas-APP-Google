@@ -1,0 +1,185 @@
+import { useEffect, useMemo, useState } from 'react';
+import { ChevronDown, Receipt } from 'lucide-react';
+import { db, doc, onSnapshot, setDoc } from '../firebase';
+import { cn } from '../utils/cn';
+import type { Investment, InvestmentOperation } from '../services/investments';
+import {
+  DARF_CODE,
+  TAX_CATEGORY_LABEL,
+  computeTaxMonths,
+  type TaxMonth,
+} from '../services/taxDarf';
+
+interface Props {
+  userId: string;
+  assets: Investment[];
+  operations: InvestmentOperation[];
+  formatCurrency: (v: number) => string;
+}
+
+const MONTH_LABEL = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+const monthLabel = (month: string) => {
+  const [y, m] = month.split('-').map(Number);
+  return `${MONTH_LABEL[m - 1]}/${y}`;
+};
+const dateLabel = (iso: string) => iso.split('-').reverse().join('/');
+
+export default function IrDarfCard({ userId, assets, operations, formatCurrency }: Props) {
+  const months = useMemo(() => computeTaxMonths(assets, operations), [assets, operations]);
+  const years = useMemo(
+    () => [...new Set(months.map((m) => m.month.slice(0, 4)))].sort().reverse(),
+    [months]
+  );
+  const [year, setYear] = useState<string>('');
+  const [openMonth, setOpenMonth] = useState<string | null>(null);
+  const [paid, setPaid] = useState<Record<string, boolean>>({});
+  const activeYear = year || years[0] || '';
+
+  useEffect(() => {
+    const ref = doc(db, 'userSettings', userId);
+    return onSnapshot(ref, (snap) => {
+      const data = snap.exists() ? (snap.data() as { taxDarfPaid?: Record<string, boolean> }) : undefined;
+      setPaid(data?.taxDarfPaid || {});
+    }, () => setPaid({}));
+  }, [userId]);
+
+  const togglePaid = async (month: string) => {
+    const next = { ...paid, [month]: !paid[month] };
+    setPaid(next);
+    try {
+      await setDoc(doc(db, 'userSettings', userId), { taxDarfPaid: next }, { merge: true });
+    } catch {
+      setPaid(paid);
+    }
+  };
+
+  if (months.length === 0) return null;
+  const yearMonths = months.filter((m) => m.month.startsWith(activeYear)).reverse();
+  const statusLabel = (m: TaxMonth) =>
+    paid[m.month] && m.status === 'due'
+      ? 'Pago'
+      : m.status === 'due'
+        ? 'A pagar'
+        : m.status === 'below_minimum'
+          ? 'Abaixo de R$ 10'
+          : 'Isento';
+
+  return (
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm">
+      <div className="flex items-center justify-between gap-3 mb-1">
+        <h3 className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+          <Receipt className="w-4 h-4 text-indigo-500" />
+          IR / DARF mensal
+        </h3>
+        <select
+          value={activeYear}
+          onChange={(e) => setYear(e.target.value)}
+          className="text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-slate-700 dark:text-slate-200"
+          aria-label="Ano da apuração"
+        >
+          {years.map((y) => (
+            <option key={y} value={y}>{y}</option>
+          ))}
+        </select>
+      </div>
+      <p className="text-xs text-slate-400 dark:text-slate-500 mb-4">
+        Código {DARF_CODE} · ações swing 15% (isenção até R$ 20 mil de vendas/mês), day trade e
+        FII 20%, ETF/BDR 15%. Sem taxas; IRRF dedo-duro estimado (0,005% venda comum, 1% day trade) — confira com a nota.
+        Cripto, exterior, renda fixa, ETF de renda fixa e fundos fora. Empréstimo BTC e reembolso fora da base.
+        Bonificação sem valor de ata informado entra com custo zero. Day trade supõe mesma corretora.
+        Atraso: multa/Selic pelo Sicalc da Receita.
+      </p>
+      <div className="divide-y divide-slate-100 dark:divide-slate-800">
+        {yearMonths.map((m) => {
+          const open = openMonth === m.month;
+          const lossTotal = m.categories.reduce((s, c) => s + c.lossCarryOut, 0);
+          return (
+            <div key={m.month} className="py-2">
+              <button
+                type="button"
+                onClick={() => setOpenMonth(open ? null : m.month)}
+                className="w-full flex items-center justify-between gap-3 text-left"
+              >
+                <span className="font-medium text-slate-800 dark:text-slate-100 w-20">
+                  {monthLabel(m.month)}
+                </span>
+                <span className={cn(
+                  'text-xs font-semibold px-2 py-0.5 rounded-full',
+                  paid[m.month] && m.status === 'due'
+                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+                    : m.status === 'due'
+                      ? 'bg-rose-50 text-rose-700 dark:bg-rose-900/30 dark:text-rose-300'
+                      : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                )}>
+                  {statusLabel(m)}
+                </span>
+                <span className="flex-1 text-right text-sm text-slate-600 dark:text-slate-300">
+                  {m.status === 'due'
+                    ? `${formatCurrency(m.darfAmount)} · vence ${dateLabel(m.dueDate)}`
+                    : m.status === 'below_minimum'
+                      ? `${formatCurrency(m.darfCarryOut)} acumulando`
+                      : '—'}
+                </span>
+                <ChevronDown className={cn('w-4 h-4 text-slate-400 transition-transform', open && 'rotate-180')} />
+              </button>
+              {open && (
+                <div className="mt-2 ml-1 space-y-2 text-sm">
+                  {m.categories
+                    .filter((c) => c.salesTotal > 0 || c.lossCarryOut > 0)
+                    .map((c) => (
+                      <div key={c.category} className="flex flex-wrap gap-x-4 gap-y-0.5 text-slate-600 dark:text-slate-300">
+                        <span className="font-medium text-slate-800 dark:text-slate-100">
+                          {TAX_CATEGORY_LABEL[c.category]}
+                        </span>
+                        <span>Vendas {formatCurrency(c.salesTotal)}</span>
+                        <span>Resultado {formatCurrency(c.result)}</span>
+                        {c.exempt && <span className="text-emerald-600 dark:text-emerald-400">isento (≤ R$ 20 mil)</span>}
+                        {c.taxableBase > 0 && <span>Base {formatCurrency(c.taxableBase)}</span>}
+                        {c.tax > 0 && <span>IR {formatCurrency(c.tax)}</span>}
+                        {c.lossCarryOut > 0 && <span>Prejuízo acumulado {formatCurrency(c.lossCarryOut)}</span>}
+                      </div>
+                    ))}
+                  {lossTotal === 0 && m.sales.length === 0 && (
+                    <p className="text-slate-400">Sem vendas tributáveis no mês.</p>
+                  )}
+                  {m.sales.length > 0 && (
+                    <div className="space-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      {m.sales.map((s, idx) => (
+                        <div key={idx} className="flex flex-wrap gap-x-3">
+                          <span>{dateLabel(s.date)}</span>
+                          <span className="font-medium">{s.ticker}</span>
+                          <span>{TAX_CATEGORY_LABEL[s.category]}</span>
+                          <span>{s.quantity} × venda {formatCurrency(s.proceeds)}</span>
+                          <span>custo {formatCurrency(s.cost)}</span>
+                          <span className={s.result >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                            {formatCurrency(s.result)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {m.darfAccumulatedIn > 0 && (
+                    <p className="text-xs text-slate-500">
+                      Inclui {formatCurrency(m.darfAccumulatedIn)} acumulados de meses anteriores (abaixo de R$ 10).
+                    </p>
+                  )}
+                  {m.status === 'due' && (
+                    <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(paid[m.month])}
+                        onChange={() => togglePaid(m.month)}
+                        className="w-4 h-4 accent-indigo-600"
+                      />
+                      DARF pago
+                    </label>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
