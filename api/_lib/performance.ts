@@ -37,7 +37,8 @@ export type PerformanceAssetType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_inc
 export type PerformancePeriod = '1M' | '3M' | '6M' | '1A' | 'YTD' | 'ALL';
 
 export interface PerformanceOperation {
-  type: 'buy' | 'sell' | 'adjust' | 'income';
+  type: 'buy' | 'sell' | 'adjust' | 'income' | 'corporate';
+  corporateKind?: 'bonus' | 'split' | 'reverse_split' | null;
   /** YYYY-MM-DD (dia civil em America/Sao_Paulo) */
   date: string;
   quantity: number;
@@ -320,6 +321,12 @@ export function buildAssetPerformance(
       amountValue = amount;
       netContributed += adjustDelta;
       return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta, income: 0 };
+    }
+    if (op.type === 'corporate') {
+      // Evento corporativo: quantidade muda, custo e aportado preservados, sem fluxo.
+      quantity = Math.max(0, quantity + (op.corporateKind === 'reverse_split' ? -opQty : opQty));
+      if (quantity <= 1e-9) { quantity = 0; totalCost = 0; }
+      return { flow: 0, ...noAdjust };
     }
     if (op.type === 'buy') {
       quantity += opQty;

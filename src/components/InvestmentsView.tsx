@@ -42,6 +42,7 @@ import {
 import { cn } from '../utils/cn';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import {
+  CORPORATE_KIND_LABEL,
   INCOME_KIND_LABEL,
   INVESTMENT_TYPE_INFO,
   INVESTMENT_TYPE_ORDER,
@@ -102,6 +103,8 @@ import {
   b3AssetDocId,
   b3ProposalDocId,
   chunkB3Writes,
+  b3ProposalAssetKey,
+  type B3InitialPosition,
   type B3Proposal,
 } from '../services/b3Import';
 import PerformanceCard, {
@@ -1033,7 +1036,8 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   /** Grava propostas B3 aprovadas: cria ativo novo quando preciso, em lote. */
   const handleApproveB3Proposals = async (
     proposals: B3Proposal[],
-    onProgress?: (written: number, total: number) => void
+    onProgress?: (written: number, total: number) => void,
+    initialPositions?: Record<string, B3InitialPosition>
   ) => {
     // Monta todas as escritas e fatia em lotes abaixo do limite de 500
     // do writeBatch. Ids determinísticos: repetir após erro parcial
@@ -1079,10 +1083,51 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         createdAt: Timestamp.now(),
       };
       if (proposal.kind === 'income') opData.incomeKind = proposal.incomeKind ?? 'other';
+      if (proposal.kind === 'corporate') {
+        opData.corporateKind = proposal.corporateKind ?? 'bonus';
+        opData.amount = 0;
+        opData.unitPrice = 0;
+      }
       writes.push({
         ref: doc(db, 'investmentOperations', b3ProposalDocId(userId, proposal)),
         data: opData,
       });
+    }
+    // Reconstrução: posição inicial pré-extrato vira ajuste 'initial' no
+    // dia anterior à primeira proposta do ativo (custo informado ou 0).
+    if (initialPositions) {
+      for (const [key, initial] of Object.entries(initialPositions)) {
+        if (!(initial.quantity > 0)) continue;
+        const assetProposals = proposals.filter((p) => b3ProposalAssetKey(p) === key);
+        if (assetProposals.length === 0) continue;
+        const first = assetProposals[0];
+        const assetId =
+          first.assetId ||
+          (first.newAsset
+            ? createdByKey.get(
+                first.newAsset.ticker ||
+                  `${first.newAsset.type}:${first.newAsset.name.toLowerCase()}`
+              )
+            : undefined);
+        if (!assetId) continue;
+        const earliest = assetProposals.map((p) => p.date).sort()[0];
+        const [y, m, d] = earliest.split('-').map(Number);
+        const date = new Date(y, m - 1, d - 1, 12, 0, 0, 0);
+        writes.push({
+          ref: doc(db, 'investmentOperations', b3AssetDocId(userId, `initial:${key}`)),
+          data: {
+            userId,
+            investmentId: assetId,
+            type: 'adjust',
+            adjustMode: 'initial',
+            date: Timestamp.fromDate(date),
+            quantity: initial.quantity,
+            unitPrice: initial.cost && initial.quantity > 0 ? initial.cost / initial.quantity : 0,
+            amount: initial.cost || 0,
+            createdAt: Timestamp.now(),
+          },
+        });
+      }
     }
     let written = 0;
     try {
@@ -2484,6 +2529,7 @@ function InvestmentDetailModal({
                   const isBuy = operation.type === 'buy';
                   const isAdjust = operation.type === 'adjust';
                   const isIncome = operation.type === 'income';
+                  const isCorporate = operation.type === 'corporate';
                   return (
                     <div
                       key={operation.id}
@@ -2507,7 +2553,9 @@ function InvestmentDetailModal({
                               ? operation.adjustMode === 'initial'
                                 ? 'Redefinir posição'
                                 : 'Corrigir quantidade'
-                              : isIncome
+                              : isCorporate
+                                ? CORPORATE_KIND_LABEL[operation.corporateKind ?? 'bonus']
+                                : isIncome
                                 ? INCOME_KIND_LABEL[operation.incomeKind ?? 'other']
                                 : isBuy
                                   ? info.buyLabel
@@ -2518,7 +2566,9 @@ function InvestmentDetailModal({
                           </span>
                         </div>
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                          {isIncome ? (
+                          {isCorporate ? (
+                            `${operation.corporateKind === 'reverse_split' ? '−' : '+'}${formatQuantity(operation.quantity)} un. · custo total preservado, preço médio recalculado`
+                          ) : isIncome ? (
                             'Provento recebido (retorno, não é aporte)'
                           ) : isAdjust ? (
                             <>
