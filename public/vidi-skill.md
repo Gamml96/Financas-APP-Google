@@ -1,7 +1,7 @@
 ---
 name: vidi-financas
 description: Use o Vidi (Finanças APP) pela API v1 — lançar despesas/receitas, consultar saldos e vencimentos, registrar pagamento de fatura, marcar débitos como pagos/abertos e gerenciar contas, categorias e investimentos, sempre confirmando com o usuário antes de gravar.
-version: 2026-12-28
+version: 2026-12-29
 ---
 
 # Vidi — Finanças APP (skill para assistentes)
@@ -241,7 +241,7 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - Operações: `GET|POST /investments/:id/operations`,
   `GET|PATCH|DELETE /investments/:id/operations/:operationId`.
   Criar: `{ "type": "buy", "date": "2026-12-23", "quantity": 40, "unitPrice": 142.45, "amount": 5698 }`
-  (`type`: `buy`, `sell`, `adjust` ou `income`).
+  (`type`: `buy`, `sell`, `adjust`, `income` ou `corporate`).
 - **Ajuste de posição** (`type: "adjust"`, com `adjustMode`):
   - `reconcile` ("Corrigir quantidade"): corrige só a quantidade para bater com
     o extrato, mantém o preço médio. Para divergência pequena com histórico certo.
@@ -264,6 +264,14 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   de fechamento + provento explícito na rentabilidade (sem dupla contagem
   com o preço ajustado); sem registro, o preço ajustado aproxima o retorno
   total. Ao apresentar desempenho, diga se há proventos registrados.
+- **Evento corporativo** (`type: "corporate"`): bonificação, desdobramento
+  ou grupamento. Criar: `{ "type": "corporate", "date": "2026-12-23",
+  "quantity": 10, "corporateKind": "bonus" }` (`corporateKind`: `bonus`,
+  `split` ou `reverse_split`). `quantity` é o delta de quantidade do evento
+  (bônus/split somam, grupamento subtrai); `amount`/`unitPrice` são
+  zerados e o custo total é preservado — o preço médio recalcula na
+  proporção. Não é aporte nem venda e não entra como fluxo na
+  rentabilidade.
 
 ## Erros comuns
 

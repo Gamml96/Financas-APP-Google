@@ -13,6 +13,7 @@
 
 import {
   toIsoDate,
+  type CorporateKind,
   type IncomeKind,
   type Investment,
   type InvestmentOperation,
@@ -21,7 +22,7 @@ import {
 import { normalizeTicker } from './investmentQuotes';
 import { isValidTesouroBondRef, type TesouroBondRef } from './tesouro';
 
-export type B3ProposalKind = 'buy' | 'sell' | 'income' | 'transfer' | 'other';
+export type B3ProposalKind = 'buy' | 'sell' | 'income' | 'corporate' | 'transfer' | 'other';
 export type B3ProposalStatus = 'new' | 'duplicate' | 'review' | 'ignored';
 
 export interface B3NewAssetDraft {
@@ -46,9 +47,11 @@ export interface B3Proposal {
   unitPrice: number;
   amount: number;
   incomeKind?: IncomeKind;
+  corporateKind?: CorporateKind;
   /** Ativo existente casado (ticker/Tesouro/nome), quando houver */
   assetId?: string;
   assetLabel?: string;
+  assetType?: InvestmentType;
   /** Rascunho de ativo a criar ao aprovar, quando não existe */
   newAsset?: B3NewAssetDraft;
   /** Motivo legível para duplicate/review/ignored */
@@ -224,6 +227,7 @@ export function parseB3Product(product: string): ParsedProduct {
 interface Classified {
   kind: B3ProposalKind;
   incomeKind?: IncomeKind;
+  corporateKind?: CorporateKind;
   ignoredReason?: string;
 }
 
@@ -288,14 +292,15 @@ export function classifyB3Movement(
           : LENDING_REASON,
     };
   }
+  // Evento corporativo: delta de quantidade sem dinheiro; custo preservado.
+  if (/bonifica/.test(mov)) return { kind: 'corporate', corporateKind: 'bonus' };
+  if (/desdobramento|desdobro/.test(mov)) return { kind: 'corporate', corporateKind: 'split' };
+  if (/grupamento/.test(mov)) return { kind: 'corporate', corporateKind: 'reverse_split' };
   // Eventos que mexem só em quantidade/código, sem dinheiro na linha.
   // Não viram ajuste automático: a quantidade da linha é o delta do evento
   // (ou o código novo), e a posição cadastrada já reflete o evento —
   // aplicar de novo duplicaria. Motivo preciso para conferir na fila.
   const corporate: Array<[RegExp, string]> = [
-    [/bonifica/, 'bonificação em ativos: quantidade nova sem custo na linha; a posição atual já reflete, ajuste manual se faltar'],
-    [/desdobramento|desdobro/, 'desdobramento (split): só muda quantidade/preço médio na proporção; confira se a posição já reflete'],
-    [/grupamento/, 'grupamento (inplit): só muda quantidade/preço médio na proporção; confira se a posição já reflete'],
     [/fracao em ativos/, 'fração em ativos: sobra de bonificação/grupamento retirada da custódia; o dinheiro vem no leilão de fração'],
     [/atualiza/, 'atualização: substituição de instrumento (ex.: recibo de subscrição virando ação/cota); a compra já entrou pela liquidação'],
     [/cessao de direitos/, 'cessão de direitos: direito de subscrição vendido/transferido; o valor, se houve, vem na liquidação'],
@@ -369,10 +374,11 @@ function matchExistingAsset(
 const CENT = 0.01;
 
 function isDuplicateOf(
-  proposal: Pick<B3Proposal, 'kind' | 'date' | 'quantity' | 'amount' | 'incomeKind'>,
+  proposal: Pick<B3Proposal, 'kind' | 'date' | 'quantity' | 'amount' | 'incomeKind' | 'corporateKind'>,
   op: InvestmentOperation
 ): boolean {
-  const opKind = op.type === 'income' ? 'income' : op.type;
+  const opKind = op.type;
+  if (proposal.kind === 'corporate' && op.corporateKind !== (proposal as B3Proposal).corporateKind) return false;
   if (opKind !== proposal.kind) return false;
   // Dividendo e JCP de mesmo valor/dia são proventos distintos.
   if (
@@ -558,6 +564,7 @@ export function buildB3Proposals(
       unitPrice,
       amount: Math.round(amount * 100) / 100,
       incomeKind: classified.incomeKind,
+      corporateKind: classified.corporateKind,
     };
 
     if (!date) {
@@ -590,7 +597,11 @@ export function buildB3Proposals(
       });
       return;
     }
-    if (amount <= 0) {
+    if (classified.kind === 'corporate' && quantity <= 0) {
+      proposals.push({ ...base, status: 'ignored', reason: 'evento corporativo sem quantidade no arquivo: confira manualmente' });
+      return;
+    }
+    if (amount <= 0 && classified.kind !== 'corporate') {
       proposals.push({
         ...base,
         status: 'ignored',
@@ -606,6 +617,7 @@ export function buildB3Proposals(
     if (existing) {
       base.assetId = existing.id;
       base.assetLabel = assetLabel(existing);
+      base.assetType = existing.type;
     } else if (parsed.type) {
       base.newAsset = {
         name: parsed.ticker || parsed.name,
@@ -655,6 +667,17 @@ export function buildB3Proposals(
       });
       return;
     }
+    if (classified.kind === 'corporate') {
+      // Modo normal: posição cadastrada (snapshot) já pode refletir o
+      // evento; aplicar o delta duplicaria. Revisão, nunca lote automático.
+      // No modo reconstrução completa a fila trata como aprovável normal.
+      proposals.push({
+        ...base,
+        status: 'review',
+        reason: 'evento corporativo: confira se a posição atual já reflete — aplicar sobre snapshot duplica a quantidade. No modo reconstrução completa entra na ordem cronológica.',
+      });
+      return;
+    }
     proposals.push(base);
   });
 
@@ -685,6 +708,7 @@ export type B3ProposalTypeFilter =
   | 'reimbursement'
   | 'buy'
   | 'sell'
+  | 'corporate'
   | 'transfer_ignored';
 
 export type B3ProposalStatusFilter = 'all' | B3ProposalStatus;
@@ -715,6 +739,8 @@ function matchesType(proposal: B3Proposal, type: B3ProposalTypeFilter): boolean 
       return proposal.kind === 'buy';
     case 'sell':
       return proposal.kind === 'sell';
+    case 'corporate':
+      return proposal.kind === 'corporate';
     case 'transfer_ignored':
       // Transferências de custódia e demais movimentações que não viram
       // operação (inclui provento "transferido" entre instituições).
@@ -861,4 +887,138 @@ export function b3ProposalDocId(userId: string, proposal: B3Proposal): string {
 /** Id determinístico do ativo criado pela importação (retry não duplica). */
 export function b3AssetDocId(userId: string, key: string): string {
   return `b3-asset-${stableHash(`${userId}|${key}`)}`;
+}
+
+export interface B3InitialPosition {
+  quantity: number;
+  /** Custo total da posição inicial (R$); sem ele, preço médio nasce 0 */
+  cost?: number;
+}
+
+export interface B3ReconstructionAsset {
+  key: string;
+  label: string;
+  finalQuantity: number;
+  finalCost: number;
+  averagePrice: number;
+  incomeTotal: number;
+  realizedGain: number;
+  /** Menor saldo cronológico; negativo = falta posição inicial pré-extrato */
+  minQuantity: number;
+  /** Quantidade inicial mínima para o saldo nunca ficar negativo */
+  neededInitialQuantity: number;
+  operations: number;
+}
+
+export interface B3Reconstruction {
+  assets: B3ReconstructionAsset[];
+  /** Propostas fora da reconstrução (fundos/CDB manual, Tesouro, ignorados) */
+  excluded: B3Proposal[];
+  /** true quando algum ativo precisa de posição inicial informada */
+  needsInitial: boolean;
+}
+
+export function b3ProposalAssetKey(proposal: B3Proposal): string {
+  return (
+    proposal.assetId ||
+    proposal.newAsset?.ticker ||
+    proposal.assetLabel ||
+    normalizeText(proposal.product)
+  );
+}
+
+/**
+ * Modo reconstrução completa: simula cronologicamente as propostas
+ * selecionadas (compra, venda, provento, empréstimo/reembolso e evento
+ * corporativo) e mostra a posição final por ativo ANTES de gravar.
+ * Fundos e renda fixa (CDB/Tesouro) ficam fora — cadastro manual.
+ * Saldo negativo no caminho indica posição anterior ao extrato:
+ * `neededInitialQuantity` é o mínimo a informar como posição inicial.
+ */
+export function simulateB3Reconstruction(
+  proposals: B3Proposal[],
+  initial: Record<string, B3InitialPosition> = {}
+): B3Reconstruction {
+  const excluded: B3Proposal[] = [];
+  const byKey = new Map<string, B3ReconstructionAsset & { quantity: number; cost: number }>();
+  const sorted = [...proposals].sort(
+    (a, b) => a.date.localeCompare(b.date) || a.rowIndex - b.rowIndex
+  );
+  for (const proposal of sorted) {
+    const assetType = proposal.assetType ?? proposal.newAsset?.type;
+    const isManualClass =
+      assetType === 'fund' ||
+      assetType === 'fixed_income' ||
+      (!proposal.assetId && !proposal.newAsset);
+    if (
+      isManualClass ||
+      !['buy', 'sell', 'income', 'corporate'].includes(proposal.kind) ||
+      proposal.status === 'ignored' ||
+      proposal.status === 'duplicate'
+    ) {
+      excluded.push(proposal);
+      continue;
+    }
+    const key = b3ProposalAssetKey(proposal);
+    let state = byKey.get(key);
+    if (!state) {
+      const start = initial[key];
+      state = {
+        key,
+        label: proposal.assetLabel || proposal.product,
+        quantity: Math.max(0, Number(start?.quantity) || 0),
+        cost: Math.max(0, Number(start?.cost) || 0),
+        finalQuantity: 0,
+        finalCost: 0,
+        averagePrice: 0,
+        incomeTotal: 0,
+        realizedGain: 0,
+        minQuantity: Number.POSITIVE_INFINITY,
+        neededInitialQuantity: 0,
+        operations: 0,
+      };
+      byKey.set(key, state);
+    }
+    state.operations++;
+    if (proposal.kind === 'buy') {
+      state.quantity += proposal.quantity;
+      state.cost += proposal.amount;
+    } else if (proposal.kind === 'sell') {
+      const avg = state.quantity > 0 ? state.cost / state.quantity : 0;
+      const sold = Math.min(proposal.quantity, Math.max(0, state.quantity));
+      state.realizedGain += proposal.amount - sold * avg;
+      state.quantity -= proposal.quantity;
+      state.cost = state.quantity > 1e-9 ? state.quantity * avg : 0;
+      if (state.quantity <= 1e-9 && state.quantity >= -1e-9) state.quantity = 0;
+    } else if (proposal.kind === 'income') {
+      state.incomeTotal += proposal.amount;
+    } else if (proposal.kind === 'corporate') {
+      const delta =
+        proposal.corporateKind === 'reverse_split' ? -proposal.quantity : proposal.quantity;
+      state.quantity += delta;
+      if (state.quantity <= 1e-9 && state.quantity >= -1e-9) {
+        state.quantity = 0;
+        state.cost = 0;
+      }
+    }
+    state.minQuantity = Math.min(state.minQuantity, state.quantity);
+  }
+  const assets = [...byKey.values()]
+    .map((state) => {
+      const needed = state.minQuantity < -1e-9 ? -state.minQuantity : 0;
+      return {
+        key: state.key,
+        label: state.label,
+        finalQuantity: Math.round(state.quantity * 1e8) / 1e8,
+        finalCost: Math.round(state.cost * 100) / 100,
+        averagePrice: state.quantity > 0 ? state.cost / state.quantity : 0,
+        incomeTotal: Math.round(state.incomeTotal * 100) / 100,
+        realizedGain: Math.round(state.realizedGain * 100) / 100,
+        minQuantity: Number.isFinite(state.minQuantity) ? state.minQuantity : state.quantity,
+        neededInitialQuantity: Math.round(needed * 1e8) / 1e8,
+        operations: state.operations,
+      };
+    })
+    .sort((a, b) => a.label.localeCompare(b.label));
+  return { assets, excluded, needsInitial: assets.some((a) => a.neededInitialQuantity > 0) };
 }

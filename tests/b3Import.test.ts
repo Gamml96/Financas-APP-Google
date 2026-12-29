@@ -11,6 +11,7 @@ import {
   parseB3Number,
   parseB3Product,
   setB3FilteredSelection,
+  simulateB3Reconstruction,
   summarizeB3Proposals,
   type B3Proposal,
 } from '../src/services/b3Import';
@@ -191,7 +192,7 @@ describe('parse B3', () => {
     });
     expect(classifyB3Movement('Transferência - Liquidação', 'Saída').kind).toBe('sell');
     expect(classifyB3Movement('Transferência', 'Entrada').kind).toBe('transfer');
-    expect(classifyB3Movement('Desdobramento', 'Entrada').kind).toBe('other');
+    expect(classifyB3Movement('Desdobramento', 'Entrada')).toMatchObject({ kind: 'corporate', corporateKind: 'split' });
   });
 });
 
@@ -218,9 +219,9 @@ describe('fila de propostas', () => {
     expect(byRow.get(3)?.newAsset?.type).toBe('fii');
     // Venda por liquidação
     expect(byRow.get(4)).toMatchObject({ status: 'new', kind: 'sell', assetId: 'petr1' });
-    // Transferência e bonificação ignoradas com motivo
+    // Transferência ignorada; bonificação vira evento corporativo em revisão
     expect(byRow.get(5)?.status).toBe('ignored');
-    expect(byRow.get(6)?.status).toBe('ignored');
+    expect(byRow.get(6)).toMatchObject({ status: 'review', kind: 'corporate', corporateKind: 'bonus' });
     // Tesouro existente casa por família/ano
     expect(byRow.get(7)).toMatchObject({ status: 'new', assetId: 'tes1' });
     // Tesouro sem cadastro: revisão (vencimento exato não vem no arquivo)
@@ -318,7 +319,7 @@ describe('fila de propostas', () => {
     expect(byRow.get(4)).toMatchObject({ status: 'new', kind: 'buy' });
     expect(byRow.get(4)?.newAsset).toMatchObject({ ticker: 'LFTS11', type: 'etf' });
     expect(byRow.get(5)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'interest' });
-    expect(byRow.get(6)?.status).toBe('ignored');
+    expect(byRow.get(6)).toMatchObject({ status: 'review', kind: 'corporate', corporateKind: 'split' });
     // Reembolso de provento do empréstimo (BTC) é receita, tipo próprio
     expect(byRow.get(7)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'reimbursement' });
     expect(byRow.get(8)?.status).toBe('ignored');
@@ -823,7 +824,7 @@ describe('filtros da fila de propostas', () => {
     expect(byRow.get(8)?.reason).toMatch(/vencimento sem valor/);
     expect(byRow.get(9)?.reason).toMatch(/futuros não são suportados/);
     expect(byRow.get(10)).toMatchObject({ kind: 'sell', amount: 10 });
-    expect(byRow.get(11)?.reason).toMatch(/bonificação/);
+    expect(byRow.get(11)).toMatchObject({ status: 'review', kind: 'corporate', corporateKind: 'bonus', quantity: 10 });
     expect(byRow.get(12)?.reason).toMatch(/atualização/);
     expect(byRow.get(13)?.reason).toMatch(/cessão de direitos/);
     // Filtros novos da fila
@@ -831,4 +832,33 @@ describe('filtros da fila de propostas', () => {
     expect(filterB3Proposals(proposals, { ...B3_ALL_FILTERS, type: 'reimbursement' }).map((p) => p.rowIndex)).toEqual([3]);
   });
 
+
+  it('reconstrução cronológica fecha quantidade com evento corporativo e pede posição inicial', () => {
+    const row = (mov: string, dir: string, produto: string, qtd: unknown, preco: unknown, valor: unknown) => ({
+      Data: '10/03/2026', 'Entrada/Saída': dir, Movimentação: mov, Produto: produto,
+      Instituição: 'CORRETORA X', Quantidade: qtd, 'Preço unitário': preco, 'Valor da Operação': valor,
+    });
+    const rows = [
+      row('Transferência - Liquidação', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 100, 10, 1000),
+      row('Bonificação em Ativos', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 10, '-', '-'),
+      row('Desdobro', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 110, '-', '-'),
+      row('Grupamento', 'Debito', 'ABCD3 - EMPRESA EXEMPLO', 198, '-', '-'),
+      row('Dividendo', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 22, '-', 50),
+      row('Transferência - Liquidação', 'Debito', 'WXYZ3 - OUTRA EXEMPLO', 26, 5, 130),
+    ];
+    // datas crescentes para a ordem cronológica
+    rows.forEach((r, i) => { r.Data = `0${i + 1}/01/2026`; });
+    const proposals = buildB3Proposals(rows, [], []);
+    const sim = simulateB3Reconstruction(proposals);
+    const abcd = sim.assets.find((a) => a.label.includes('ABCD3'))!;
+    expect(abcd.finalQuantity).toBe(22); // 100+10=110, +110 split=220, -198 grupamento=22
+    expect(abcd.finalCost).toBe(1000); // custo preservado nos eventos
+    expect(abcd.incomeTotal).toBe(50);
+    const wxyz = sim.assets.find((a) => a.label.includes('WXYZ3'))!;
+    expect(wxyz.neededInitialQuantity).toBe(26);
+    expect(sim.needsInitial).toBe(true);
+    const withInitial = simulateB3Reconstruction(proposals, { WXYZ3: { quantity: 26, cost: 104 } });
+    expect(withInitial.needsInitial).toBe(false);
+    expect(withInitial.assets.find((a) => a.label.includes('WXYZ3'))!.finalQuantity).toBe(0);
+  });
 });
