@@ -230,48 +230,8 @@ service cloud.firestore {
           : derivativeFieldsNull(data) && isValidExerciseFlag(data)) &&
         (!('source' in data) || data.source == null ||
           data.source in ['b3', 'manual']) &&
-        // Corretora (taxa no DARF): id de Ajustes, só compra/venda/opção.
-        (!('brokerId' in data) || data.brokerId == null ||
-          (data.type in ['buy', 'sell', 'derivative'] &&
-           data.brokerId is string &&
-           data.brokerId.matches('^[A-Za-z0-9_-]{1,64}$'))) &&
         optTs(data, 'createdAt') && optWriteTs(data, 'updatedAt') && optWriteTs(data, 'deletedAt') &&
         (!('quotaDate' in data) || data.quotaDate == null || (data.quotaDate is string && data.quotaDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
-    }
-
-
-    // Corretoras/taxas em userSettings.brokerFees (Ajustes): lista de no
-    // máximo 12, cada item com id/nome/taxas/modo de exercício válidos.
-    // Sem vigência: a configuração atual vale para todo o histórico.
-    function isValidBrokerFee(broker) {
-      return broker is map &&
-        broker.keys().hasOnly(['id', 'name', 'equityFee', 'optionFee', 'exerciseFee', 'exerciseFeeMode', 'dayTradeFee']) &&
-        broker.id is string && broker.id.matches('^[A-Za-z0-9_-]{1,64}$') &&
-        broker.name is string && broker.name.size() > 0 && broker.name.size() <= 60 &&
-        broker.equityFee is number && broker.equityFee >= 0 && broker.equityFee <= 100000 &&
-        broker.optionFee is number && broker.optionFee >= 0 && broker.optionFee <= 100000 &&
-        broker.exerciseFee is number && broker.exerciseFee >= 0 && broker.exerciseFee <= 100000 &&
-        broker.exerciseFeeMode in ['fixed', 'bovespa_classic'] &&
-        broker.dayTradeFee is number && broker.dayTradeFee >= 0 && broker.dayTradeFee <= 100000;
-    }
-    function isValidUserSettings(data) {
-      return (!('brokerFees' in data) || data.brokerFees == null ||
-        (data.brokerFees is list && data.brokerFees.size() <= 12 &&
-        (data.brokerFees.size() < 1 || isValidBrokerFee(data.brokerFees[0])) &&
-        (data.brokerFees.size() < 2 || isValidBrokerFee(data.brokerFees[1])) &&
-        (data.brokerFees.size() < 3 || isValidBrokerFee(data.brokerFees[2])) &&
-        (data.brokerFees.size() < 4 || isValidBrokerFee(data.brokerFees[3])) &&
-        (data.brokerFees.size() < 5 || isValidBrokerFee(data.brokerFees[4])) &&
-        (data.brokerFees.size() < 6 || isValidBrokerFee(data.brokerFees[5])) &&
-        (data.brokerFees.size() < 7 || isValidBrokerFee(data.brokerFees[6])) &&
-        (data.brokerFees.size() < 8 || isValidBrokerFee(data.brokerFees[7])) &&
-        (data.brokerFees.size() < 9 || isValidBrokerFee(data.brokerFees[8])) &&
-        (data.brokerFees.size() < 10 || isValidBrokerFee(data.brokerFees[9])) &&
-        (data.brokerFees.size() < 11 || isValidBrokerFee(data.brokerFees[10])) &&
-        (data.brokerFees.size() < 12 || isValidBrokerFee(data.brokerFees[11])))) &&
-        (!('lastBrokerId' in data) || data.lastBrokerId == null ||
-          (data.lastBrokerId is string &&
-           data.lastBrokerId.matches('^[A-Za-z0-9_-]{1,64}$')));
     }
 
     match /users/{userId} {
@@ -336,14 +296,11 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // Preferências/aprendizado do usuário (ex.: categoryMappings,
-    // taxDarfPaid, brokerFees). Campos livres podem crescer com merge;
-    // brokerFees/lastBrokerId são validados (taxa do DARF depende deles).
-    // O isolamento é por uid + whitelist.
+    // Preferências/aprendizado do usuário (ex.: categoryMappings).
+    // Sem validação de campos: o cliente grava com merge e o formato
+    // pode crescer; o isolamento é por uid + whitelist.
     match /userSettings/{userId} {
-      allow read: if isOwner(userId) && isAuthorized();
-      allow write: if isOwner(userId) && isAuthorized() &&
-        isValidUserSettings(request.resource.data);
+      allow read, write: if isOwner(userId) && isAuthorized();
     }
 
     match /{document=**} {

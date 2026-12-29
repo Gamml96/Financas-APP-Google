@@ -7,7 +7,6 @@ import {
   DARF_CODE,
   TAX_CATEGORY_LABEL,
   computeTaxMonths,
-  type BrokerFeeConfig,
   type TaxMonth,
 } from '../services/taxDarf';
 
@@ -15,8 +14,6 @@ interface Props {
   userId: string;
   assets: Investment[];
   operations: InvestmentOperation[];
-  /** Corretoras/taxas de Ajustes (estimativa; sem vigência). */
-  brokers?: BrokerFeeConfig[];
   formatCurrency: (v: number) => string;
   /**
    * Ativos/operações confirmados pelo servidor (e online). Sem isso a
@@ -33,11 +30,8 @@ const monthLabel = (month: string) => {
 };
 const dateLabel = (iso: string) => iso.split('-').reverse().join('/');
 
-export default function IrDarfCard({ userId, assets, operations, brokers = [], formatCurrency, isDataSynced }: Props) {
-  const months = useMemo(
-    () => computeTaxMonths(assets, operations, undefined, brokers),
-    [assets, operations, brokers]
-  );
+export default function IrDarfCard({ userId, assets, operations, formatCurrency, isDataSynced }: Props) {
+  const months = useMemo(() => computeTaxMonths(assets, operations), [assets, operations]);
   const years = useMemo(
     () => [...new Set(months.map((m) => m.month.slice(0, 4)))].sort().reverse(),
     [months]
@@ -115,15 +109,11 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], f
       <p className="text-xs text-slate-400 dark:text-slate-500 mb-4">
         Código {DARF_CODE} · ações swing 15% (isenção até R$ 20 mil de vendas comuns/mês; venda
         por exercício de opção não conta na isenção e tributa 15%), day trade e
-        FII 20%, ETF/BDR e opções 15%. Corretagem estimada pelas taxas de Ajustes →
-        Corretoras e taxas (sem vigência: vale para todo o histórico; compra entra no custo,
-        venda/opção/exercício/day trade deduzem no mês certo; operação sem corretora = taxa
-        zero com aviso). Emolumentos/outras taxas da nota fora. IRRF dedo-duro estimado
-        (0,005% venda comum e prêmios de opções do dia, 1% day trade inclusive de opções) —
-        confira com a nota. Cripto, exterior, renda fixa, ETF de renda fixa e fundos fora.
-        Empréstimo BTC e reembolso fora da base. Bonificação sem valor de ata informado entra
-        com custo zero. Compra/venda no mesmo dia em corretoras diferentes ainda são tratadas
-        como day trade, com aviso no mês. Atraso: multa/Selic pelo Sicalc da Receita.
+        FII 20%, ETF/BDR e opções 15%. Sem taxas; IRRF dedo-duro estimado (0,005% venda comum e
+        prêmios de opções do dia, 1% day trade inclusive de opções) — confira com a nota.
+        Cripto, exterior, renda fixa, ETF de renda fixa e fundos fora. Empréstimo BTC e reembolso fora da base.
+        Bonificação sem valor de ata informado entra com custo zero. Day trade supõe mesma corretora.
+        Atraso: multa/Selic pelo Sicalc da Receita.
       </p>
       <div className="divide-y divide-slate-100 dark:divide-slate-800">
         {paidError && <p className="text-xs text-rose-600 dark:text-rose-400 mb-2">{paidError}</p>}
@@ -191,21 +181,6 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], f
                   {lossTotal === 0 && m.sales.length === 0 && (
                     <p className="text-slate-400">Sem vendas tributáveis no mês.</p>
                   )}
-                  {m.brokerFees.length > 0 && (
-                    <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-slate-600 dark:text-slate-300">
-                      <span className="font-medium text-slate-800 dark:text-slate-100">
-                        Taxas estimadas do mês
-                      </span>
-                      {m.brokerFees.map((entry) => (
-                        <span key={entry.brokerId ?? 'sem-corretora'}>
-                          {entry.brokerName}: {formatCurrency(entry.amount)}
-                        </span>
-                      ))}
-                      {m.brokerFees.length > 1 && (
-                        <span>Total: {formatCurrency(m.totalFees)}</span>
-                      )}
-                    </div>
-                  )}
                   {m.warnings.map((warning) => (
                     <p key={warning} className="text-xs text-amber-700 dark:text-amber-300">
                       {warning}
@@ -220,7 +195,6 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], f
                           <span>{TAX_CATEGORY_LABEL[s.category]}</span>
                           <span>{s.quantity} × venda {formatCurrency(s.proceeds)}</span>
                           <span>custo {formatCurrency(s.cost)}</span>
-                          {s.fees > 0 && <span>taxas {formatCurrency(s.fees)}</span>}
                           <span className={s.result >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
                             {formatCurrency(s.result)}
                           </span>

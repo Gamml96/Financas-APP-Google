@@ -103,7 +103,6 @@ import {
   type DerivativeSide,
   type OptionType,
 } from './_lib/derivatives.js';
-import { isValidBrokerId, normalizeBrokerFees } from './_lib/brokerFees.js';
 import {
   SessionAuthError,
   getServerAdmin,
@@ -2017,8 +2016,6 @@ interface OperationDraft {
   derivativeExpiry?: string | null;
   derivativeUnderlying?: string | null;
   derivativeExerciseCode?: string | null;
-  /** Corretora da operação (id de Ajustes); null = sem corretora. */
-  brokerId?: string | null;
   /** Quando type === 'adjust', o valor manual do investimento é desativado */
   clearManualValue?: boolean;
 }
@@ -2303,59 +2300,6 @@ function parseSourceField(
   throw new ApiError(400, 'invalid-request', '"source" deve ser "b3" ou "manual".');
 }
 
-/**
- * Corretora da operação: id configurado em Ajustes
- * (`userSettings.brokerFees`), só compra/venda/opção. Ausente preserva
- * a gravada editando; null limpa (taxa estimada zero no DARF, com aviso).
- */
-function parseBrokerIdField(
-  body: Record<string, unknown>,
-  editing: OperationRecord | null,
-  type: InvestmentOperationType
-): string | null {
-  const relevant = type === 'buy' || type === 'sell' || type === 'derivative';
-  if (!hasOwnField(body, 'brokerId') || body.brokerId === undefined) {
-    return relevant ? editing?.brokerId ?? null : null;
-  }
-  if (body.brokerId === null || body.brokerId === '') return null;
-  if (!relevant) {
-    throw new ApiError(
-      400,
-      'invalid-request',
-      '"brokerId" só vale para compra, venda ou opção ("buy"/"sell"/"derivative").'
-    );
-  }
-  if (!isValidBrokerId(body.brokerId)) {
-    throw new ApiError(
-      400,
-      'invalid-request',
-      '"brokerId" deve ser o id de uma corretora configurada em Ajustes (ou null).'
-    );
-  }
-  return body.brokerId;
-}
-
-/** brokerId explícito precisa existir na configuração do usuário. */
-async function assertBrokerConfigured(
-  db: Firestore,
-  uid: string,
-  body: Record<string, unknown>,
-  brokerId: string | null | undefined
-): Promise<void> {
-  if (!brokerId || !hasOwnField(body, 'brokerId') || body.brokerId !== brokerId) return;
-  const snap = await db.collection('userSettings').doc(uid).get();
-  const brokers = normalizeBrokerFees(snap.exists ? snap.data()?.brokerFees : undefined);
-  if (!brokers.some((broker) => broker.id === brokerId)) {
-    throw new ApiError(
-      400,
-      'invalid-request',
-      brokers.length > 0
-        ? `"brokerId" "${brokerId}" não é uma corretora configurada. Configuradas: ${brokers.map((broker) => `${broker.id} (${broker.name})`).join(', ')}.`
-        : `"brokerId" "${brokerId}" não é uma corretora configurada. Cadastre as corretoras/taxas em Ajustes do app ou envie null.`
-    );
-  }
-}
-
 function parseAdjustModeField(raw: unknown): InvestmentAdjustMode {
   if (raw === undefined || raw === null) return 'reconcile';
   if (raw === 'reconcile' || raw === 'initial') return raw;
@@ -2575,11 +2519,6 @@ function hydrateOperation(id: string, data: DocumentData): OperationRecord {
       parseOptionCode(data.derivativeExerciseCode)
         ? String(data.derivativeExerciseCode).toUpperCase()
         : null,
-    brokerId:
-      isValidBrokerId(data.brokerId) &&
-      (type === 'buy' || type === 'sell' || type === 'derivative')
-        ? data.brokerId
-        : null,
     source:
       typeof data.source === 'string' && (OPERATION_SOURCES as readonly string[]).includes(data.source)
         ? (data.source as OperationSource)
@@ -2614,7 +2553,6 @@ function serializeOperation(op: OperationRecord) {
     derivativeExpiry: op.derivativeExpiry ?? null,
     derivativeUnderlying: op.derivativeUnderlying ?? null,
     derivativeExerciseCode: op.derivativeExerciseCode ?? null,
-    brokerId: op.brokerId ?? null,
     // Origem resolvida: operação antiga sem o campo é inferida
     // (reconstrução/importação B3 = 'b3', resto = 'manual').
     source: operationSource(op),
@@ -3066,16 +3004,6 @@ async function convertTesouroAmountToQuantity(
 }
 
 export async function parseOperationDraft(
-  asset: InvestmentRecord,
-  editing: OperationRecord | null,
-  body: Record<string, unknown>,
-  options: { defaultType?: InvestmentOperationType; operations?: OperationRecord[] } = {}
-): Promise<OperationDraft> {
-  const draft = await parseOperationDraftInner(asset, editing, body, options);
-  return { ...draft, brokerId: parseBrokerIdField(body, editing, draft.type) };
-}
-
-async function parseOperationDraftInner(
   asset: InvestmentRecord,
   editing: OperationRecord | null,
   body: Record<string, unknown>,
@@ -3862,7 +3790,6 @@ async function handleCreateInvestment(
       if (initialDraft.type !== 'buy') {
         throw new ApiError(400, 'invalid-request', 'A operação inicial deve ser do tipo "buy".');
       }
-      await assertBrokerConfigured(db, auth.uid, initialBody, initialDraft.brokerId);
     }
 
     // `now` é só estimativa para a resposta local; updatedAt gravado é
@@ -3909,7 +3836,6 @@ async function handleCreateInvestment(
       };
       if (initialDraft.quotaDate) opData.quotaDate = initialDraft.quotaDate;
       if (initialDraft.contractedRate != null) opData.contractedRate = initialDraft.contractedRate;
-      if (initialDraft.brokerId) opData.brokerId = initialDraft.brokerId;
       batch.set(opRef, opData);
       initialOpRecord = hydrateOperation(opRef.id, { ...opData, updatedAt: now });
     }
@@ -4167,7 +4093,6 @@ async function handleCreateInvestmentOperation(
       defaultType: 'buy',
       operations: existingOps,
     });
-    await assertBrokerConfigured(db, auth.uid, body, draft.brokerId);
     await assertSellAllowed(asset, existingOps, null, draft);
 
     const now = Timestamp.now();
@@ -4200,7 +4125,6 @@ async function handleCreateInvestmentOperation(
     if (draft.derivativeExerciseCode) {
       opData.derivativeExerciseCode = draft.derivativeExerciseCode;
     }
-    if (draft.brokerId) opData.brokerId = draft.brokerId;
     opData.source = parseSourceField(
       body,
       externalId.startsWith('recon2026-') ? 'b3' : 'manual'
@@ -4263,7 +4187,6 @@ export function buildOperationUpdates(draft: OperationDraft): DocumentData {
     derivativeUnderlying:
       draft.type === 'derivative' ? draft.derivativeUnderlying ?? null : null,
     derivativeExerciseCode: draft.derivativeExerciseCode ?? null,
-    brokerId: draft.brokerId ?? null,
     correctionValue: draft.correctionValue ?? null,
     correctionQuantity: draft.correctionQuantity ?? null,
     updatedAt: FieldValue.serverTimestamp(),
@@ -4293,7 +4216,6 @@ async function handleUpdateInvestmentOperation(
   const existingOps = await loadAssetOperations(db, auth.uid, id);
   const body = readBody(req);
   const draft = await parseOperationDraft(asset, editing, body, { operations: existingOps });
-  await assertBrokerConfigured(db, auth.uid, body, draft.brokerId);
   await assertSellAllowed(asset, existingOps, editing, draft);
 
   // Estimativa só para a resposta local; updatedAt gravado é do servidor.
