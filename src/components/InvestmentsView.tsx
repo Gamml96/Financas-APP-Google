@@ -42,7 +42,6 @@ import {
 import { cn } from '../utils/cn';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import {
-  INCOME_KIND_LABEL,
   INVESTMENT_TYPE_INFO,
   INVESTMENT_TYPE_ORDER,
   type Investment,
@@ -97,8 +96,6 @@ import {
   type TesouroBondRef,
 } from '../services/tesouro';
 import { buildOperationDocData, operationSaveErrorMessage } from '../services/operationSave';
-import { B3ImportModal } from './B3ImportModal';
-import type { B3Proposal } from '../services/b3Import';
 import PerformanceCard, {
   AssetSparkline,
   periodLabel,
@@ -329,7 +326,6 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   const [indicesError, setIndicesError] = useState<string | null>(null);
 
   const [showAssetModal, setShowAssetModal] = useState(false);
-  const [showB3Import, setShowB3Import] = useState(false);
   const [editingAsset, setEditingAsset] = useState<Investment | null>(null);
   const [detailAssetId, setDetailAssetId] = useState<string | null>(null);
   const [operationModal, setOperationModal] = useState<{
@@ -752,7 +748,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     }
   }, [detailAssetId, assets, loadingAssets]);
 
-  useBodyScrollLock(showAssetModal || showB3Import || Boolean(detailAsset) || Boolean(operationModal));
+  useBodyScrollLock(showAssetModal || Boolean(detailAsset) || Boolean(operationModal));
 
   const closeAssetModal = () => {
     setShowAssetModal(false);
@@ -885,14 +881,13 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         Number(editingOperation.quantity) > 0 &&
         Number(editingOperation.unitPrice) > 0
     );
-    const shouldConvertFund =
-      isFund && payload.type !== 'income' && (!editingOperation || editingQuotaFund);
+    const shouldConvertFund = isFund && (!editingOperation || editingQuotaFund);
 
     let conversion: FundConversion | null = null;
     let tesouroConversion: TesouroConversion | null = null;
     const tesouroRef =
       asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro) ? asset.tesouro : null;
-    if (tesouroRef && payload.type !== 'adjust' && payload.type !== 'income' && !(payload.quantity > 0)) {
+    if (tesouroRef && payload.type !== 'adjust' && !(payload.quantity > 0)) {
       tesouroConversion = await getTesouroConversion(tesouroRef, payload.date, payload.amount);
       if (payload.type === 'sell') {
         const baseOps = editingOperation
@@ -946,7 +941,6 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         quotaDate: nextQuotaDate,
         contractedRate: tesouroRef ? payload.contractedRate ?? null : null,
         adjustMode: payload.adjustMode,
-        incomeKind: payload.incomeKind ?? null,
         editing: Boolean(editingOperation),
       });
       if (editingOperation) {
@@ -988,12 +982,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       } else {
         setFeedback({
           type: 'success',
-          message:
-            payload.type === 'income'
-              ? 'Provento registrado com sucesso.'
-              : payload.type === 'buy'
-                ? `${info.buyLabel} registrada com sucesso.`
-                : `${info.sellLabel} registrada com sucesso.`,
+          message: payload.type === 'buy' ? `${info.buyLabel} registrada com sucesso.` : `${info.sellLabel} registrada com sucesso.`,
         });
       }
     } catch (error) {
@@ -1023,62 +1012,6 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       amount: input.amount,
     };
     return estimateFixedIncomeQuotas(asset, [...baseOperations, previewOperation], indices, toIsoDate(new Date()));
-  };
-
-  /** Grava propostas B3 aprovadas: cria ativo novo quando preciso, em lote. */
-  const handleApproveB3Proposals = async (proposals: B3Proposal[]) => {
-    const batch = writeBatch(db);
-    const createdByKey = new Map<string, string>();
-    for (const proposal of proposals) {
-      let assetId = proposal.assetId;
-      if (!assetId && proposal.newAsset) {
-        const key =
-          proposal.newAsset.ticker ||
-          `${proposal.newAsset.type}:${proposal.newAsset.name.toLowerCase()}`;
-        assetId = createdByKey.get(key);
-        if (!assetId) {
-          const assetRef = doc(collection(db, 'investments'));
-          assetId = assetRef.id;
-          createdByKey.set(key, assetId);
-          const assetData: Record<string, unknown> = {
-            userId,
-            name: proposal.newAsset.name,
-            type: proposal.newAsset.type,
-            createdAt: Timestamp.now(),
-          };
-          if (proposal.newAsset.ticker) assetData.ticker = proposal.newAsset.ticker;
-          if (proposal.newAsset.notes) assetData.notes = proposal.newAsset.notes;
-          batch.set(assetRef, assetData);
-        }
-      }
-      if (!assetId) continue;
-      const opRef = doc(collection(db, 'investmentOperations'));
-      const [y, m, d] = proposal.date.split('-').map(Number);
-      const opData: Record<string, unknown> = {
-        userId,
-        investmentId: assetId,
-        type: proposal.kind,
-        date: Timestamp.fromDate(new Date(y, m - 1, d, 12, 0, 0, 0)),
-        quantity: proposal.quantity,
-        unitPrice:
-          proposal.unitPrice > 0
-            ? proposal.unitPrice
-            : proposal.quantity > 0
-              ? Math.round((proposal.amount / proposal.quantity) * 1e8) / 1e8
-              : 0,
-        amount: proposal.amount,
-        createdAt: Timestamp.now(),
-      };
-      if (proposal.kind === 'income') opData.incomeKind = proposal.incomeKind ?? 'other';
-      batch.set(opRef, opData);
-    }
-    await batch.commit();
-    setFeedback({
-      type: 'success',
-      message: `Importação B3: ${proposals.length} ${
-        proposals.length === 1 ? 'item gravado' : 'itens gravados'
-      }.`,
-    });
   };
 
   const handleDeleteOperation = async (operation: InvestmentOperation) => {
@@ -1159,12 +1092,6 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
                   : 'Atualizar índices'}
             </button>
           )}
-          <button
-            onClick={() => setShowB3Import(true)}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-          >
-            Importar B3
-          </button>
           <button
             onClick={() => {
               setEditingAsset(null);
@@ -1448,15 +1375,6 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       )}
 
       <AnimatePresence>
-        {showB3Import && (
-          <B3ImportModal
-            assets={assets}
-            operations={operations}
-            formatCurrency={formatCurrency}
-            onClose={() => setShowB3Import(false)}
-            onApprove={handleApproveB3Proposals}
-          />
-        )}
         {detailAsset && detailMetrics && (
           <InvestmentDetailModal
             key={detailAsset.id}
@@ -1795,14 +1713,6 @@ function AssetCard({
                 : ''}
             </p>
           )}
-          {metrics.incomeYear > 0 && (
-            <p className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-              Proventos no ano: {formatCurrency(metrics.incomeYear)}
-              {metrics.yieldOnCostPct != null
-                ? ` · yield on cost ${formatPercent(metrics.yieldOnCostPct)}`
-                : ''}
-            </p>
-          )}
           {asset.type === 'fixed_income' && metrics.valueSource === 'invested' && (
             <p className="text-[10px] text-amber-600 dark:text-amber-400">
               {isTesouro ? 'Sem PU do Tesouro (valor investido)' : 'Sem estimativa automática'}
@@ -2107,23 +2017,6 @@ function InvestmentDetailModal({
             </div>
           )}
 
-          {metrics.incomeTotal > 0 && (
-            <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-emerald-50/60 dark:bg-emerald-900/10 border border-emerald-100 dark:border-emerald-800/40 text-sm">
-              <span className="text-slate-500 dark:text-slate-400">
-                Proventos recebidos no ano
-                {metrics.yieldOnCostPct != null
-                  ? ` · yield on cost ${formatPercent(metrics.yieldOnCostPct)}`
-                  : ''}
-                <span className="block text-xs">
-                  Total desde sempre: {formatCurrency(metrics.incomeTotal)}
-                </span>
-              </span>
-              <span className="font-bold text-emerald-600 dark:text-emerald-400">
-                {formatCurrency(metrics.incomeYear)}
-              </span>
-            </div>
-          )}
-
           {/* Cotação (renda variável) */}
           {info.usesQuotes && (
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-900/10 border border-indigo-100 dark:border-indigo-800/40 text-xs text-slate-600 dark:text-slate-300">
@@ -2399,14 +2292,6 @@ function InvestmentDetailModal({
             </button>
             <button
               type="button"
-              onClick={() => onNewOperation('income')}
-              className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition-colors"
-            >
-              <Plus className="w-4 h-4" />
-              Provento
-            </button>
-            <button
-              type="button"
               onClick={() => onNewOperation('adjust')}
               className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-sm font-semibold transition-colors"
             >
@@ -2455,7 +2340,6 @@ function InvestmentDetailModal({
                 {displayOperations.map((operation) => {
                   const isBuy = operation.type === 'buy';
                   const isAdjust = operation.type === 'adjust';
-                  const isIncome = operation.type === 'income';
                   return (
                     <div
                       key={operation.id}
@@ -2468,9 +2352,7 @@ function InvestmentDetailModal({
                               'text-[10px] font-bold px-2 py-0.5 rounded-full',
                               isAdjust
                                 ? 'bg-violet-50 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300'
-                                : isIncome
-                                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
-                                  : isBuy
+                                : isBuy
                                   ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
                                   : 'bg-rose-50 text-rose-700 dark:bg-rose-900/30 dark:text-rose-300'
                             )}
@@ -2479,20 +2361,16 @@ function InvestmentDetailModal({
                               ? operation.adjustMode === 'initial'
                                 ? 'Redefinir posição'
                                 : 'Corrigir quantidade'
-                              : isIncome
-                                ? INCOME_KIND_LABEL[operation.incomeKind ?? 'other']
-                                : isBuy
-                                  ? info.buyLabel
-                                  : info.sellLabel}
+                              : isBuy
+                                ? info.buyLabel
+                                : info.sellLabel}
                           </span>
                           <span className="text-xs text-slate-500 dark:text-slate-400">
                             {formatDateBR(operation.date)}
                           </span>
                         </div>
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                          {isIncome ? (
-                            'Provento recebido (retorno, não é aporte)'
-                          ) : isAdjust ? (
+                          {isAdjust ? (
                             <>
                               Valor informado: {formatCurrency(operation.amount)}
                               {operation.quantity > 0 &&
@@ -2541,14 +2419,12 @@ function InvestmentDetailModal({
                             'text-sm font-bold',
                             isAdjust
                               ? 'text-violet-600 dark:text-violet-400'
-                              : isIncome
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : isBuy
+                              : isBuy
                                 ? 'text-slate-900 dark:text-slate-100'
                                 : 'text-rose-600 dark:text-rose-400'
                           )}
                         >
-                          {isBuy || isIncome ? '+ ' : isAdjust ? '' : '- '}
+                          {isBuy ? '' : isAdjust ? '' : '- '}
                           {formatCurrency(operation.amount)}
                         </span>
                         <button
