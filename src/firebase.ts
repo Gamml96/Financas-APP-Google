@@ -7,39 +7,36 @@ import {
   onAuthStateChanged,
   User
 } from 'firebase/auth';
-import { 
-  getFirestore, 
-  collection, 
-  doc, 
-  setDoc, 
-  getDoc, 
+import {
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  getFirestore,
+  collection,
+  doc,
+  setDoc,
+  getDoc,
   getDocs,
-  query, 
-  where, 
-  onSnapshot, 
-  orderBy, 
-  addDoc, 
-  deleteDoc, 
-  updateDoc, 
+  query,
+  where,
+  onSnapshot,
+  orderBy,
+  addDoc,
+  deleteDoc,
+  updateDoc,
   writeBatch,
   Timestamp,
-  enableMultiTabIndexedDbPersistence
+  serverTimestamp,
+  terminate,
+  clearIndexedDbPersistence,
+  waitForPendingWrites
 } from 'firebase/firestore';
-import defaultFirebaseConfig from '../firebase-applet-config.json';
-
-// Preview pode apontar para um projeto Firebase separado (cota e dados
-// próprios) via variáveis VITE_FIREBASE_* definidas só no ambiente
-// Preview da Vercel. Sem elas, vale a config versionada (produção).
-const env = import.meta.env;
-const firebaseConfig = env.VITE_FIREBASE_PROJECT_ID ? {
-  apiKey: env.VITE_FIREBASE_API_KEY,
-  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN,
-  projectId: env.VITE_FIREBASE_PROJECT_ID,
-  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET,
-  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-  appId: env.VITE_FIREBASE_APP_ID,
-  firestoreDatabaseId: env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || '(default)',
-} : defaultFirebaseConfig;
+import {
+  clearInvestmentCache,
+  defaultInvestmentCacheStorage,
+  resumeInvestmentCachePersist
+} from './services/investmentCache';
+import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -49,18 +46,44 @@ const databaseId = firebaseConfig.firestoreDatabaseId && !firebaseConfig.firesto
   ? firebaseConfig.firestoreDatabaseId 
   : '(default)';
 
-export const db = getFirestore(app, databaseId);
-
-// Habilitar persistência offline
-if (typeof window !== 'undefined') {
-  enableMultiTabIndexedDbPersistence(db).catch((err) => {
-    if (err.code === 'failed-precondition') {
-      console.warn('A persistência falhou: Múltiplas abas abertas.');
-    } else if (err.code === 'unimplemented') {
-      console.warn('A persistência não é suportada por este navegador.');
-    }
-  });
+// Cache persistente em IndexedDB (API atual do firebase 12; substitui o
+// depreciado enableMultiTabIndexedDbPersistence). Ele dá offline e
+// resume barato em reconexão rápida — mas, pela regra de billing,
+// listener desconectado por mais de 30 minutos é cobrado como query
+// nova sobre todo o conjunto de resultados. A economia real entre
+// aberturas espaçadas vem da query de watermark dos investimentos
+// (updatedAt > cursor, ver src/services/investmentCache.ts), cujo
+// conjunto é só o que mudou. O gerenciador multi-aba sincroniza
+// queries e escritas entre abas abertas.
+//
+// Fallback seguro: fora do navegador ou se o IndexedDB estiver
+// indisponível (modo privado, navegador antigo, HMR com instância já
+// criada), cai para o Firestore sem persistência — o app funciona igual,
+// só volta a ler tudo do servidor a cada abertura.
+function createDb() {
+  if (typeof window === 'undefined') {
+    return getFirestore(app, databaseId);
+  }
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      databaseId
+    );
+  } catch (err) {
+    console.warn(
+      'Cache persistente do Firestore indisponível; seguindo sem persistência offline.',
+      err
+    );
+    return getFirestore(app, databaseId);
+  }
 }
+
+export const db = createDb();
 
 const googleProvider = new GoogleAuthProvider();
 // Sempre mostra o seletor de contas do Google (permite escolher "Usar outra conta"),
@@ -68,7 +91,46 @@ const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const signInWithGoogle = () => signInWithPopup(auth, googleProvider);
-export const logout = () => signOut(auth);
+
+/**
+ * Logout limpa os dados locais do usuário neste aparelho:
+ * 1. cache local de investimentos (localStorage) + flag que impede o
+ *    flush de desmontagem (desta ou de outra aba) de regravá-lo;
+ * 2. signOut;
+ * 3. IndexedDB do Firestore via terminate() + clearIndexedDbPersistence()
+ *    e reload da página (terminate torna o `db` inutilizável, então o
+ *    reload é obrigatório; logout já é um ponto terminal).
+ * Escritas offline ainda na fila: espera até 1,5s por elas antes de
+ * limpar; o que não confirmou nesse prazo é descartado com o cache —
+ * sair da conta em aparelho compartilhado não deixa dado para trás.
+ * Se outra aba estiver aberta, a limpeza do IndexedDB pode falhar
+ * (failed-precondition); o reload acontece mesmo assim e a cópia da
+ * outra aba só some quando ela também sair/fechar.
+ */
+export async function logout(): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  const storage = defaultInvestmentCacheStorage();
+  if (uid) clearInvestmentCache(storage, uid);
+  try {
+    await Promise.race([
+      waitForPendingWrites(db),
+      new Promise((resolve) => setTimeout(resolve, 1500))
+    ]);
+    await signOut(auth);
+  } catch (err) {
+    // Logout falhou: usuário continua logado, cache volta a persistir.
+    if (uid) resumeInvestmentCachePersist(storage, uid);
+    throw err;
+  }
+  if (typeof window === 'undefined') return;
+  try {
+    await terminate(db);
+    await clearIndexedDbPersistence(db);
+  } catch (err) {
+    console.warn('Não foi possível limpar o cache IndexedDB no logout.', err);
+  }
+  window.location.reload();
+}
 
 export { 
   collection, 
@@ -84,8 +146,9 @@ export {
   deleteDoc, 
   updateDoc, 
   writeBatch,
-  Timestamp, 
-  onAuthStateChanged 
+  Timestamp,
+  serverTimestamp,
+  onAuthStateChanged
 };
 export type { User };
 

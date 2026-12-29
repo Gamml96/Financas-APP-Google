@@ -138,7 +138,7 @@ service cloud.firestore {
         optStr(data, 'accountId') && optStr(data, 'color') &&
         optStr(data, 'icon') && optStr(data, 'notes') &&
         optBool(data, 'includeInTotal') && optNum(data, 'order') &&
-        optTs(data, 'createdAt') && optTs(data, 'updatedAt') &&
+        optTs(data, 'createdAt') && optTs(data, 'updatedAt') && optTs(data, 'deletedAt') &&
         optStr(data, 'assetClass') && optStr(data, 'segment') &&
         optStr(data, 'strategy') && optStr(data, 'fundType') &&
         optStr(data, 'managementType') &&
@@ -211,7 +211,7 @@ service cloud.firestore {
           : derivativeFieldsNull(data) && isValidExerciseFlag(data)) &&
         (!('source' in data) || data.source == null ||
           data.source in ['b3', 'manual']) &&
-        optTs(data, 'createdAt') && optTs(data, 'updatedAt') &&
+        optTs(data, 'createdAt') && optTs(data, 'updatedAt') && optTs(data, 'deletedAt') &&
         (!('quotaDate' in data) || data.quotaDate == null || (data.quotaDate is string && data.quotaDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
     }
 

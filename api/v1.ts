@@ -2742,6 +2742,16 @@ async function safeEvaluateInvestments(
   }
 }
 
+/**
+ * Exclusão de investimento/operação é tombstone (deletedAt + updatedAt),
+ * não delete físico: o app sincroniza por watermark (updatedAt > cursor)
+ * e só enxerga a exclusão se ela carimbar updatedAt. Para a API, documento
+ * com deletedAt não existe (404 / fora das listas), como antes.
+ */
+function isTombstoned(data: DocumentData): boolean {
+  return data.deletedAt !== undefined && data.deletedAt !== null;
+}
+
 async function loadUserPortfolio(
   db: Firestore,
   uid: string
@@ -2751,8 +2761,12 @@ async function loadUserPortfolio(
     db.collection('investmentOperations').where('userId', '==', uid).get(),
   ]);
   return {
-    assets: assetsSnap.docs.map((doc) => hydrateInvestment(doc.id, doc.data())),
-    operations: operationsSnap.docs.map((doc) => hydrateOperation(doc.id, doc.data())),
+    assets: assetsSnap.docs
+      .filter((doc) => !isTombstoned(doc.data()))
+      .map((doc) => hydrateInvestment(doc.id, doc.data())),
+    operations: operationsSnap.docs
+      .filter((doc) => !isTombstoned(doc.data()))
+      .map((doc) => hydrateOperation(doc.id, doc.data())),
   };
 }
 
@@ -2764,7 +2778,9 @@ async function loadOwnedInvestment(
   const snap = await db.collection('investments').doc(id).get();
   if (!snap.exists) throw new ApiError(404, 'not-found', 'Investimento não encontrado.');
   const data = snap.data() || {};
-  if (data.userId !== uid) throw new ApiError(404, 'not-found', 'Investimento não encontrado.');
+  if (data.userId !== uid || isTombstoned(data)) {
+    throw new ApiError(404, 'not-found', 'Investimento não encontrado.');
+  }
   return hydrateInvestment(snap.id, data);
 }
 
@@ -2778,7 +2794,9 @@ async function loadAssetOperations(
     .where('userId', '==', uid)
     .where('investmentId', '==', assetId)
     .get();
-  return snap.docs.map((doc) => hydrateOperation(doc.id, doc.data()));
+  return snap.docs
+    .filter((doc) => !isTombstoned(doc.data()))
+    .map((doc) => hydrateOperation(doc.id, doc.data()));
 }
 
 async function buildInvestmentDetail(
@@ -3698,10 +3716,10 @@ async function handleCreateInvestment(
         .collection('investments')
         .where('userId', '==', auth.uid)
         .where('externalId', '==', externalId)
-        .limit(1)
+        .limit(5)
         .get();
-      if (!dupSnap.empty) {
-        const dupDoc = dupSnap.docs[0];
+      const dupDoc = dupSnap.docs.find((doc) => !isTombstoned(doc.data()));
+      if (dupDoc) {
         const dupAsset = hydrateInvestment(dupDoc.id, dupDoc.data());
         const dupOps = await loadAssetOperations(db, auth.uid, dupDoc.id);
         const detail = await buildInvestmentDetail(dupAsset, dupOps);
@@ -3941,7 +3959,7 @@ async function handleDeleteInvestment(
   requireScope(auth, 'investments:delete');
   const ref = db.collection('investments').doc(id);
   const snap = await ref.get();
-  if (!snap.exists || (snap.data() || {}).userId !== auth.uid) {
+  if (!snap.exists || (snap.data() || {}).userId !== auth.uid || isTombstoned(snap.data() || {})) {
     throw new ApiError(404, 'not-found', 'Investimento não encontrado.');
   }
 
@@ -3950,13 +3968,16 @@ async function handleDeleteInvestment(
     .where('userId', '==', auth.uid)
     .where('investmentId', '==', id)
     .get();
-  const opRefs = opsSnap.docs.map((doc) => doc.ref);
+  const now = Timestamp.now();
+  const opRefs = opsSnap.docs.filter((doc) => !isTombstoned(doc.data())).map((doc) => doc.ref);
   for (let i = 0; i < opRefs.length; i += 400) {
     const batch = db.batch();
-    opRefs.slice(i, i + 400).forEach((opRef) => batch.delete(opRef));
+    opRefs
+      .slice(i, i + 400)
+      .forEach((opRef) => batch.update(opRef, { deletedAt: now, updatedAt: now }));
     await batch.commit();
   }
-  await ref.delete();
+  await ref.update({ deletedAt: now, updatedAt: now });
 
   ok(res, 200, { deleted: true, id, deletedOperations: opRefs.length });
 }
@@ -3990,7 +4011,7 @@ async function handleGetInvestmentOperation(
   const snap = await db.collection('investmentOperations').doc(operationId).get();
   if (!snap.exists) throw new ApiError(404, 'not-found', 'Operação não encontrada.');
   const data = snap.data() || {};
-  if (data.userId !== auth.uid || data.investmentId !== id) {
+  if (data.userId !== auth.uid || data.investmentId !== id || isTombstoned(data)) {
     throw new ApiError(404, 'not-found', 'Operação não encontrada.');
   }
   ok(res, 200, { operation: serializeOperation(hydrateOperation(snap.id, data)) });
@@ -4155,7 +4176,7 @@ async function handleUpdateInvestmentOperation(
   const opSnap = await opRef.get();
   if (!opSnap.exists) throw new ApiError(404, 'not-found', 'Operação não encontrada.');
   const rawOp = opSnap.data() || {};
-  if (rawOp.userId !== auth.uid || rawOp.investmentId !== id) {
+  if (rawOp.userId !== auth.uid || rawOp.investmentId !== id || isTombstoned(rawOp)) {
     throw new ApiError(404, 'not-found', 'Operação não encontrada.');
   }
   const editing = hydrateOperation(opSnap.id, rawOp);
@@ -4204,12 +4225,13 @@ async function handleDeleteInvestmentOperation(
   const opSnap = await opRef.get();
   if (!opSnap.exists) throw new ApiError(404, 'not-found', 'Operação não encontrada.');
   const rawOp = opSnap.data() || {};
-  if (rawOp.userId !== auth.uid || rawOp.investmentId !== id) {
+  if (rawOp.userId !== auth.uid || rawOp.investmentId !== id || isTombstoned(rawOp)) {
     throw new ApiError(404, 'not-found', 'Operação não encontrada.');
   }
 
   const existingOps = await loadAssetOperations(db, auth.uid, id);
-  await opRef.delete();
+  const now = Timestamp.now();
+  await opRef.update({ deletedAt: now, updatedAt: now });
   const remainingOps = existingOps.filter((op) => op.id !== operationId);
   const detail = await buildInvestmentDetail(asset, remainingOps);
   ok(res, 200, {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Plus,
@@ -32,12 +32,13 @@ import {
   addDoc,
   doc,
   updateDoc,
-  deleteDoc,
   writeBatch,
   onSnapshot,
   query,
   where,
+  orderBy,
   Timestamp,
+  serverTimestamp,
   db,
 } from '../firebase';
 import { cn } from '../utils/cn';
@@ -107,6 +108,24 @@ import {
   type TesouroBondRef,
 } from '../services/tesouro';
 import { buildOperationDocData, operationSaveErrorMessage } from '../services/operationSave';
+import {
+  advanceWatermark,
+  applyInvestmentDocChanges,
+  classifyInvestmentSyncError,
+  defaultInvestmentCacheStorage,
+  initialInvestmentSyncState,
+  investmentSyncErrorMessage,
+  loadInvestmentCache,
+  planInvestmentSync,
+  reconcileInvestmentSnapshot,
+  resumeInvestmentCachePersist,
+  saveInvestmentCacheCollection,
+  transitionInvestmentSync,
+  watermarksEqual,
+  type InvestmentCacheCollection,
+  type InvestmentSyncState,
+  type InvestmentWatermark,
+} from '../services/investmentCache';
 import { findExistingAsset } from '../services/assetIdentity';
 import { B3ImportModal } from './B3ImportModal';
 import {
@@ -325,11 +344,27 @@ function pnlToneClass(value: number): string {
 }
 
 export default function InvestmentsView({ userId, formatCurrency }: InvestmentsViewProps) {
-  const [assets, setAssets] = useState<Investment[]>([]);
-  const [operations, setOperations] = useState<InvestmentOperation[]>([]);
-  const [loadingAssets, setLoadingAssets] = useState(true);
-  const [loadingOperations, setLoadingOperations] = useState(true);
+  // Hidratação instantânea do cache local deste usuário: a carteira
+  // aparece de imediato (e continua visível se o listener falhar, ex.:
+  // cota de leituras estourada) enquanto o Firestore sincroniza por trás.
+  const [cacheStorage] = useState(defaultInvestmentCacheStorage);
+  const [initialCache] = useState(() => loadInvestmentCache(cacheStorage, userId));
+  const [assets, setAssets] = useState<Investment[]>(initialCache.assets);
+  const [operations, setOperations] = useState<InvestmentOperation[]>(initialCache.operations);
+  const [loadingAssets, setLoadingAssets] = useState(initialCache.assetsSavedAt === null);
+  const [loadingOperations, setLoadingOperations] = useState(
+    initialCache.operationsSavedAt === null
+  );
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
+  const [indexNotice, setIndexNotice] = useState<string | null>(null);
+  const [syncStates, setSyncStates] = useState<Record<InvestmentCacheCollection, InvestmentSyncState>>(
+    () => ({
+      assets: initialInvestmentSyncState('full', initialCache.assetsSavedAt),
+      operations: initialInvestmentSyncState('full', initialCache.operationsSavedAt),
+    })
+  );
+  const [forceFullNonce, setForceFullNonce] = useState(0);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
 
   const [quotes, setQuotes] = useState<Record<string, Quote>>({});
@@ -377,53 +412,424 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     }
   }, [viewMode]);
 
-  // Carrega investimentos e operações do usuário
+  // Carrega investimentos e operações do usuário com leitura
+  // incremental real (ver src/services/investmentCache.ts):
+  //
+  // - Com cursor salvo e reconciliação em dia, o listener ouve só
+  //   `updatedAt > cursor` (índice composto userId+updatedAt): reabrir
+  //   cobra os documentos alterados, mesmo com a desconexão >30 min
+  //   que faria a query inteira ser cobrada de novo.
+  // - Sem cache/cursor (primeira vez ou legado), reconciliação vencida
+  //   (7 dias) ou "Sincronizar tudo": listener completo reconcilia o
+  //   conjunto autoritativo e, confirmado pelo servidor, troca para o
+  //   listener de watermark na mesma sessão.
+  // - Deleções são tombstone (deletedAt + updatedAt), então entram pelo
+  //   watermark; a reconciliação completa cobre cliente antigo que
+  //   apaga de verdade ou grava sem updatedAt.
+  // - includeMetadataChanges: a virada fromCache->servidor e a
+  //   confirmação de escrita pendente chegam como snapshot
+  //   metadata-only; ela confirma a sincronização (savedAt avança),
+  //   mas só persiste se itens/cursor/reconciliação mudaram de fato.
+  // - savedAt por coleção só avança com snapshot do servidor sem
+  //   escrita pendente; snapshot de cache nunca avança nem persiste.
+  // - Se o listener falhar (ex.: cota estourada), os dados em cache
+  //   continuam na tela com aviso, em vez de a carteira esvaziar.
+  const assetsRef = useRef<Investment[]>(initialCache.assets);
+  const operationsRef = useRef<InvestmentOperation[]>(initialCache.operations);
+  const loadedUserRef = useRef<string>(userId);
+  const persistTimersRef = useRef<
+    Partial<Record<InvestmentCacheCollection, ReturnType<typeof setTimeout>>>
+  >({});
+  const pendingPersistRef = useRef<
+    Partial<
+      Record<
+        InvestmentCacheCollection,
+        {
+          items: (Investment | InvestmentOperation)[];
+          cursor: InvestmentWatermark | null;
+          lastFullSyncAt: number | null;
+          savedAt: number;
+        }
+      >
+    >
+  >({});
+
   useEffect(() => {
-    setLoadingAssets(true);
-    setLoadingOperations(true);
+    // Montada já logada: desfaz a flag de limpeza do logout anterior.
+    resumeInvestmentCachePersist(cacheStorage, userId);
+    const forceFull = forceFullNonce > 0;
+    let metas = {
+      assets: initialCache.assetsMeta,
+      operations: initialCache.operationsMeta,
+    };
+    if (loadedUserRef.current !== userId) {
+      // Troca de usuário sem remontar (a key={user.uid} no App já
+      // remonta; isto é cinto e suspensório): hidrata do novo dono.
+      loadedUserRef.current = userId;
+      const cached = loadInvestmentCache(cacheStorage, userId);
+      metas = { assets: cached.assetsMeta, operations: cached.operationsMeta };
+      assetsRef.current = cached.assets;
+      operationsRef.current = cached.operations;
+      setAssets(cached.assets);
+      setOperations(cached.operations);
+    }
+    setLoadingAssets(!metas.assets.hasCache && assetsRef.current.length === 0);
+    setLoadingOperations(!metas.operations.hasCache && operationsRef.current.length === 0);
     setLoadError(null);
+    setCacheNotice(null);
 
-    const investmentsQuery = query(collection(db, 'investments'), where('userId', '==', userId));
-    const unsubscribeAssets = onSnapshot(
-      investmentsQuery,
-      (snapshot) => {
-        const list = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...docSnap.data(),
-        })) as Investment[];
-        setAssets(list);
-        setLoadingAssets(false);
+    interface CollectionRuntime {
+      mode: 'full' | 'watermark';
+      cursor: InvestmentWatermark | null;
+      lastFullSyncAt: number | null;
+      hasCache: boolean;
+      indexFallback: boolean;
+      fullReconciled: boolean;
+      fullSyncRecorded: boolean;
+      generation: number;
+      unsubscribe: (() => void) | null;
+      sync: InvestmentSyncState;
+    }
+    const runtimes: Record<InvestmentCacheCollection, CollectionRuntime> = {
+      assets: {
+        mode: 'full',
+        cursor: metas.assets.cursor,
+        lastFullSyncAt: metas.assets.lastFullSyncAt,
+        hasCache: metas.assets.hasCache,
+        indexFallback: false,
+        fullReconciled: false,
+        fullSyncRecorded: false,
+        generation: 0,
+        unsubscribe: null,
+        sync: initialInvestmentSyncState('full', metas.assets.savedAt),
       },
-      (error) => {
-        console.error('[investments] erro ao carregar investimentos:', error);
-        setLoadError('Não foi possível carregar seus investimentos agora. Tente novamente em instantes.');
-        setLoadingAssets(false);
+      operations: {
+        mode: 'full',
+        cursor: metas.operations.cursor,
+        lastFullSyncAt: metas.operations.lastFullSyncAt,
+        hasCache: metas.operations.hasCache,
+        indexFallback: false,
+        fullReconciled: false,
+        fullSyncRecorded: false,
+        generation: 0,
+        unsubscribe: null,
+        sync: initialInvestmentSyncState('full', metas.operations.savedAt),
+      },
+    };
+    const publishSync = () => {
+      setSyncStates({ assets: runtimes.assets.sync, operations: runtimes.operations.sync });
+      if (
+        runtimes.assets.sync.status === 'synced' &&
+        runtimes.operations.sync.status === 'synced'
+      ) {
+        setLoadError(null);
+        setCacheNotice(null);
       }
+    };
+    publishSync();
+
+    const flushPersist = (collectionName: InvestmentCacheCollection) => {
+      const timer = persistTimersRef.current[collectionName];
+      if (timer) clearTimeout(timer);
+      delete persistTimersRef.current[collectionName];
+      const pending = pendingPersistRef.current[collectionName];
+      delete pendingPersistRef.current[collectionName];
+      if (!pending) return;
+      // A flag de logout dentro de saveInvestmentCacheCollection vence
+      // este flush na desmontagem (inclusive de outra aba).
+      saveInvestmentCacheCollection(
+        cacheStorage,
+        userId,
+        collectionName,
+        pending.items,
+        { cursor: pending.cursor, lastFullSyncAt: pending.lastFullSyncAt },
+        pending.savedAt
+      );
+    };
+    const flushAllPersist = () => {
+      flushPersist('assets');
+      flushPersist('operations');
+    };
+    // Fechar/esconder a aba não pode perder o debounce de 400 ms.
+    const onPageHide = () => flushAllPersist();
+    window.addEventListener('pagehide', onPageHide);
+
+    const schedulePersist = (
+      collectionName: InvestmentCacheCollection,
+      items: (Investment | InvestmentOperation)[],
+      savedAt: number
+    ) => {
+      const runtime = runtimes[collectionName];
+      pendingPersistRef.current[collectionName] = {
+        items,
+        cursor: runtime.cursor,
+        lastFullSyncAt: runtime.lastFullSyncAt,
+        savedAt,
+      };
+      const timer = persistTimersRef.current[collectionName];
+      if (timer) clearTimeout(timer);
+      // Debounce: importação B3 gera rajada de snapshots; gravar o JSON
+      // inteiro a cada um travaria a tela sem benefício.
+      persistTimersRef.current[collectionName] = setTimeout(
+        () => flushPersist(collectionName),
+        400
+      );
+    };
+
+    type SnapshotLike = {
+      metadata: { fromCache: boolean; hasPendingWrites: boolean };
+      docs: {
+        id: string;
+        metadata: { hasPendingWrites: boolean };
+        data: (options?: { serverTimestamps?: 'estimate' }) => Record<string, unknown>;
+      }[];
+      docChanges: () => {
+        type: 'added' | 'modified' | 'removed';
+        doc: {
+          id: string;
+          data: (options?: { serverTimestamps?: 'estimate' }) => Record<string, unknown>;
+        };
+      }[];
+    };
+
+    const startListener = (
+      collectionName: InvestmentCacheCollection,
+      firestoreCollection: string,
+      mode: 'full' | 'watermark',
+      getCurrent: () => (Investment | InvestmentOperation)[],
+      apply: (next: never[]) => void,
+      setLoading: (value: boolean) => void
+    ) => {
+      const runtime = runtimes[collectionName];
+      runtime.mode = mode;
+      runtime.fullReconciled = false;
+      runtime.fullSyncRecorded = false;
+      const generation = ++runtime.generation;
+      const baseQuery =
+        mode === 'watermark' && runtime.cursor
+          ? query(
+              collection(db, firestoreCollection),
+              where('userId', '==', userId),
+              where(
+                'updatedAt',
+                '>',
+                new Timestamp(runtime.cursor.seconds, runtime.cursor.nanoseconds)
+              ),
+              orderBy('updatedAt')
+            )
+          : query(collection(db, firestoreCollection), where('userId', '==', userId));
+
+      const handleSnapshot = (snapshot: SnapshotLike) => {
+        if (generation !== runtime.generation) return;
+        const current = getCurrent();
+        const fromServer = !snapshot.metadata.fromCache;
+        const hasPendingWrites = snapshot.metadata.hasPendingWrites;
+        // docChanges() sem includeMetadataChanges: snapshot
+        // metadata-only vem com zero mudanças.
+        const changes = snapshot.docChanges().map((change) => ({
+          type: change.type,
+          id: change.doc.id,
+          data:
+            change.type === 'removed'
+              ? undefined
+              : change.doc.data({ serverTimestamps: 'estimate' }),
+        }));
+        let next: (Investment | InvestmentOperation)[];
+        let docsData: { id: string; data: Record<string, unknown>; pending: boolean }[] | null =
+          null;
+        if (runtime.mode === 'full' && fromServer && !runtime.fullReconciled) {
+          // Conjunto autoritativo: remove apagado de verdade/tombstone
+          // que o docChanges() inicial (só 'added') não mostraria.
+          docsData = snapshot.docs.map((docSnap) => ({
+            id: docSnap.id,
+            data: docSnap.data({ serverTimestamps: 'estimate' }),
+            pending: docSnap.metadata.hasPendingWrites,
+          }));
+          next = reconcileInvestmentSnapshot(current, docsData);
+          runtime.fullReconciled = true;
+        } else {
+          next = applyInvestmentDocChanges(current, changes);
+        }
+        if (next !== current) apply(next as never[]);
+        setLoading(false);
+
+        if (!fromServer) {
+          // Snapshot só do IndexedDB: mostra, mas não confirma nada —
+          // savedAt/cursor não avançam e nada é persistido.
+          runtime.sync = transitionInvestmentSync(runtime.sync, { type: 'cache-snapshot' });
+          publishSync();
+          return;
+        }
+
+        const confirmedAt = Date.now();
+        // Cursor avança só de documentos confirmados pelo servidor
+        // (pendente local tem updatedAt estimado, não conta).
+        if (!docsData) {
+          docsData = snapshot.docs.map((docSnap) => ({
+            id: docSnap.id,
+            data: docSnap.data({ serverTimestamps: 'estimate' }),
+            pending: docSnap.metadata.hasPendingWrites,
+          }));
+        }
+        const nextCursor = advanceWatermark(
+          runtime.cursor,
+          docsData.filter((doc) => !doc.pending).map((doc) => doc.data.updatedAt)
+        );
+        const cursorChanged = !watermarksEqual(nextCursor, runtime.cursor);
+        runtime.cursor = nextCursor;
+        let fullSyncChanged = false;
+        if (
+          runtime.mode === 'full' &&
+          runtime.fullReconciled &&
+          !runtime.fullSyncRecorded &&
+          !hasPendingWrites
+        ) {
+          // Primeira confirmação da reconciliação completa neste
+          // listener: registra quando foi (mesmo se nada mudou, é o
+          // que evita repetir a sync completa na próxima abertura).
+          runtime.fullSyncRecorded = true;
+          runtime.lastFullSyncAt = confirmedAt;
+          fullSyncChanged = true;
+        }
+
+        if (hasPendingWrites) {
+          // Escrita local ainda não confirmada: segue "sincronizando"
+          // e não persiste estado com timestamp estimado. A confirmação
+          // chega via includeMetadataChanges.
+          if (runtime.sync.status === 'synced') {
+            runtime.sync = transitionInvestmentSync(runtime.sync, {
+              type: 'start',
+              mode: runtime.mode,
+            });
+            publishSync();
+          }
+          return;
+        }
+
+        runtime.sync = transitionInvestmentSync(runtime.sync, {
+          type: 'server-confirmed',
+          savedAt: confirmedAt,
+        });
+        runtime.hasCache = true;
+        publishSync();
+
+        // Persiste só com mudança real (itens, cursor ou
+        // reconciliação). Snapshot metadata-only/sem mudança não grava
+        // — savedAt em memória avançou, o do disco fica conservador.
+        if (next !== current || cursorChanged || fullSyncChanged) {
+          schedulePersist(collectionName, next, confirmedAt);
+        }
+
+        // Sync completa confirmada: troca para o listener de watermark
+        // na mesma sessão (sem cursor — nenhum doc com updatedAt — ou
+        // sem índice, fica no completo).
+        if (runtime.mode === 'full' && runtime.cursor && !runtime.indexFallback) {
+          runtime.sync = { ...runtime.sync, mode: 'watermark' };
+          const oldUnsubscribe = runtime.unsubscribe;
+          startListener(collectionName, firestoreCollection, 'watermark', getCurrent, apply, setLoading);
+          oldUnsubscribe?.();
+        }
+      };
+
+      const handleError = (error: unknown) => {
+        if (generation !== runtime.generation) return;
+        console.error('[investments] erro ao sincronizar investimentos:', error);
+        if (
+          runtime.mode === 'watermark' &&
+          !runtime.indexFallback &&
+          classifyInvestmentSyncError(error) === 'index'
+        ) {
+          // Índice composto ainda não publicado: cai para a sync
+          // completa nesta sessão em vez de quebrar a tela. Publicar
+          // firestore.indexes.json resolve (ver docs/firestore-cache.md).
+          runtime.indexFallback = true;
+          setIndexNotice(
+            'Índice de sincronização incremental ainda não publicado no Firestore: usando sincronização completa temporária. Publique firestore.indexes.json para voltar à leitura só dos alterados.'
+          );
+          runtime.sync = transitionInvestmentSync(runtime.sync, {
+            type: 'start',
+            mode: 'full',
+          });
+          publishSync();
+          const oldUnsubscribe = runtime.unsubscribe;
+          startListener(collectionName, firestoreCollection, 'full', getCurrent, apply, setLoading);
+          oldUnsubscribe?.();
+          return;
+        }
+        runtime.sync = transitionInvestmentSync(runtime.sync, { type: 'error', error });
+        publishSync();
+        setLoading(false);
+        const hasCachedData =
+          runtimes.assets.hasCache ||
+          runtimes.operations.hasCache ||
+          assetsRef.current.length > 0 ||
+          operationsRef.current.length > 0;
+        const savedAts = [runtimes.assets.sync.savedAt, runtimes.operations.sync.savedAt].filter(
+          (value): value is number => value !== null
+        );
+        const message = investmentSyncErrorMessage(error, {
+          hasCachedData,
+          cachedAt: savedAts.length ? Math.min(...savedAts) : null,
+        });
+        // Com cache, a carteira segue na tela: aviso, não erro bloqueante.
+        if (hasCachedData) setCacheNotice(message);
+        else setLoadError(message);
+      };
+
+      runtime.unsubscribe = onSnapshot(
+        baseQuery,
+        { includeMetadataChanges: true },
+        (snapshot) => handleSnapshot(snapshot as unknown as SnapshotLike),
+        handleError
+      );
+    };
+
+    const assetsPlan = planInvestmentSync(metas.assets, { forceFull });
+    const operationsPlan = planInvestmentSync(metas.operations, { forceFull });
+    runtimes.assets.sync = transitionInvestmentSync(runtimes.assets.sync, {
+      type: 'start',
+      mode: assetsPlan.mode,
+    });
+    runtimes.operations.sync = transitionInvestmentSync(runtimes.operations.sync, {
+      type: 'start',
+      mode: operationsPlan.mode,
+    });
+    publishSync();
+
+    startListener(
+      'assets',
+      'investments',
+      assetsPlan.mode,
+      () => assetsRef.current,
+      (next: Investment[]) => {
+        assetsRef.current = next;
+        setAssets(next);
+      },
+      setLoadingAssets
     );
-
-    const operationsQuery = query(collection(db, 'investmentOperations'), where('userId', '==', userId));
-    const unsubscribeOperations = onSnapshot(
-      operationsQuery,
-      (snapshot) => {
-        const list = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...docSnap.data(),
-        })) as InvestmentOperation[];
-        setOperations(list);
-        setLoadingOperations(false);
+    startListener(
+      'operations',
+      'investmentOperations',
+      operationsPlan.mode,
+      () => operationsRef.current,
+      (next: InvestmentOperation[]) => {
+        operationsRef.current = next;
+        setOperations(next);
       },
-      (error) => {
-        console.error('[investments] erro ao carregar operações:', error);
-        setLoadError('Não foi possível carregar as operações dos seus investimentos agora.');
-        setLoadingOperations(false);
-      }
+      setLoadingOperations
     );
 
     return () => {
-      unsubscribeAssets();
-      unsubscribeOperations();
+      window.removeEventListener('pagehide', onPageHide);
+      runtimes.assets.generation++;
+      runtimes.operations.generation++;
+      runtimes.assets.unsubscribe?.();
+      runtimes.operations.unsubscribe?.();
+      flushAllPersist();
     };
-  }, [userId]);
+    // initialCache só vale na montagem (key={user.uid} remonta por usuário)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId, cacheStorage, forceFullNonce]);
 
   useEffect(() => {
     if (!feedback) return;
@@ -876,7 +1282,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           fundSubclass: fundSubclassValue,
           fixedIncome: fixedIncomeConfig,
           tesouro: tesouroRef,
-          updatedAt: Timestamp.now(),
+          updatedAt: serverTimestamp(),
         });
         setFeedback({ type: 'success', message: 'Investimento atualizado.' });
       } else if (existingAsset) {
@@ -902,6 +1308,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
               : {}),
             source: 'manual',
             createdAt: Timestamp.now(),
+            updatedAt: serverTimestamp(),
           });
           setFeedback({
             type: 'success',
@@ -923,6 +1330,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           name: payload.name,
           type: payload.type,
           createdAt: Timestamp.now(),
+          updatedAt: serverTimestamp(),
         };
         if (payload.ticker) assetData.ticker = payload.ticker;
         if (payload.manualValue !== undefined) {
@@ -952,6 +1360,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
               : {}),
             source: 'manual',
             createdAt: Timestamp.now(),
+            updatedAt: serverTimestamp(),
           });
         }
         await batch.commit();
@@ -1068,7 +1477,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         await updateDoc(doc(db, 'investmentOperations', editingOperation.id), {
           ...docData,
           date: Timestamp.fromDate(payload.date),
-          updatedAt: Timestamp.now(),
+          updatedAt: serverTimestamp(),
         });
       } else {
         await addDoc(collection(db, 'investmentOperations'), {
@@ -1077,6 +1486,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           ...docData,
           date: Timestamp.fromDate(payload.date),
           createdAt: Timestamp.now(),
+          updatedAt: serverTimestamp(),
         });
       }
 
@@ -1142,12 +1552,36 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     return estimateFixedIncomeQuotas(asset, [...baseOperations, previewOperation], indices, toIsoDate(new Date()));
   };
 
+  const bothCollectionsSynced =
+    syncStates.assets.status === 'synced' && syncStates.operations.status === 'synced';
+  const isSyncing =
+    syncStates.assets.status === 'syncing' || syncStates.operations.status === 'syncing';
+
+  /**
+   * Escrita destrutiva/importação com a tela ainda no cache local pode
+   * apagar/duplicar com base em dado velho (ex.: excluir ativo que já
+   * ganhou operações em outro aparelho, importar B3 duplicando o que
+   * já entrou). Só prossegue após a confirmação do servidor nas duas
+   * coleções ou com confirmação explícita do usuário.
+   */
+  const confirmIfNotSynced = (action: string): boolean => {
+    if (bothCollectionsSynced) return true;
+    return window.confirm(
+      `Seus investimentos ainda não sincronizaram com o servidor nesta abertura — a tela pode estar mostrando a cópia salva neste aparelho. ${action} com base em dados possivelmente desatualizados pode apagar ou duplicar itens. Continuar mesmo assim?`
+    );
+  };
+
   /** Grava propostas B3 aprovadas: cria ativo novo quando preciso, em lote. */
   const handleApproveB3Proposals = async (
     proposals: B3Proposal[],
     onProgress?: (written: number, total: number) => void,
     initialPositions?: Record<string, B3InitialPosition>
   ) => {
+    if (!confirmIfNotSynced('Importar o extrato da B3')) {
+      throw new Error(
+        'Importação cancelada: aguarde a sincronização com o servidor e aprove de novo.'
+      );
+    }
     // Monta todas as escritas e fatia em lotes abaixo do limite de 500
     // do writeBatch. Ids determinísticos: repetir após erro parcial
     // regrava os mesmos documentos, sem duplicar operação nem ativo.
@@ -1170,6 +1604,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
             name: proposal.newAsset.name,
             type: proposal.newAsset.type,
             createdAt: Timestamp.now(),
+            updatedAt: serverTimestamp(),
           };
           if (proposal.newAsset.ticker) assetData.ticker = proposal.newAsset.ticker;
           if (proposal.newAsset.notes) assetData.notes = proposal.newAsset.notes;
@@ -1188,6 +1623,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         amount: proposal.amount,
         source: 'b3',
         createdAt: Timestamp.now(),
+        updatedAt: serverTimestamp(),
       };
       if (proposal.kind === 'income') opData.incomeKind = proposal.incomeKind ?? 'other';
       if (proposal.kind === 'derivative') {
@@ -1241,6 +1677,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
             amount: initial.cost || 0,
             source: 'b3',
             createdAt: Timestamp.now(),
+            updatedAt: serverTimestamp(),
           },
         });
       }
@@ -1271,9 +1708,15 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   };
 
   const handleDeleteOperation = async (operation: InvestmentOperation) => {
+    if (!confirmIfNotSynced('Excluir esta operação')) return;
     if (!window.confirm('Excluir esta operação? O preço médio e a posição serão recalculados.')) return;
     try {
-      await deleteDoc(doc(db, 'investmentOperations', operation.id));
+      // Tombstone, não deleteDoc: a exclusão precisa entrar pela query
+      // de watermark (updatedAt > cursor) nos outros aparelhos.
+      await updateDoc(doc(db, 'investmentOperations', operation.id), {
+        deletedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
       setFeedback({ type: 'success', message: 'Operação excluída.' });
     } catch (error) {
       console.error('[investments] erro ao excluir operação:', error);
@@ -1282,17 +1725,25 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   };
 
   const handleDeleteAsset = async (asset: Investment) => {
+    if (!confirmIfNotSynced('Excluir este investimento')) return;
     if (!window.confirm(`Excluir "${assetDisplayLabel(asset)}" e todo o histórico de operações?`)) return;
     try {
+      // Tombstone no ativo e nas operações (ver handleDeleteOperation).
       const assetOperations = operationsByAsset.get(asset.id) || [];
       for (let i = 0; i < assetOperations.length; i += 400) {
         const batch = writeBatch(db);
         assetOperations.slice(i, i + 400).forEach((operation) => {
-          batch.delete(doc(db, 'investmentOperations', operation.id));
+          batch.update(doc(db, 'investmentOperations', operation.id), {
+            deletedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
         });
         await batch.commit();
       }
-      await deleteDoc(doc(db, 'investments', asset.id));
+      await updateDoc(doc(db, 'investments', asset.id), {
+        deletedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
       setDetailAssetId(null);
       setFeedback({ type: 'success', message: 'Investimento excluído.' });
     } catch (error) {
@@ -1306,7 +1757,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       await updateDoc(doc(db, 'investments', asset.id), {
         manualValue: value,
         manualValueAt: value === null ? null : Timestamp.now(),
-        updatedAt: Timestamp.now(),
+        updatedAt: serverTimestamp(),
       });
       setFeedback({
         type: 'success',
@@ -1332,6 +1783,17 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           <p className="text-slate-500 dark:text-slate-400 mt-0.5">
             Acompanhe sua carteira, preço médio e rentabilidade.
           </p>
+          {isSyncing ? (
+            <p className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mt-1">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Sincronizando com o servidor…
+            </p>
+          ) : bothCollectionsSynced ? (
+            <p className="flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400 mt-1">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              Sincronizado
+            </p>
+          ) : null}
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           {hasAutoUpdates && (
@@ -1348,6 +1810,14 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
                   : 'Atualizar índices'}
             </button>
           )}
+          <button
+            onClick={() => setForceFullNonce((nonce) => nonce + 1)}
+            disabled={isSyncing}
+            title="Reconciliação completa com o servidor (lê a carteira inteira; use se algo parecer faltando)"
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors disabled:opacity-60"
+          >
+            Sincronizar tudo
+          </button>
           <button
             onClick={() => setShowB3Import(true)}
             className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
@@ -1372,6 +1842,18 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         <div className="flex items-start gap-2 p-4 rounded-2xl bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800/50 text-rose-700 dark:text-rose-300 text-sm">
           <AlertCircle className="w-5 h-5 mt-0.5 shrink-0" />
           <span>{loadError}</span>
+        </div>
+      )}
+      {indexNotice && (
+        <div className="flex items-start gap-2 p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 text-amber-700 dark:text-amber-300 text-sm">
+          <AlertTriangle className="w-5 h-5 mt-0.5 shrink-0" />
+          <span>{indexNotice}</span>
+        </div>
+      )}
+      {cacheNotice && (
+        <div className="flex items-start gap-2 p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 text-amber-700 dark:text-amber-300 text-sm">
+          <AlertTriangle className="w-5 h-5 mt-0.5 shrink-0" />
+          <span>{cacheNotice}</span>
         </div>
       )}
       {feedback && (

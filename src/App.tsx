@@ -2540,6 +2540,7 @@ function AppContent() {
     ) : activeView === 'investments' ? (
       <Suspense fallback={<LazyFallback />}>
         <InvestmentsView
+          key={user.uid}
           userId={user.uid}
           formatCurrency={formatCurrency}
           isPrivateMode={isPrivateMode}

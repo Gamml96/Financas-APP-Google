@@ -120,6 +120,8 @@ export interface Investment {
   notes?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
+  /** Tombstone de exclusão (sincronização por watermark); fora da tela/cache */
+  deletedAt?: unknown;
 }
 
 export interface InvestmentOperation {
@@ -166,6 +168,10 @@ export interface InvestmentOperation {
   source?: OperationSource | null;
   externalId?: string | null;
   createdAt?: unknown;
+  /** Última escrita da operação (toda criação/edição grava; legado pode não ter) */
+  updatedAt?: unknown;
+  /** Tombstone de exclusão (sincronização por watermark); fora da tela/cache */
+  deletedAt?: unknown;
 }
 
 export const INVESTMENT_TYPE_ORDER: InvestmentType[] = ['stock', 'fii', 'etf', 'fund', 'fixed_income'];
@@ -244,9 +250,14 @@ export function toDate(value: unknown): Date {
   if (!value) return new Date(0);
   if (value instanceof Date) return value;
   if (typeof value === 'object') {
-    const ts = value as { toDate?: unknown; seconds?: unknown };
+    const ts = value as { toDate?: unknown; seconds?: unknown; nanoseconds?: unknown };
     if (typeof ts.toDate === 'function') return (ts.toDate as () => Date)();
-    if (typeof ts.seconds === 'number') return new Date(ts.seconds * 1000);
+    // Forma revivida do cache local ({seconds, nanoseconds}): mantém a
+    // precisão de milissegundos para ordenação por createdAt não empatar.
+    if (typeof ts.seconds === 'number') {
+      const nanos = typeof ts.nanoseconds === 'number' ? ts.nanoseconds : 0;
+      return new Date(ts.seconds * 1000 + Math.floor(nanos / 1_000_000));
+    }
   }
   const parsed = new Date(value as string | number);
   return isNaN(parsed.getTime()) ? new Date(0) : parsed;
