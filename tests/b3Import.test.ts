@@ -10,6 +10,7 @@ import {
   parseB3Date,
   parseB3Number,
   parseB3Product,
+  resolveB3WriteQuantities,
   setB3FilteredSelection,
   simulateB3Reconstruction,
   summarizeB3Proposals,
@@ -842,7 +843,7 @@ describe('filtros da fila de propostas', () => {
       row('Transferência - Liquidação', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 100, 10, 1000),
       row('Bonificação em Ativos', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 10, '-', '-'),
       row('Desdobro', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 110, '-', '-'),
-      row('Grupamento', 'Debito', 'ABCD3 - EMPRESA EXEMPLO', 198, '-', '-'),
+      row('Grupamento', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 22, '-', '-'),
       row('Dividendo', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 22, '-', 50),
       row('Transferência - Liquidação', 'Debito', 'WXYZ3 - OUTRA EXEMPLO', 26, 5, 130),
     ];
@@ -851,7 +852,10 @@ describe('filtros da fila de propostas', () => {
     const proposals = buildB3Proposals(rows, [], []);
     const sim = simulateB3Reconstruction(proposals);
     const abcd = sim.assets.find((a) => a.label.includes('ABCD3'))!;
-    expect(abcd.finalQuantity).toBe(22); // 100+10=110, +110 split=220, -198 grupamento=22
+    expect(abcd.finalQuantity).toBe(22); // grupamento: linha traz o alvo 22 (delta 198 removido)
+    const grup = proposals.find((p) => p.corporateKind === 'reverse_split')!;
+    expect(grup.targetQuantity).toBe(22);
+    expect(resolveB3WriteQuantities(proposals).get(grup.rowIndex)).toBe(198);
     expect(abcd.finalCost).toBe(1000); // custo preservado nos eventos
     expect(abcd.incomeTotal).toBe(50);
     const wxyz = sim.assets.find((a) => a.label.includes('WXYZ3'))!;
@@ -860,5 +864,69 @@ describe('filtros da fila de propostas', () => {
     const withInitial = simulateB3Reconstruction(proposals, { WXYZ3: { quantity: 26, cost: 104 } });
     expect(withInitial.needsInitial).toBe(false);
     expect(withInitial.assets.find((a) => a.label.includes('WXYZ3'))!.finalQuantity).toBe(0);
+  });
+
+  it('devolução BTC: taxa de empréstimo casa liquidação crédito com valor; compra real não some', () => {
+    const row = (data: string, mov: string, dir: string, qtd: unknown, valor: unknown) => ({
+      Data: data, 'Entrada/Saída': dir, Movimentação: mov, Produto: 'ABCD3 - EMPRESA EXEMPLO',
+      Instituição: 'CORRETORA X', Quantidade: qtd, 'Preço unitário': '-', 'Valor da Operação': valor,
+    });
+    const proposals = buildB3Proposals([
+      row('01/12/2026', 'Empréstimo', 'Credito', 300, '-'), // contrato saída
+      row('02/12/2026', 'Transferência - Liquidação', 'Debito', 300, 9000), // entrega
+      row('21/12/2026', 'Empréstimo', 'Credito', 300, 1.19), // taxa = devolução
+      row('22/12/2026', 'Transferência - Liquidação', 'Credito', 300, 9600), // retorno, não compra
+      row('23/12/2026', 'Transferência - Liquidação', 'Credito', 300, 9600), // compra real (multiplicidade)
+    ], [], []);
+    expect(proposals[1]).toMatchObject({ status: 'ignored' });
+    expect(proposals[2]).toMatchObject({ kind: 'income', incomeKind: 'lending' });
+    expect(proposals[3]).toMatchObject({ status: 'ignored', kind: 'other' });
+    expect(proposals[3].reason).toMatch(/empréstimo de ativos/);
+    expect(proposals[4]).toMatchObject({ status: 'new', kind: 'buy', quantity: 300 });
+  });
+
+  it('subscrição convertida vira compra em revisão; atualização sem recibo segue ignorada', () => {
+    const row = (data: string, mov: string, produto: string, qtd: number) => ({
+      Data: data, 'Entrada/Saída': 'Credito', Movimentação: mov, Produto: produto,
+      Instituição: 'CORRETORA X', Quantidade: qtd, 'Preço unitário': '-', 'Valor da Operação': '-',
+    });
+    const proposals = buildB3Proposals([
+      row('13/12/2025', 'Recibo de Subscrição', 'WXYZ13 - FUNDO EXEMPLO FII', 108),
+      row('06/02/2026', 'Atualização', 'WXYZ11 - FUNDO EXEMPLO FII', 108),
+      row('18/11/2025', 'Atualização', 'ABCD3 - EMPRESA EXEMPLO', 300),
+    ], [], []);
+    expect(proposals[1]).toMatchObject({ status: 'review', kind: 'buy', quantity: 108, amount: 0 });
+    expect(proposals[1].reason).toMatch(/custo/);
+    expect(proposals[2]).toMatchObject({ status: 'ignored' });
+    const sim = simulateB3Reconstruction(proposals.filter((p) => p.status !== 'ignored'));
+    expect(sim.assets.find((a) => a.label.includes('WXYZ11'))!.finalQuantity).toBe(108);
+  });
+
+  it('ETF XXXXETF11 e units 11 classificam certo', () => {
+    expect(parseB3Product('LFTSETF11 - INVESTO TEVA TESOURO SELIC ETF')).toMatchObject({ ticker: 'LFTS11', type: 'etf' }); // alias do ETF renomeado
+    expect(parseB3Product('IMABETF11 - IT NOW ID ETF IMA-B')).toMatchObject({ ticker: 'IMABETF11', type: 'etf' });
+    expect(parseB3Product('BPAC11 - BANCO BTG PACTUAL S/A')).toMatchObject({ ticker: 'BPAC11', type: 'stock' });
+    expect(parseB3Product('TAEE11 - TRANSMISSORA ALIANCA S/A')).toMatchObject({ type: 'stock' });
+    expect(parseB3Product('KLBN11 - KLABIN S/A')).toMatchObject({ type: 'stock' });
+    expect(parseB3Product('WXYZ11 - FUNDO EXEMPLO FII')).toMatchObject({ type: 'fii' });
+  });
+
+  it('devolução consolidada casa soma de taxas; contrato sem valor casa devolução sem taxa', () => {
+    const row = (data: string, mov: string, dir: string, qtd: unknown, valor: unknown) => ({
+      Data: data, 'Entrada/Saída': dir, Movimentação: mov, Produto: 'ABCD3 - EMPRESA EXEMPLO',
+      Instituição: 'CORRETORA X', Quantidade: qtd, 'Preço unitário': '-', 'Valor da Operação': valor,
+    });
+    const proposals = buildB3Proposals([
+      row('19/11/2026', 'Empréstimo', 'Credito', 178, 0.37),
+      row('19/11/2026', 'Empréstimo', 'Credito', 20, 0.04),
+      row('23/11/2026', 'Transferência - Liquidação', 'Credito', 198, 1886.94),
+      row('27/11/2026', 'Empréstimo', 'Credito', 200, '-'),
+      row('27/11/2026', 'Transferência - Liquidação', 'Debito', 200, '-'),
+      row('28/11/2026', 'Empréstimo', 'Credito', 200, '-'),
+      row('01/12/2026', 'Transferência - Liquidação', 'Credito', 200, 3210),
+    ], [], []);
+    expect(proposals[2]).toMatchObject({ status: 'ignored', kind: 'other' });
+    expect(proposals[4]).toMatchObject({ status: 'ignored' });
+    expect(proposals[6]).toMatchObject({ status: 'ignored', kind: 'other' });
   });
 });
