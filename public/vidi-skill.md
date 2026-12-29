@@ -242,6 +242,10 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   `GET|PATCH|DELETE /investments/:id/operations/:operationId`.
   Criar: `{ "type": "buy", "date": "2026-12-23", "quantity": 40, "unitPrice": 142.45, "amount": 5698 }`
   (`type`: `buy`, `sell`, `adjust`, `income` ou `corporate`).
+  A operação devolve `source`: `"b3"` (importada do extrato da B3) ou
+  `"manual"` (lançada à mão/pela API; padrão ao criar). Aceita `source`
+  no POST/PATCH para marcar a origem; operação antiga sem o campo é
+  inferida (reconstrução/importação B3 = `"b3"`, resto = `"manual"`).
 - **Ajuste de posição** (`type: "adjust"`, com `adjustMode`):
   - `reconcile` ("Corrigir quantidade"): corrige só a quantidade para bater com
     o extrato, mantém o preço médio. Para divergência pequena com histórico certo.

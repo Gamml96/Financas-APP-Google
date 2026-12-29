@@ -45,6 +45,7 @@ import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import {
   CORPORATE_KIND_LABEL,
   INCOME_KIND_LABEL,
+  operationSource,
   INVESTMENT_TYPE_INFO,
   INVESTMENT_TYPE_ORDER,
   type Investment,
@@ -899,6 +900,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
             ...(convertedInitial.contractedRate != null
               ? { contractedRate: convertedInitial.contractedRate }
               : {}),
+            source: 'manual',
             createdAt: Timestamp.now(),
           });
         }
@@ -1118,6 +1120,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
               ? Math.round((proposal.amount / proposal.quantity) * 1e8) / 1e8
               : 0,
         amount: proposal.amount,
+        source: 'b3',
         createdAt: Timestamp.now(),
       };
       if (proposal.kind === 'income') opData.incomeKind = proposal.incomeKind ?? 'other';
@@ -1162,6 +1165,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
             quantity: initial.quantity,
             unitPrice: initial.cost && initial.quantity > 0 ? initial.cost / initial.quantity : 0,
             amount: initial.cost || 0,
+            source: 'b3',
             createdAt: Timestamp.now(),
           },
         });
@@ -2649,6 +2653,14 @@ function InvestmentDetailModal({
                                   ? info.buyLabel
                                   : info.sellLabel}
                           </span>
+                          {operationSource(operation) === 'b3' && (
+                            <span
+                              title="Importado do extrato da B3"
+                              className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-slate-200 text-slate-400 dark:border-slate-700 dark:text-slate-500"
+                            >
+                              B3
+                            </span>
+                          )}
                           <span className="text-xs text-slate-500 dark:text-slate-400">
                             {formatDateBR(operation.date)}
                           </span>

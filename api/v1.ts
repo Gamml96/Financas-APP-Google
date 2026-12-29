@@ -49,6 +49,8 @@ import {
   isValidTesouroBondRef,
   INCOME_KINDS,
   CORPORATE_KINDS,
+  OPERATION_SOURCES,
+  operationSource,
   normalizeFixedIncomeConfig,
   normalizeTicker,
   round2,
@@ -65,6 +67,7 @@ import {
   type InvestmentOperation,
   type IncomeKind,
   type CorporateKind,
+  type OperationSource,
   type InvestmentOperationType,
   type InvestmentType,
   type PortfolioSummary,
@@ -2059,6 +2062,19 @@ function parseCorporateKindField(body: Record<string, unknown>, editing: Operati
   throw new ApiError(400, 'invalid-request', `"corporateKind" deve ser um de: ${CORPORATE_KINDS.join(', ')}.`);
 }
 
+function parseSourceField(
+  body: Record<string, unknown>,
+  fallback: OperationSource
+): OperationSource {
+  if (!hasOwnField(body, 'source') || body.source === undefined || body.source === null) {
+    return fallback;
+  }
+  if (typeof body.source === 'string' && (OPERATION_SOURCES as readonly string[]).includes(body.source)) {
+    return body.source as OperationSource;
+  }
+  throw new ApiError(400, 'invalid-request', '"source" deve ser "b3" ou "manual".');
+}
+
 function parseAdjustModeField(raw: unknown): InvestmentAdjustMode {
   if (raw === undefined || raw === null) return 'reconcile';
   if (raw === 'reconcile' || raw === 'initial') return raw;
@@ -2249,6 +2265,10 @@ function hydrateOperation(id: string, data: DocumentData): OperationRecord {
       (CORPORATE_KINDS as readonly string[]).includes(data.corporateKind)
         ? (data.corporateKind as CorporateKind)
         : null,
+    source:
+      typeof data.source === 'string' && (OPERATION_SOURCES as readonly string[]).includes(data.source)
+        ? (data.source as OperationSource)
+        : null,
     externalId: typeof data.externalId === 'string' ? data.externalId : null,
     createdAt: data.createdAt ?? null,
     updatedAt: data.updatedAt ?? null,
@@ -2272,6 +2292,9 @@ function serializeOperation(op: OperationRecord) {
     correctionQuantity: op.correctionQuantity ?? null,
     incomeKind: op.incomeKind ?? null,
     corporateKind: op.corporateKind ?? null,
+    // Origem resolvida: operação antiga sem o campo é inferida
+    // (reconstrução/importação B3 = 'b3', resto = 'manual').
+    source: operationSource(op),
     externalId: op.externalId ?? null,
     createdAt: tsToIso(op.createdAt),
     updatedAt: tsToIso(op.updatedAt),
@@ -3685,6 +3708,10 @@ async function handleCreateInvestmentOperation(
     if (draft.adjustMode) opData.adjustMode = draft.adjustMode;
     if (draft.type === 'income') opData.incomeKind = draft.incomeKind ?? 'other';
     if (draft.type === 'corporate') opData.corporateKind = draft.corporateKind ?? 'bonus';
+    opData.source = parseSourceField(
+      body,
+      externalId.startsWith('recon2026-') ? 'b3' : 'manual'
+    );
     if (draft.correctionValue !== null && draft.correctionValue !== undefined) {
       opData.correctionValue = draft.correctionValue;
     }
@@ -3770,6 +3797,10 @@ async function handleUpdateInvestmentOperation(
 
   const now = Timestamp.now();
   const updates = buildOperationUpdates(draft, now);
+  // Origem só muda se o PATCH pedir explicitamente.
+  if (hasOwnField(body, 'source') && body.source !== undefined && body.source !== null) {
+    updates.source = parseSourceField(body, operationSource(editing));
+  }
   await opRef.update(updates);
 
   // Ajuste de posição substitui o valor manual do investimento.

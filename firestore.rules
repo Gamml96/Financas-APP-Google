@@ -159,6 +159,8 @@ service cloud.firestore {
           data.incomeKind in ['dividend', 'jcp', 'fund_income', 'interest', 'lending', 'reimbursement', 'other']) &&
         (!('corporateKind' in data) || data.corporateKind == null ||
           data.corporateKind in ['bonus', 'split', 'reverse_split']) &&
+        (!('source' in data) || data.source == null ||
+          data.source in ['b3', 'manual']) &&
         optTs(data, 'createdAt') && optTs(data, 'updatedAt') &&
         (!('quotaDate' in data) || data.quotaDate == null || (data.quotaDate is string && data.quotaDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
     }

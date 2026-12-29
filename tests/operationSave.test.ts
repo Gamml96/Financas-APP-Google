@@ -21,6 +21,7 @@ describe('buildOperationDocData', () => {
       unitPrice: 0,
       amount: 0,
       adjustMode: 'reconcile',
+      source: 'manual',
     });
     expect(Object.values(data)).not.toContain(undefined);
   });
@@ -78,5 +79,23 @@ describe('firestore.rules', () => {
     );
     expect(rules).toContain("data.adjustMode in ['reconcile', 'initial']");
     expect(rules).toContain("optNum(data, 'contractedRate')");
+  });
+});
+
+describe('origem do lançamento (source)', () => {
+  it('lançamento novo nasce manual; edição preserva a origem', async () => {
+    const { operationSource } = await import('../src/services/investments');
+    expect(
+      buildOperationDocData({ type: 'buy', quantity: 1, unitPrice: 10, amount: 10, quotaDate: null, editing: false }).source
+    ).toBe('manual');
+    expect(
+      buildOperationDocData({ type: 'buy', quantity: 1, unitPrice: 10, amount: 10, quotaDate: null, editing: true })
+    ).not.toHaveProperty('source');
+    // Retroativo sem migração
+    expect(operationSource({ id: 'abc', externalId: 'recon2026-op-1' })).toBe('b3');
+    expect(operationSource({ id: 'b3-xyz123' })).toBe('b3');
+    expect(operationSource({ id: 'abc' })).toBe('manual');
+    expect(operationSource({ id: 'b3-xyz', source: 'manual' })).toBe('manual');
+    expect(operationSource({ id: 'abc', source: 'b3' })).toBe('b3');
   });
 });
