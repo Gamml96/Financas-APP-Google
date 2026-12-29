@@ -85,8 +85,10 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
         </select>
       </div>
       <p className="text-xs text-slate-400 dark:text-slate-500 mb-4">
-        Código {DARF_CODE} · ações swing 15% (isenção até R$ 20 mil de vendas/mês), day trade e
-        FII 20%, ETF/BDR 15%. Sem taxas; IRRF dedo-duro estimado (0,005% venda comum, 1% day trade) — confira com a nota.
+        Código {DARF_CODE} · ações swing 15% (isenção até R$ 20 mil de vendas comuns/mês; venda
+        por exercício de opção não conta na isenção e tributa 15%), day trade e
+        FII 20%, ETF/BDR e opções 15%. Sem taxas; IRRF dedo-duro estimado (0,005% venda comum e
+        prêmios de opções do dia, 1% day trade inclusive de opções) — confira com a nota.
         Cripto, exterior, renda fixa, ETF de renda fixa e fundos fora. Empréstimo BTC e reembolso fora da base.
         Bonificação sem valor de ata informado entra com custo zero. Day trade supõe mesma corretora.
         Atraso: multa/Selic pelo Sicalc da Receita.
@@ -117,6 +119,11 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
                 )}>
                   {statusLabel(m)}
                 </span>
+                {m.warnings.length > 0 && (
+                  <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">
+                    {m.warnings.length} aviso{m.warnings.length > 1 ? 's' : ''}
+                  </span>
+                )}
                 <span className="flex-1 text-right text-sm text-slate-600 dark:text-slate-300">
                   {m.status === 'due'
                     ? `${formatCurrency(m.darfAmount)} · vence ${dateLabel(m.dueDate)}`
@@ -146,6 +153,11 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
                   {lossTotal === 0 && m.sales.length === 0 && (
                     <p className="text-slate-400">Sem vendas tributáveis no mês.</p>
                   )}
+                  {m.warnings.map((warning) => (
+                    <p key={warning} className="text-xs text-amber-700 dark:text-amber-300">
+                      {warning}
+                    </p>
+                  ))}
                   {m.sales.length > 0 && (
                     <div className="space-y-0.5 text-xs text-slate-500 dark:text-slate-400">
                       {m.sales.map((s, idx) => (
@@ -158,6 +170,9 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
                           <span className={s.result >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
                             {formatCurrency(s.result)}
                           </span>
+                          {s.warning && (
+                            <span className="w-full text-amber-700 dark:text-amber-300">{s.warning}</span>
+                          )}
                         </div>
                       ))}
                     </div>

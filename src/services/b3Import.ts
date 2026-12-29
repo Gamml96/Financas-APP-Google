@@ -20,9 +20,22 @@ import {
   type InvestmentType,
 } from './investments';
 import { normalizeTicker } from './investmentQuotes';
+import {
+  inferOptionExpiry,
+  parseOptionCode,
+  type DerivativeSide,
+  type OptionType,
+} from './derivatives';
 import { isValidTesouroBondRef, type TesouroBondRef } from './tesouro';
 
-export type B3ProposalKind = 'buy' | 'sell' | 'income' | 'corporate' | 'transfer' | 'other';
+export type B3ProposalKind =
+  | 'buy'
+  | 'sell'
+  | 'income'
+  | 'corporate'
+  | 'derivative'
+  | 'transfer'
+  | 'other';
 export type B3ProposalStatus = 'new' | 'duplicate' | 'review' | 'ignored';
 
 export interface B3NewAssetDraft {
@@ -48,6 +61,12 @@ export interface B3Proposal {
   amount: number;
   incomeKind?: IncomeKind;
   corporateKind?: CorporateKind;
+  /** Opção: código da série, lado, call/put e vencimento calculado */
+  derivativeCode?: string;
+  derivativeSide?: DerivativeSide;
+  optionType?: OptionType;
+  derivativeExpiry?: string;
+  derivativeUnderlying?: string;
   /** Grupamento: quantidade da linha é a resultante (alvo), não o delta */
   targetQuantity?: number;
   /** Ativo existente casado (ticker/Tesouro/nome), quando houver */
@@ -142,8 +161,10 @@ export interface ParsedProduct {
   name: string;
   /** Identificação fraca: proposta vai para revisão manual */
   uncertain?: string;
-  /** Produto sem modelo no Vidi (ex.: opções): proposta ignorada com motivo */
+  /** Produto sem modelo no Vidi (ex.: futuros): proposta ignorada com motivo */
   unsupported?: string;
+  /** Opção sobre ação/ETF: série identificada, ligada ao ativo-base */
+  derivative?: { code: string; underlying: string; optionType: OptionType };
 }
 
 /** Produto da B3 -> ticker/classe/Tesouro/renda fixa/fundo quando dá. */
@@ -151,20 +172,41 @@ export function parseB3Product(product: string): ParsedProduct {
   const raw = String(product || '').trim();
   const norm = normalizeText(raw);
 
-  // Opções ("Opção de Compra - XXXXX### - ...") não têm modelo no Vidi.
-  if (/^opcao de (compra|venda)\b/.test(norm)) {
-    return { name: raw, unsupported: 'opções não são suportadas no Vidi: confira manualmente' };
+  // Opções ("Opção de Compra - BBASK219 - BBAS"): operação de derivativo
+  // ligada ao card do ativo-base, sem mexer na posição da ação.
+  const optionMatch = raw.match(
+    /^Opção de (Compra|Venda)\s*-\s*([A-Z][A-Z0-9]{3}[A-X]\d{1,3}(?:W[1245])?E?)\b/i
+  );
+  if (optionMatch) {
+    const parsedOption = parseOptionCode(optionMatch[2]);
+    if (parsedOption) {
+      return {
+        name: raw,
+        derivative: {
+          code: parsedOption.code,
+          underlying: parsedOption.underlying,
+          optionType: parsedOption.optionType,
+        },
+      };
+    }
+    return { name: raw, uncertain: 'código de opção não reconhecido: confira manualmente' };
   }
-  // Futuros (WIN/WDO etc.): ajuste diário, sem posição no papel.
+  if (/^opcao de (compra|venda)\b/.test(norm)) {
+    return { name: raw, uncertain: 'opção sem código de série identificável: confira manualmente' };
+  }
+  // Futuros (WIN/WDO etc.): ajuste diário, sem modelo no Vidi (limitação).
   if (/^futuro\b/.test(norm)) {
-    return { name: raw, unsupported: 'futuros não são suportados no Vidi: confira manualmente' };
+    return {
+      name: raw,
+      unsupported: 'futuros não são suportados no Vidi (limitação): ajuste diário fora do IR/rentabilidade daqui, confira manualmente',
+    };
   }
 
   // Ticker antes de Tesouro: ETF de Tesouro Selic ("LFTS11 - ... TESOURO
   // SELIC ETF") é ETF cotado, não título do Tesouro Direto.
   const tickerFirst = raw
     .toUpperCase()
-    .match(/^([A-Z]{4}ETF\d{2}|[A-Z]{4}\d{1,2})\b/);
+    .match(/^([A-Z][A-Z0-9]{3}ETF\d{2}|[A-Z][A-Z0-9]{3}\d{1,2})\b/);
   const tesouro = tickerFirst
     ? null
     : norm.match(/tesouro\s+(selic|prefixado|ipca\+?|igpm|renda\+?|educa\+?)/);
@@ -209,12 +251,12 @@ export function parseB3Product(product: string): ParsedProduct {
 
   const tickerMatch = raw
     .toUpperCase()
-    .match(/\b([A-Z]{4}ETF\d{2}|[A-Z]{4}\d{1,2})\b/);
+    .match(/\b([A-Z][A-Z0-9]{3}ETF\d{2}|[A-Z][A-Z0-9]{3}\d{1,2})\b/);
   if (tickerMatch) {
     const rawTicker = normalizeTicker(tickerMatch[1]);
     // ETF renomeado na B3: mesmo fundo, ticker novo no extrato recente.
     const ticker = rawTicker === 'LFTSETF11' ? 'LFTS11' : rawTicker;
-    const suffix = ticker.replace(/^[A-Z]{4}/, '');
+    const suffix = ticker.replace(/^[A-Z][A-Z0-9]{3}/, '');
     const type: InvestmentType =
       KNOWN_ETFS.has(ticker) || /ETF\d{2}$/.test(ticker) || /\betf\b/.test(norm)
         ? 'etf'
@@ -244,6 +286,12 @@ interface Classified {
   kind: B3ProposalKind;
   incomeKind?: IncomeKind;
   corporateKind?: CorporateKind;
+  /** Opção: código da série, lado, call/put e vencimento calculado */
+  derivativeCode?: string;
+  derivativeSide?: DerivativeSide;
+  optionType?: OptionType;
+  derivativeExpiry?: string;
+  derivativeUnderlying?: string;
   ignoredReason?: string;
 }
 
@@ -269,6 +317,17 @@ export function classifyB3Movement(
       kind: 'other',
       ignoredReason:
         'provento transferido entre instituições (par crédito/débito): a linha original do provento é a que conta',
+    };
+  }
+  // Exercício de opção: a linha do exercício em si não é compra da
+  // opção pelo strike — quem conta é a liquidação da ação (compra/venda
+  // no strike, linha própria), com o prêmio ajustando custo/valor.
+  // Nunca virar proposta de compra com prêmio = strike x quantidade.
+  if (/exerc/.test(mov) && !/subscri/.test(mov)) {
+    return {
+      kind: 'other',
+      ignoredReason:
+        'exercício de opção: a liquidação da ação (compra/venda no strike) é a linha que conta; confira se ela entrou e marque a flag de exercício nela se a detecção automática não casar',
     };
   }
   if (/dividendo/.test(mov)) return { kind: 'income', incomeKind: 'dividend' };
@@ -387,15 +446,63 @@ function matchExistingAsset(
   });
 }
 
+/**
+ * Ativo-base da opção pelo prefixo do código (BBAS -> BBAS3). Sem base
+ * cadastrada, casa o card próprio de opções já criado (nome = prefixo,
+ * sem ticker). Mais de um candidato (PETR3/PETR4) = ambíguo, revisão.
+ */
+function matchDerivativeBase(
+  underlying: string,
+  assets: Investment[]
+): { asset?: Investment; ambiguous: boolean; candidates: Investment[] } {
+  const candidates = assets.filter(
+    (a) =>
+      (a.type === 'stock' || a.type === 'etf' || a.type === 'fii') &&
+      a.ticker &&
+      normalizeTicker(a.ticker).startsWith(underlying)
+  );
+  if (candidates.length > 0) {
+    return { asset: candidates[0], ambiguous: candidates.length > 1, candidates };
+  }
+  const standalone = assets.find(
+    (a) => !a.ticker && a.name.trim().toUpperCase() === underlying
+  );
+  return { asset: standalone, ambiguous: false, candidates: standalone ? [standalone] : [] };
+}
+
 const CENT = 0.01;
 
 function isDuplicateOf(
-  proposal: Pick<B3Proposal, 'kind' | 'date' | 'quantity' | 'amount' | 'incomeKind' | 'corporateKind'>,
+  proposal: Pick<
+    B3Proposal,
+    | 'kind'
+    | 'date'
+    | 'quantity'
+    | 'amount'
+    | 'incomeKind'
+    | 'corporateKind'
+    | 'derivativeCode'
+    | 'derivativeSide'
+    | 'derivativeExpiry'
+  >,
   op: InvestmentOperation
 ): boolean {
   const opKind = op.type;
   if (proposal.kind === 'corporate' && op.corporateKind !== (proposal as B3Proposal).corporateKind) return false;
   if (opKind !== proposal.kind) return false;
+  // Opção deduplica por série + lado: compra e venda da mesma série no
+  // mesmo dia/valor são operações distintas.
+  if (
+    proposal.kind === 'derivative' &&
+    ((op.derivativeCode || '').toUpperCase() !== (proposal.derivativeCode || '') ||
+      op.derivativeSide !== proposal.derivativeSide ||
+      // Mesma série/lado com vencimento gravado diferente é outra série.
+      (Boolean(op.derivativeExpiry) &&
+        Boolean(proposal.derivativeExpiry) &&
+        op.derivativeExpiry !== proposal.derivativeExpiry))
+  ) {
+    return false;
+  }
   // Dividendo e JCP de mesmo valor/dia são proventos distintos.
   if (
     proposal.kind === 'income' &&
@@ -660,10 +767,27 @@ export function buildB3Proposals(
       ? ({ kind: 'buy' } as Classified)
       : classifyB3Movement(movement, direction, amount);
     const parsed = parseB3Product(product);
+    const movementNorm = normalizeText(movement);
+    const isDerivative =
+      Boolean(parsed.derivative) &&
+      (classified.kind === 'buy' || classified.kind === 'sell') &&
+      (movementNorm === 'compra' || movementNorm === 'venda');
     const base: B3Proposal = {
       rowIndex,
       status: 'new',
-      kind: classified.kind,
+      kind: isDerivative ? 'derivative' : classified.kind,
+      derivativeCode: isDerivative ? parsed.derivative?.code : undefined,
+      derivativeSide: isDerivative
+        ? classified.kind === 'sell'
+          ? 'sell'
+          : 'buy'
+        : undefined,
+      optionType: isDerivative ? parsed.derivative?.optionType : undefined,
+      derivativeUnderlying: isDerivative ? parsed.derivative?.underlying : undefined,
+      derivativeExpiry:
+        isDerivative && parsed.derivative && date
+          ? inferOptionExpiry(parsed.derivative.code, date) ?? undefined
+          : undefined,
       date,
       product,
       movement,
@@ -699,6 +823,45 @@ export function buildB3Proposals(
       proposals.push({ ...base, status: 'ignored', reason: parsed.unsupported });
       return;
     }
+    if (parsed.derivative && !isDerivative) {
+      // Produto é opção, mas a movimentação não é compra/venda da série
+      // (exercício, vencimento, liquidação, transferência): nunca virar
+      // proposta de compra/venda da opção — exercício conta pela
+      // liquidação da ação, pó pelo motor.
+      proposals.push({
+        ...base,
+        kind: 'other',
+        status: 'ignored',
+        reason:
+          classified.ignoredReason ||
+          `movimentação "${movement}" de opção não é compra/venda da série: confira manualmente (exercício conta pela liquidação da ação; vencimento vira pó no motor)`,
+      });
+      return;
+    }
+    if (isDerivative && quantity <= 0) {
+      proposals.push({
+        ...base,
+        status: 'ignored',
+        reason: 'opção com quantidade zerada/ausente no arquivo: confira manualmente',
+      });
+      return;
+    }
+    if (isDerivative) {
+      // Lado x direção no extrato B3 (entrada/saída do ativo): compra
+      // é Crédito (entrada), venda/lançamento é Débito (saída).
+      // Divergência = lado inválido.
+      const dirNorm = normalizeText(direction);
+      const isIn = dirNorm.startsWith('entrada') || dirNorm === 'credito' || dirNorm === 'c';
+      const isOut = dirNorm.startsWith('saida') || dirNorm === 'debito' || dirNorm === 'd';
+      if ((base.derivativeSide === 'buy' && isOut) || (base.derivativeSide === 'sell' && isIn)) {
+        proposals.push({
+          ...base,
+          status: 'review',
+          reason: `lado da opção (${base.derivativeSide === 'buy' ? 'compra' : 'venda'}) diverge da Entrada/Saída (${direction}): confira antes de aprovar`,
+        });
+        return;
+      }
+    }
     if (classified.kind === 'transfer') {
       proposals.push({
         ...base,
@@ -723,11 +886,26 @@ export function buildB3Proposals(
       return;
     }
 
-    const existing = matchExistingAsset(parsed, product, assets);
+    const derivativeMatch =
+      isDerivative && parsed.derivative
+        ? matchDerivativeBase(parsed.derivative.underlying, assets)
+        : null;
+    const existing = derivativeMatch
+      ? derivativeMatch.asset
+      : matchExistingAsset(parsed, product, assets);
     if (existing) {
       base.assetId = existing.id;
       base.assetLabel = assetLabel(existing);
       base.assetType = existing.type;
+    } else if (isDerivative && parsed.derivative) {
+      // Série sem ativo-base: cria card próprio (encerrado, só com as
+      // opções) ao aprovar, em vez de descartar a operação.
+      base.newAsset = {
+        name: parsed.derivative.underlying,
+        type: 'stock',
+        notes: `Card de opções de ${parsed.derivative.underlying} (sem ativo-base cadastrado)`,
+      };
+      base.assetLabel = parsed.derivative.underlying;
     } else if (parsed.type) {
       base.newAsset = {
         name: parsed.ticker || parsed.name,
@@ -744,10 +922,25 @@ export function buildB3Proposals(
     // máximo UMA proposta. Dois proventos legítimos iguais no arquivo
     // com só um já cadastrado geram um duplicado e um novo; sem nenhum
     // cadastrado, os dois são novos (repetição real não é descartada).
-    const existingOps = existing ? opsByAsset.get(existing.id) || [] : [];
-    const matchIndex = existingOps.findIndex((op) => isDuplicateOf(base, op));
-    if (matchIndex >= 0) {
-      existingOps.splice(matchIndex, 1);
+    // Base ambígua (PETR3/PETR4): dedupe olha TODOS os candidatos —
+    // a operação já lançada pode estar em qualquer um dos cards.
+    const dedupeAssetIds =
+      isDerivative && derivativeMatch && derivativeMatch.candidates.length > 0
+        ? derivativeMatch.candidates.map((candidate) => candidate.id)
+        : existing
+          ? [existing.id]
+          : [];
+    let duplicateFound = false;
+    for (const assetId of dedupeAssetIds) {
+      const existingOps = opsByAsset.get(assetId) || [];
+      const matchIndex = existingOps.findIndex((op) => isDuplicateOf(base, op));
+      if (matchIndex >= 0) {
+        existingOps.splice(matchIndex, 1);
+        duplicateFound = true;
+        break;
+      }
+    }
+    if (duplicateFound) {
       proposals.push({
         ...base,
         status: 'duplicate',
@@ -756,6 +949,22 @@ export function buildB3Proposals(
       return;
     }
 
+    if (isDerivative && derivativeMatch?.ambiguous && existing) {
+      proposals.push({
+        ...base,
+        status: 'review',
+        reason: `mais de um ativo com o prefixo ${parsed.derivative?.underlying}: confira se a base é ${assetLabel(existing)} antes de aprovar`,
+      });
+      return;
+    }
+    if (isDerivative && !base.derivativeExpiry) {
+      proposals.push({
+        ...base,
+        status: 'review',
+        reason: 'vencimento da opção não calculado a partir do código/data: confira antes de aprovar',
+      });
+      return;
+    }
     if (parsed.uncertain && !existing) {
       proposals.push({ ...base, status: 'review', reason: parsed.uncertain });
       return;
@@ -807,7 +1016,28 @@ export function buildB3Proposals(
  * Revisão só aprova quando dá para gravar sem inventar dado
  * (ex.: Tesouro sem vencimento exato, não). Duplicado/ignorado, nunca.
  */
+/**
+ * Preço unitário a gravar: o do arquivo, salvo quando inconsistente com
+ * quantidade x valor (extrato real tem linha assim) — aí deriva do
+ * valor, que é o que o motor usa, e a gravação passa nas regras.
+ */
+export function b3ProposalUnitPrice(
+  proposal: Pick<B3Proposal, 'quantity' | 'unitPrice' | 'amount'>
+): number {
+  const { quantity, unitPrice, amount } = proposal;
+  if (quantity > 0 && amount > 0) {
+    const tolerance = amount * 0.01 + 0.02;
+    if (!(unitPrice > 0) || Math.abs(quantity * unitPrice - amount) > tolerance) {
+      return Math.round((amount / quantity) * 1e8) / 1e8;
+    }
+  }
+  return unitPrice;
+}
+
 export function isB3ProposalApprovable(proposal: B3Proposal): boolean {
+  // Opção sem vencimento calculado (semanal fora da janela/ano errado)
+  // não aprova: gravaria série sem vencimento e o motor ignoraria.
+  if (proposal.kind === 'derivative' && !proposal.derivativeExpiry) return false;
   if (proposal.status === 'new') return Boolean(proposal.assetId || proposal.newAsset);
   if (proposal.status !== 'review') return false;
   if (!proposal.assetId && !proposal.newAsset) return false;
@@ -827,6 +1057,7 @@ export type B3ProposalTypeFilter =
   | 'reimbursement'
   | 'buy'
   | 'sell'
+  | 'derivative'
   | 'corporate'
   | 'transfer_ignored';
 
@@ -858,6 +1089,8 @@ function matchesType(proposal: B3Proposal, type: B3ProposalTypeFilter): boolean 
       return proposal.kind === 'buy';
     case 'sell':
       return proposal.kind === 'sell';
+    case 'derivative':
+      return proposal.kind === 'derivative';
     case 'corporate':
       return proposal.kind === 'corporate';
     case 'transfer_ignored':
@@ -995,6 +1228,8 @@ export function b3ProposalDocId(userId: string, proposal: B3Proposal): string {
       proposal.date,
       proposal.kind,
       proposal.incomeKind ?? '',
+      proposal.derivativeCode ?? '',
+      proposal.derivativeSide ?? '',
       normalizeText(proposal.product),
       normalizeText(proposal.movement),
       proposal.quantity,
@@ -1031,6 +1266,8 @@ export interface B3ReconstructionAsset {
 
 export interface B3Reconstruction {
   assets: B3ReconstructionAsset[];
+  /** Opções aprovadas na reconstrução (gravam sem mexer na posição da ação) */
+  derivativeCount: number;
   /** Propostas fora da reconstrução (fundos/CDB manual, Tesouro, ignorados) */
   excluded: B3Proposal[];
   /** true quando algum ativo precisa de posição inicial informada */
@@ -1059,11 +1296,20 @@ export function simulateB3Reconstruction(
   initial: Record<string, B3InitialPosition> = {}
 ): B3Reconstruction {
   const excluded: B3Proposal[] = [];
+  let derivativeCount = 0;
   const byKey = new Map<string, B3ReconstructionAsset & { quantity: number; cost: number }>();
   const sorted = [...proposals].sort(
     (a, b) => a.date.localeCompare(b.date) || a.rowIndex - b.rowIndex
   );
   for (const proposal of sorted) {
+    if (
+      proposal.kind === 'derivative' &&
+      proposal.status !== 'ignored' &&
+      proposal.status !== 'duplicate'
+    ) {
+      derivativeCount++;
+      continue;
+    }
     const assetType = proposal.assetType ?? proposal.newAsset?.type;
     const isManualClass =
       assetType === 'fund' ||
@@ -1144,7 +1390,12 @@ export function simulateB3Reconstruction(
       };
     })
     .sort((a, b) => a.label.localeCompare(b.label));
-  return { assets, excluded, needsInitial: assets.some((a) => a.neededInitialQuantity > 0) };
+  return {
+    assets,
+    derivativeCount,
+    excluded,
+    needsInitial: assets.some((a) => a.neededInitialQuantity > 0),
+  };
 }
 
 

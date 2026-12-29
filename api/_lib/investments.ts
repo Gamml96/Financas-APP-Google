@@ -18,6 +18,13 @@ import {
   type FundQuoteResult,
 } from './cvmFunds.js';
 import {
+  analyzeDerivatives,
+  type DerivativeKind,
+  type DerivativeSide,
+  type DerivativeSummary,
+  type OptionType,
+} from './derivatives.js';
+import {
   fetchTesouroQuotes,
   isValidContractedRate,
   isValidTesouroBondRef,
@@ -36,7 +43,14 @@ export { isValidTesouroBondRef };
 export const INVESTMENT_TYPES = ['stock', 'fii', 'etf', 'fund', 'fixed_income'] as const;
 export type InvestmentType = (typeof INVESTMENT_TYPES)[number];
 
-export type InvestmentOperationType = 'buy' | 'sell' | 'adjust' | 'income' | 'corporate';
+export type InvestmentOperationType =
+  | 'buy'
+  | 'sell'
+  | 'adjust'
+  | 'income'
+  | 'corporate'
+  | 'derivative';
+export type { DerivativeKind, DerivativeSide, DerivativeSummary, OptionType };
 /** Origem do lançamento: importado do extrato da B3 ou lançado manualmente. */
 export type OperationSource = 'b3' | 'manual';
 export const OPERATION_SOURCES: OperationSource[] = ['b3', 'manual'];
@@ -151,6 +165,15 @@ export interface InvestmentOperation {
   incomeKind?: IncomeKind | null;
   /** Evento corporativo: tipo. Só em type='corporate'; quantity é o delta (bônus/split somam, grupamento subtrai) */
   corporateKind?: CorporateKind | null;
+  /** Derivativo: só 'option' por enquanto (futuros fora). Só em type='derivative' */
+  derivativeKind?: DerivativeKind | null;
+  derivativeCode?: string | null;
+  derivativeSide?: DerivativeSide | null;
+  optionType?: OptionType | null;
+  derivativeExpiry?: string | null;
+  derivativeUnderlying?: string | null;
+  /** Liquidação da ação: flag manual do código da série exercida nela */
+  derivativeExerciseCode?: string | null;
   /** Origem do lançamento; ausente em operação antiga (ver operationSource) */
   source?: OperationSource | null;
   createdAt?: unknown;
@@ -551,7 +574,7 @@ export function estimateFixedIncome(
   }
 
   for (const op of flows) {
-    if (op.type === 'adjust' || op.type === 'income') continue;
+    if (op.type === 'adjust' || op.type === 'income' || op.type === 'derivative' || op.type === 'corporate') continue;
     const amount = Math.abs(Number(op.amount) || 0);
     if (!Number.isFinite(amount) || amount <= 0) continue;
     const rawStart = toIsoDateSP(op.date);
@@ -594,7 +617,7 @@ export function estimateFixedIncomeQuotas(
 
   const entries: Array<{ type: 'buy' | 'sell'; amount: number; effectiveDate: string }> = [];
   for (const op of anchorInfo ? sorted.slice(anchorInfo.index + 1) : sorted) {
-    if (op.type === 'adjust' || op.type === 'income') continue;
+    if (op.type === 'adjust' || op.type === 'income' || op.type === 'derivative' || op.type === 'corporate') continue;
     const amount = Math.abs(Number(op.amount) || 0);
     if (!Number.isFinite(amount) || amount <= 0) continue;
     const rawDate = toIsoDateSP(op.date);
@@ -857,7 +880,7 @@ export function computePosition(
         continue;
       }
 
-      if (op.type === 'income') continue; // provento não mexe na posição
+      if (op.type === 'income' || op.type === 'derivative') continue; // provento/derivativo não mexe na posição
       if (op.type === 'corporate') {
         const state = { quantity, totalCost, averagePrice: averageCost };
         applyCorporate(state, op);
@@ -916,7 +939,7 @@ export function computePosition(
         invested = Math.max(0, Number(op.amount) || 0);
         continue;
       }
-      if (op.type === 'income' || op.type === 'corporate') continue; // provento/evento não é aporte
+      if (op.type === 'income' || op.type === 'corporate' || op.type === 'derivative') continue; // provento/evento/derivativo não é aporte
       const amount = Math.abs(Number(op.amount) || 0);
       invested += op.type === 'sell' ? -amount : amount;
     }
@@ -935,6 +958,10 @@ export function computePosition(
   let totalCost = 0;
   let averagePrice = 0;
   let realizedGain = 0;
+  // Exercício de opção: o prêmio ajusta o custo da compra ou o valor da
+  // venda da ação liquidada (a operação de derivativo em si não mexe na
+  // quantidade nem no preço médio).
+  const exerciseAdjustments = analyzeDerivatives(sorted).stockAdjustments;
 
   for (const op of sorted) {
     const opQuantity = Math.max(0, Number(op.quantity) || 0);
@@ -949,7 +976,7 @@ export function computePosition(
       continue;
     }
 
-    if (op.type === 'income') continue; // provento não mexe na posição
+    if (op.type === 'income' || op.type === 'derivative') continue; // provento/derivativo não mexe na posição
     if (op.type === 'corporate') {
       const state = { quantity, totalCost, averagePrice };
       applyCorporate(state, op);
@@ -960,7 +987,9 @@ export function computePosition(
 
     if (op.type === 'sell') {
       const soldQuantity = Math.min(opQuantity, quantity);
-      realizedGain += (opPrice - averagePrice) * soldQuantity;
+      const exerciseAdjustment =
+        opQuantity > 0 ? (exerciseAdjustments.get(op.id) || 0) * (soldQuantity / opQuantity) : 0;
+      realizedGain += (opPrice - averagePrice) * soldQuantity + exerciseAdjustment;
       quantity -= soldQuantity;
       if (quantity <= 1e-9) {
         quantity = 0;
@@ -970,7 +999,7 @@ export function computePosition(
         totalCost = quantity * averagePrice;
       }
     } else {
-      totalCost += opAmount;
+      totalCost += opAmount + (exerciseAdjustments.get(op.id) || 0);
       quantity += opQuantity;
       averagePrice = quantity > 0 ? totalCost / quantity : 0;
     }
@@ -1025,6 +1054,8 @@ export interface AssetMetrics {
   incomeYear: number;
   incomeTotal: number;
   yieldOnCostPct: number | null;
+  /** Derivativos (opções) ligados ao papel; null sem nenhuma série */
+  derivatives: DerivativeSummary | null;
   manualValue: number | null;
   valueSource: AssetValueSource;
   estimatedValue: number | null;
@@ -1146,6 +1177,10 @@ export function computeAssetMetrics(
     yieldOnCostPct:
       position.invested > 0 ? (income.incomeYear / position.invested) * 100 : null,
   };
+  const derivativeSummary = analyzeDerivatives(operations, options.todayIso);
+  const derivativeFields = {
+    derivatives: derivativeSummary.series.length > 0 ? derivativeSummary : null,
+  };
   const lastAdjust = buildAdjustInfo(position);
   const adjustCorrections = sumAdjustCorrections(position.operations);
 
@@ -1168,6 +1203,7 @@ export function computeAssetMetrics(
       pnlPct,
       realizedGain: position.realizedGain,
       ...incomeFields,
+      ...derivativeFields,
       manualValue: null,
       valueSource: 'market',
       estimatedValue: null,
@@ -1206,6 +1242,7 @@ export function computeAssetMetrics(
           pnlPct,
           realizedGain: position.realizedGain,
       ...incomeFields,
+      ...derivativeFields,
           manualValue: null,
           valueSource: 'fund_quota',
           estimatedValue: null,
@@ -1230,6 +1267,7 @@ export function computeAssetMetrics(
         pnlPct,
         realizedGain: position.realizedGain,
       ...incomeFields,
+      ...derivativeFields,
         manualValue: manual,
         valueSource: manual !== null ? 'manual' : 'invested',
         estimatedValue: null,
@@ -1255,7 +1293,9 @@ export function computeAssetMetrics(
       pnlPct,
       realizedGain: 0,
     ...incomeFields,
+      ...derivativeFields,
       ...incomeFields,
+      ...derivativeFields,
       manualValue: manual,
       valueSource: manual !== null ? 'manual' : 'invested',
       estimatedValue: null,
@@ -1314,6 +1354,7 @@ export function computeAssetMetrics(
       pnlPct,
       realizedGain: position.realizedGain,
       ...incomeFields,
+      ...derivativeFields,
       manualValue: manual,
       valueSource: manual !== null ? 'manual' : marketValue !== null ? 'tesouro_market' : 'invested',
       estimatedValue: marketValue,
@@ -1356,6 +1397,7 @@ export function computeAssetMetrics(
     pnlPct,
     realizedGain: 0,
     ...incomeFields,
+      ...derivativeFields,
     manualValue: manual,
     valueSource: manual !== null ? 'manual' : estimate !== null ? 'fixed_estimate' : 'invested',
     estimatedValue: estimate,

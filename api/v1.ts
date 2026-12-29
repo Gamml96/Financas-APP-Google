@@ -87,6 +87,13 @@ import {
 } from './_lib/apiV11.js';
 import { deriveTesouroQuantity, loadTesouroSeries, tesouroBondKey } from './_lib/tesouro.js';
 import {
+  inferOptionExpiry,
+  isIsoDay,
+  parseOptionCode,
+  type DerivativeSide,
+  type OptionType,
+} from './_lib/derivatives.js';
+import {
   SessionAuthError,
   getServerAdmin,
   requireAllowedSession,
@@ -1975,6 +1982,12 @@ interface OperationDraft {
   correctionQuantity?: number | null;
   incomeKind?: IncomeKind | null;
   corporateKind?: CorporateKind | null;
+  derivativeCode?: string | null;
+  derivativeSide?: DerivativeSide | null;
+  optionType?: OptionType | null;
+  derivativeExpiry?: string | null;
+  derivativeUnderlying?: string | null;
+  derivativeExerciseCode?: string | null;
   /** Quando type === 'adjust', o valor manual do investimento é desativado */
   clearManualValue?: boolean;
 }
@@ -2022,12 +2035,196 @@ function parseInvestmentTypeField(raw: unknown): InvestmentType {
 }
 
 function parseOperationTypeField(raw: unknown): InvestmentOperationType {
-  if (raw === 'buy' || raw === 'sell' || raw === 'adjust' || raw === 'income' || raw === 'corporate') return raw;
+  if (
+    raw === 'buy' ||
+    raw === 'sell' ||
+    raw === 'adjust' ||
+    raw === 'income' ||
+    raw === 'corporate' ||
+    raw === 'derivative'
+  ) {
+    return raw;
+  }
   throw new ApiError(
     400,
     'invalid-request',
-    '"type" deve ser "buy", "sell", "adjust", "income" (provento) ou "corporate" (evento corporativo).'
+    '"type" deve ser "buy", "sell", "adjust", "income" (provento), "corporate" (evento corporativo) ou "derivative" (opção).'
   );
+}
+
+/**
+ * Campos da operação de derivativo (opção): código da série e lado são
+ * obrigatórios; call/put e ativo-base derivam do código; o vencimento é
+ * calculado pelo calendário B3 a partir da data, salvo se informado.
+ */
+/** Prefixo do card que a série precisa respeitar (ticker ou card só de opções). */
+function assetUnderlyingPrefix(asset: InvestmentRecord): string {
+  const ticker = normalizeTicker(asset.ticker || '');
+  if (ticker) return ticker.slice(0, 4);
+  // Card próprio só de opções: nome = prefixo (ex.: CXSE, B3SA).
+  return String(asset.name || '').trim().toUpperCase().slice(0, 4);
+}
+
+function assertUnderlyingMatchesAsset(
+  asset: InvestmentRecord,
+  underlying: string,
+  field: string
+): void {
+  const prefix = assetUnderlyingPrefix(asset);
+  if (prefix && underlying !== prefix) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      `"${field}" é série de ${underlying}, mas este card é ${prefix}: lance no card do ativo-base.`
+    );
+  }
+}
+
+function parseDerivativeFields(
+  asset: InvestmentRecord,
+  body: Record<string, unknown>,
+  editing: OperationRecord | null,
+  date: Date
+): {
+  derivativeCode: string;
+  derivativeSide: DerivativeSide;
+  optionType: OptionType;
+  derivativeExpiry: string;
+  derivativeUnderlying: string;
+} {
+  if (
+    hasOwnField(body, 'derivativeKind') &&
+    body.derivativeKind !== undefined &&
+    body.derivativeKind !== null &&
+    body.derivativeKind !== 'option'
+  ) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"derivativeKind" só aceita "option" (futuros não são suportados).'
+    );
+  }
+  const codeRaw =
+    hasOwnField(body, 'derivativeCode') && body.derivativeCode !== undefined
+      ? body.derivativeCode
+      : editing?.derivativeCode;
+  const parsed = parseOptionCode(codeRaw);
+  if (!parsed) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"derivativeCode" deve ser o código da série da opção (ex.: "BBASK219", "PETRJ337W2").'
+    );
+  }
+  assertUnderlyingMatchesAsset(asset, parsed.underlying, 'derivativeCode');
+  const sideRaw =
+    hasOwnField(body, 'derivativeSide') && body.derivativeSide !== undefined
+      ? body.derivativeSide
+      : editing?.derivativeSide;
+  if (sideRaw !== 'buy' && sideRaw !== 'sell') {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"derivativeSide" deve ser "buy" (compra da opção) ou "sell" (lançamento/venda).'
+    );
+  }
+  if (
+    hasOwnField(body, 'optionType') &&
+    body.optionType !== undefined &&
+    body.optionType !== null &&
+    body.optionType !== parsed.optionType
+  ) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      `"optionType" não bate com a letra do código ${parsed.code} (${parsed.optionType}).`
+    );
+  }
+  if (
+    hasOwnField(body, 'derivativeUnderlying') &&
+    body.derivativeUnderlying !== undefined &&
+    body.derivativeUnderlying !== null &&
+    String(body.derivativeUnderlying).trim().toUpperCase() !== parsed.underlying
+  ) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      `"derivativeUnderlying" não bate com o prefixo do código ${parsed.code} (${parsed.underlying}).`
+    );
+  }
+  const expiryRaw =
+    hasOwnField(body, 'derivativeExpiry') && body.derivativeExpiry !== undefined
+      ? body.derivativeExpiry
+      : editing?.derivativeCode?.toUpperCase() === parsed.code
+        ? editing?.derivativeExpiry
+        : null;
+  let derivativeExpiry: string | null = null;
+  if (expiryRaw !== null && expiryRaw !== undefined && expiryRaw !== '') {
+    if (!isIsoDay(expiryRaw)) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        '"derivativeExpiry" deve ser uma data YYYY-MM-DD válida.'
+      );
+    }
+    // Limites razoáveis: mês da letra do código (tolerância de 1 mês
+    // para antecipação por feriado em semanal W1) e janela em torno da
+    // negociação — vencimento séculos fora é erro de digitação.
+    const expiryMonth = Number(expiryRaw.slice(5, 7));
+    const monthDiff = Math.min(
+      Math.abs(expiryMonth - parsed.month),
+      12 - Math.abs(expiryMonth - parsed.month)
+    );
+    const tradeIso = toIsoDateSP(date);
+    const expiryYear = Number(expiryRaw.slice(0, 4));
+    const tradeYear = Number(tradeIso.slice(0, 4));
+    if (monthDiff > 1 || expiryYear < tradeYear - 1 || expiryYear > tradeYear + 5) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        `"derivativeExpiry" (${expiryRaw}) não é um vencimento razoável para ${parsed.code} negociada em ${tradeIso}: confira o mês da letra e o ano.`
+      );
+    }
+    derivativeExpiry = expiryRaw;
+  } else {
+    derivativeExpiry = inferOptionExpiry(parsed.code, toIsoDateSP(date));
+  }
+  if (!derivativeExpiry) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      `Não consegui calcular o vencimento de ${parsed.code}; informe "derivativeExpiry".`
+    );
+  }
+  return {
+    derivativeCode: parsed.code,
+    derivativeSide: sideRaw,
+    optionType: parsed.optionType,
+    derivativeExpiry,
+    derivativeUnderlying: parsed.underlying,
+  };
+}
+
+/** Flag manual de exercício na liquidação da ação (compra/venda). */
+function parseDerivativeExerciseCodeField(
+  asset: InvestmentRecord,
+  body: Record<string, unknown>,
+  editing: OperationRecord | null
+): string | null {
+  if (!hasOwnField(body, 'derivativeExerciseCode') || body.derivativeExerciseCode === undefined) {
+    return editing?.derivativeExerciseCode ?? null;
+  }
+  if (body.derivativeExerciseCode === null || body.derivativeExerciseCode === '') return null;
+  const parsed = parseOptionCode(body.derivativeExerciseCode);
+  if (!parsed) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"derivativeExerciseCode" deve ser o código da série exercida (ex.: "BBASK219") ou null.'
+    );
+  }
+  assertUnderlyingMatchesAsset(asset, parsed.underlying, 'derivativeExerciseCode');
+  return parsed.code;
 }
 
 function parseIncomeKindField(
@@ -2237,7 +2434,17 @@ function hydrateInvestment(id: string, data: DocumentData): InvestmentRecord {
 function hydrateOperation(id: string, data: DocumentData): OperationRecord {
   const rawType = data.type;
   const type =
-    rawType === 'sell' ? 'sell' : rawType === 'adjust' ? 'adjust' : rawType === 'income' ? 'income' : rawType === 'corporate' ? 'corporate' : 'buy';
+    rawType === 'sell'
+      ? 'sell'
+      : rawType === 'adjust'
+        ? 'adjust'
+        : rawType === 'income'
+          ? 'income'
+          : rawType === 'corporate'
+            ? 'corporate'
+            : rawType === 'derivative'
+              ? 'derivative'
+              : 'buy';
   return {
     id,
     userId: String(data.userId || ''),
@@ -2264,6 +2471,25 @@ function hydrateOperation(id: string, data: DocumentData): OperationRecord {
       typeof data.corporateKind === 'string' &&
       (CORPORATE_KINDS as readonly string[]).includes(data.corporateKind)
         ? (data.corporateKind as CorporateKind)
+        : null,
+    derivativeKind: data.derivativeKind === 'option' ? 'option' : null,
+    derivativeCode:
+      typeof data.derivativeCode === 'string' && parseOptionCode(data.derivativeCode)
+        ? String(data.derivativeCode).toUpperCase()
+        : null,
+    derivativeSide:
+      data.derivativeSide === 'buy' || data.derivativeSide === 'sell'
+        ? data.derivativeSide
+        : null,
+    optionType:
+      data.optionType === 'call' || data.optionType === 'put' ? data.optionType : null,
+    derivativeExpiry: isIsoDay(data.derivativeExpiry) ? data.derivativeExpiry : null,
+    derivativeUnderlying:
+      typeof data.derivativeUnderlying === 'string' ? data.derivativeUnderlying : null,
+    derivativeExerciseCode:
+      typeof data.derivativeExerciseCode === 'string' &&
+      parseOptionCode(data.derivativeExerciseCode)
+        ? String(data.derivativeExerciseCode).toUpperCase()
         : null,
     source:
       typeof data.source === 'string' && (OPERATION_SOURCES as readonly string[]).includes(data.source)
@@ -2292,6 +2518,13 @@ function serializeOperation(op: OperationRecord) {
     correctionQuantity: op.correctionQuantity ?? null,
     incomeKind: op.incomeKind ?? null,
     corporateKind: op.corporateKind ?? null,
+    derivativeKind: op.derivativeKind ?? null,
+    derivativeCode: op.derivativeCode ?? null,
+    derivativeSide: op.derivativeSide ?? null,
+    optionType: op.optionType ?? null,
+    derivativeExpiry: op.derivativeExpiry ?? null,
+    derivativeUnderlying: op.derivativeUnderlying ?? null,
+    derivativeExerciseCode: op.derivativeExerciseCode ?? null,
     // Origem resolvida: operação antiga sem o campo é inferida
     // (reconstrução/importação B3 = 'b3', resto = 'manual').
     source: operationSource(op),
@@ -2357,6 +2590,45 @@ function serializeInvestment(
         metrics.tesouroCurve?.markToMarketDiffPct != null
           ? round2(metrics.tesouroCurve.markToMarketDiffPct)
           : null,
+      // Opções ligadas ao papel: séries, prêmio lançado/comprado,
+      // vencimento/encerramento e ganho/perda realizado (total do papel).
+      derivatives: metrics.derivatives
+        ? {
+            totalRealized: round2(metrics.derivatives.totalRealized),
+            series: metrics.derivatives.series.map((series) => ({
+              code: series.code,
+              underlying: series.underlying,
+              optionType: series.optionType,
+              expiry: series.expiry,
+              weekly: series.weekly,
+              premiumBought: round2(series.premiumBought),
+              premiumSold: round2(series.premiumSold),
+              openQuantity: series.openQuantity,
+              realizedResult: round2(series.realizedResult),
+              dayTradeResult: round2(series.dayTradeResult),
+              status: series.status,
+              closedAt: series.closedAt,
+              exercise: series.exercise
+                ? {
+                    date: series.exercise.date,
+                    exerciseDate: series.exercise.exerciseDate,
+                    quantity: series.exercise.quantity,
+                    premiumAdjustment: round2(series.exercise.premiumAdjustment),
+                    flagged: series.exercise.flagged,
+                  }
+                : null,
+              exercises: series.exercises.map((exercise) => ({
+                date: exercise.date,
+                exerciseDate: exercise.exerciseDate,
+                quantity: exercise.quantity,
+                premiumAdjustment: round2(exercise.premiumAdjustment),
+                flagged: exercise.flagged,
+              })),
+              warnings: series.warnings,
+            })),
+            warnings: metrics.derivatives.warnings,
+          }
+        : null,
     },
     quantity: metrics.quantity,
     averagePrice: metrics.averagePrice,
@@ -2737,6 +3009,80 @@ export async function parseOperationDraft(
     ? contractedRateParsed.value.value
     : editing?.contractedRate ?? null;
 
+  if (type === 'derivative') {
+    // Opção ligada ao ativo-base: prêmio por quantidade, sem mexer na
+    // posição/preço médio da ação. Futuros fora (derivativeKind 'option').
+    if (!isTickerInvestment(asset.type)) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        'Operação de derivativo (opção) só vale em ação, FII ou ETF (o ativo-base).'
+      );
+    }
+    if (contractedRateParsed.value.value !== null) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        '"contractedRate" não vale para derivativo ("derivative").'
+      );
+    }
+    const fields = parseDerivativeFields(asset, body, editing, date);
+    const qtyRaw =
+      hasOwnField(body, 'quantity') && hasValue(body.quantity)
+        ? body.quantity
+        : editing
+          ? editing.quantity
+          : undefined;
+    if (qtyRaw === undefined) {
+      throw new ApiError(400, 'invalid-request', 'O campo "quantity" é obrigatório.');
+    }
+    const quantity = readPositiveNumber(qtyRaw, 'quantity');
+    const amountExplicit = hasOwnField(body, 'amount') && hasValue(body.amount);
+    const priceExplicit = hasOwnField(body, 'unitPrice') && hasValue(body.unitPrice);
+    let unitPrice: number;
+    let amount: number;
+    if (amountExplicit && priceExplicit) {
+      amount = round2(readPositiveNumber(body.amount, 'amount'));
+      unitPrice = readPositiveNumber(body.unitPrice, 'unitPrice');
+      if (Math.abs(round2(quantity * unitPrice) - amount) > 0.01) {
+        throw new ApiError(
+          400,
+          'invalid-request',
+          'Informe só "amount" ou só "unitPrice" para a opção, ou valores consistentes (quantity × unitPrice = amount).'
+        );
+      }
+    } else if (amountExplicit) {
+      amount = round2(readPositiveNumber(body.amount, 'amount'));
+      unitPrice = round8(amount / quantity);
+    } else {
+      const priceRaw = priceExplicit
+        ? body.unitPrice
+        : editing
+          ? editing.unitPrice
+          : undefined;
+      if (priceRaw === undefined) {
+        throw new ApiError(
+          400,
+          'invalid-request',
+          'Informe "unitPrice" (prêmio por opção) ou "amount" (prêmio total).'
+        );
+      }
+      unitPrice = readPositiveNumber(priceRaw, 'unitPrice');
+      amount = round2(quantity * unitPrice);
+    }
+    return {
+      type,
+      date,
+      dateProvided,
+      quantity,
+      unitPrice,
+      amount,
+      quotaDate: null,
+      contractedRate: null,
+      ...fields,
+    };
+  }
+
   if (type === 'corporate') {
     // Evento corporativo: quantity é o delta de quantidade (bônus/split
     // somam, grupamento subtrai), amount/unitPrice zerados, custo preservado.
@@ -3005,6 +3351,10 @@ export async function parseOperationDraft(
       amount,
       quotaDate: editing?.quotaDate ?? null,
       contractedRate: isTesouroAsset && type === 'buy' ? contractedRate : null,
+      derivativeExerciseCode:
+        type === 'buy' || type === 'sell'
+          ? parseDerivativeExerciseCodeField(asset, body, editing)
+          : null,
     };
   }
 
@@ -3708,6 +4058,17 @@ async function handleCreateInvestmentOperation(
     if (draft.adjustMode) opData.adjustMode = draft.adjustMode;
     if (draft.type === 'income') opData.incomeKind = draft.incomeKind ?? 'other';
     if (draft.type === 'corporate') opData.corporateKind = draft.corporateKind ?? 'bonus';
+    if (draft.type === 'derivative') {
+      opData.derivativeKind = 'option';
+      opData.derivativeCode = draft.derivativeCode;
+      opData.derivativeSide = draft.derivativeSide;
+      opData.optionType = draft.optionType;
+      opData.derivativeExpiry = draft.derivativeExpiry;
+      opData.derivativeUnderlying = draft.derivativeUnderlying;
+    }
+    if (draft.derivativeExerciseCode) {
+      opData.derivativeExerciseCode = draft.derivativeExerciseCode;
+    }
     opData.source = parseSourceField(
       body,
       externalId.startsWith('recon2026-') ? 'b3' : 'manual'
@@ -3764,6 +4125,14 @@ export function buildOperationUpdates(
     // mantinha o incomeKind antigo (ou nenhum) no documento.
     incomeKind: draft.type === 'income' ? draft.incomeKind ?? 'other' : null,
     corporateKind: draft.type === 'corporate' ? draft.corporateKind ?? 'bonus' : null,
+    derivativeKind: draft.type === 'derivative' ? 'option' : null,
+    derivativeCode: draft.type === 'derivative' ? draft.derivativeCode ?? null : null,
+    derivativeSide: draft.type === 'derivative' ? draft.derivativeSide ?? null : null,
+    optionType: draft.type === 'derivative' ? draft.optionType ?? null : null,
+    derivativeExpiry: draft.type === 'derivative' ? draft.derivativeExpiry ?? null : null,
+    derivativeUnderlying:
+      draft.type === 'derivative' ? draft.derivativeUnderlying ?? null : null,
+    derivativeExerciseCode: draft.derivativeExerciseCode ?? null,
     correctionValue: draft.correctionValue ?? null,
     correctionQuantity: draft.correctionQuantity ?? null,
     updatedAt: now,

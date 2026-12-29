@@ -114,6 +114,7 @@ import {
   b3ProposalDocId,
   chunkB3Writes,
   b3ProposalAssetKey,
+  b3ProposalUnitPrice,
   resolveB3WriteQuantities,
   type B3InitialPosition,
   type B3Proposal,
@@ -981,13 +982,22 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         Number(editingOperation.unitPrice) > 0
     );
     const shouldConvertFund =
-      isFund && payload.type !== 'income' && (!editingOperation || editingQuotaFund);
+      isFund &&
+      payload.type !== 'income' &&
+      payload.type !== 'derivative' &&
+      (!editingOperation || editingQuotaFund);
 
     let conversion: FundConversion | null = null;
     let tesouroConversion: TesouroConversion | null = null;
     const tesouroRef =
       asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro) ? asset.tesouro : null;
-    if (tesouroRef && payload.type !== 'adjust' && payload.type !== 'income' && !(payload.quantity > 0)) {
+    if (
+      tesouroRef &&
+      payload.type !== 'adjust' &&
+      payload.type !== 'income' &&
+      payload.type !== 'derivative' &&
+      !(payload.quantity > 0)
+    ) {
       tesouroConversion = await getTesouroConversion(tesouroRef, payload.date, payload.amount);
       if (payload.type === 'sell') {
         const baseOps = editingOperation
@@ -1042,6 +1052,16 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         contractedRate: tesouroRef ? payload.contractedRate ?? null : null,
         adjustMode: payload.adjustMode,
         incomeKind: payload.incomeKind ?? null,
+        derivativeKind: payload.type === 'derivative' ? 'option' : null,
+        derivativeCode: payload.derivativeCode ?? null,
+        derivativeSide: payload.derivativeSide ?? null,
+        optionType: payload.optionType ?? null,
+        derivativeExpiry: payload.derivativeExpiry ?? null,
+        derivativeUnderlying: payload.derivativeUnderlying ?? null,
+        derivativeExerciseCode:
+          payload.derivativeExerciseCode !== undefined
+            ? payload.derivativeExerciseCode
+            : editingOperation?.derivativeExerciseCode ?? null,
         editing: Boolean(editingOperation),
       });
       if (editingOperation) {
@@ -1086,7 +1106,9 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           message:
             payload.type === 'income'
               ? 'Provento registrado com sucesso.'
-              : payload.type === 'buy'
+              : payload.type === 'derivative'
+                ? 'Opção registrada com sucesso.'
+                : payload.type === 'buy'
                 ? `${info.buyLabel} registrada com sucesso.`
                 : `${info.sellLabel} registrada com sucesso.`,
         });
@@ -1162,17 +1184,20 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         type: proposal.kind,
         date: Timestamp.fromDate(new Date(y, m - 1, d, 12, 0, 0, 0)),
         quantity: writeQuantities.get(proposal.rowIndex) ?? proposal.quantity,
-        unitPrice:
-          proposal.unitPrice > 0
-            ? proposal.unitPrice
-            : proposal.quantity > 0
-              ? Math.round((proposal.amount / proposal.quantity) * 1e8) / 1e8
-              : 0,
+        unitPrice: b3ProposalUnitPrice(proposal),
         amount: proposal.amount,
         source: 'b3',
         createdAt: Timestamp.now(),
       };
       if (proposal.kind === 'income') opData.incomeKind = proposal.incomeKind ?? 'other';
+      if (proposal.kind === 'derivative') {
+        opData.derivativeKind = 'option';
+        opData.derivativeCode = proposal.derivativeCode;
+        opData.derivativeSide = proposal.derivativeSide;
+        opData.optionType = proposal.optionType;
+        opData.derivativeExpiry = proposal.derivativeExpiry;
+        opData.derivativeUnderlying = proposal.derivativeUnderlying;
+      }
       if (proposal.kind === 'corporate') {
         opData.corporateKind = proposal.corporateKind ?? 'bonus';
         opData.amount = 0;
@@ -2013,6 +2038,16 @@ function AssetCard({
                 : ''}
             </p>
           )}
+          {metrics.derivatives && (
+            <p
+              className={cn(
+                'text-[10px] font-semibold',
+                pnlToneClass(metrics.derivatives.totalRealized)
+              )}
+            >
+              Opções realizadas: {formatSignedCurrency(metrics.derivatives.totalRealized, formatCurrency)}
+            </p>
+          )}
           {metrics.incomeYear > 0 && (
             <p className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
               Proventos no ano: {formatCurrency(metrics.incomeYear)}
@@ -2342,6 +2377,69 @@ function InvestmentDetailModal({
             </div>
           )}
 
+          {/* Derivativos (opções) ligados ao papel */}
+          {metrics.derivatives && (
+            <div className="px-4 py-3 rounded-xl bg-amber-50/60 dark:bg-amber-900/10 border border-amber-100 dark:border-amber-800/40 text-sm space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <span className="font-bold text-slate-800 dark:text-slate-100">Derivativos</span>
+                <span className={cn('font-bold', pnlToneClass(metrics.derivatives.totalRealized))}>
+                  {formatSignedCurrency(metrics.derivatives.totalRealized, formatCurrency)}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                Total realizado do papel (zeragem e vencimento/pó; prêmio exercido ajusta a
+                ação). Opção não mexe na quantidade/preço médio. Futuros não são suportados
+                (limitação).
+              </p>
+              <div className="space-y-1.5">
+                {metrics.derivatives.series.map((series) => (
+                  <div
+                    key={`${series.code}-${series.expiry}`}
+                    className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs text-slate-600 dark:text-slate-300"
+                  >
+                    <span className="font-bold text-slate-800 dark:text-slate-100">
+                      {series.code}
+                    </span>
+                    <span>{series.optionType === 'call' ? 'Call' : 'Put'}</span>
+                    <span>vence {formatIsoDateBR(series.expiry)}</span>
+                    {series.premiumSold > 0 && (
+                      <span>lançado {formatCurrency(series.premiumSold)}</span>
+                    )}
+                    {series.premiumBought > 0 && (
+                      <span>comprado {formatCurrency(series.premiumBought)}</span>
+                    )}
+                    <span>
+                      {series.status === 'open'
+                        ? `aberta ${formatQuantity(Math.abs(series.openQuantity))} un. (${series.openQuantity < 0 ? 'lançada' : 'comprada'})`
+                        : series.status === 'closed'
+                          ? `encerrada${series.closedAt ? ` em ${formatIsoDateBR(series.closedAt)}` : ''}`
+                          : series.status === 'exercised'
+                            ? `exercida em ${formatIsoDateBR(series.exercise?.exerciseDate)} (liquidação em ${formatIsoDateBR(series.exercise?.date)})`
+                            : series.status === 'partial_exercise'
+                              ? 'exercício parcial + pó no restante'
+                              : series.status === 'provisional_expiry'
+                                ? 'vencida — pó provisório (aguardando liquidação)'
+                                : 'vencida (pó)'}
+                    </span>
+                    <span className={cn('font-bold', pnlToneClass(series.realizedResult))}>
+                      {formatSignedCurrency(series.realizedResult, formatCurrency)}
+                    </span>
+                    {series.warnings.map((warning) => (
+                      <span key={warning} className="w-full text-[11px] text-amber-700 dark:text-amber-300">
+                        {warning}
+                      </span>
+                    ))}
+                  </div>
+                ))}
+              </div>
+              {metrics.derivatives.warnings.map((warning) => (
+                <p key={warning} className="text-[11px] text-amber-700 dark:text-amber-300">
+                  {warning}
+                </p>
+              ))}
+            </div>
+          )}
+
           {/* Cotação (renda variável) */}
           {info.usesQuotes && (
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-900/10 border border-indigo-100 dark:border-indigo-800/40 text-xs text-slate-600 dark:text-slate-300">
@@ -2623,6 +2721,16 @@ function InvestmentDetailModal({
               <Plus className="w-4 h-4" />
               Provento
             </button>
+            {info.usesQuotes && (
+              <button
+                type="button"
+                onClick={() => onNewOperation('derivative')}
+                className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                Opção
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onNewOperation('adjust')}
@@ -2675,6 +2783,7 @@ function InvestmentDetailModal({
                   const isAdjust = operation.type === 'adjust';
                   const isIncome = operation.type === 'income';
                   const isCorporate = operation.type === 'corporate';
+                  const isDerivative = operation.type === 'derivative';
                   return (
                     <div
                       key={operation.id}
@@ -2687,7 +2796,9 @@ function InvestmentDetailModal({
                               'text-[10px] font-bold px-2 py-0.5 rounded-full',
                               isAdjust
                                 ? 'bg-violet-50 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300'
-                                : isIncome
+                                : isDerivative
+                                  ? 'bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+                                  : isIncome
                                   ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
                                   : isBuy
                                   ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
@@ -2698,7 +2809,11 @@ function InvestmentDetailModal({
                               ? operation.adjustMode === 'initial'
                                 ? 'Redefinir posição'
                                 : 'Corrigir quantidade'
-                              : isCorporate
+                              : isDerivative
+                                ? `Opção ${operation.derivativeCode || ''} · ${
+                                    operation.derivativeSide === 'sell' ? 'lançamento' : 'compra'
+                                  }`
+                                : isCorporate
                                 ? CORPORATE_KIND_LABEL[operation.corporateKind ?? 'bonus']
                                 : isIncome
                                 ? INCOME_KIND_LABEL[operation.incomeKind ?? 'other']
@@ -2719,7 +2834,9 @@ function InvestmentDetailModal({
                           </span>
                         </div>
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                          {isCorporate ? (
+                          {isDerivative ? (
+                            `${operation.optionType === 'put' ? 'Put' : 'Call'} · ${formatQuantity(operation.quantity)} un. × prêmio ${formatCurrency(operation.unitPrice)} · vence ${formatIsoDateBR(operation.derivativeExpiry)}`
+                          ) : isCorporate ? (
                             `${operation.corporateKind === 'reverse_split' ? '−' : '+'}${formatQuantity(operation.quantity)} un. · custo total preservado, preço médio recalculado`
                           ) : isIncome ? (
                             'Provento recebido (retorno, não é aporte)'
@@ -2772,14 +2889,18 @@ function InvestmentDetailModal({
                             'text-sm font-bold',
                             isAdjust
                               ? 'text-violet-600 dark:text-violet-400'
-                              : isIncome
+                              : isIncome || (isDerivative && operation.derivativeSide === 'sell')
                                 ? 'text-emerald-600 dark:text-emerald-400'
                                 : isBuy
                                 ? 'text-slate-900 dark:text-slate-100'
                                 : 'text-rose-600 dark:text-rose-400'
                           )}
                         >
-                          {isBuy || isIncome ? '+ ' : isAdjust ? '' : '- '}
+                          {isBuy || isIncome || (isDerivative && operation.derivativeSide === 'sell')
+                            ? '+ '
+                            : isAdjust
+                              ? ''
+                              : '- '}
                           {formatCurrency(operation.amount)}
                         </span>
                         <button

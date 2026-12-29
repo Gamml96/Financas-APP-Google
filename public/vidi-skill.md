@@ -241,7 +241,7 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - Operações: `GET|POST /investments/:id/operations`,
   `GET|PATCH|DELETE /investments/:id/operations/:operationId`.
   Criar: `{ "type": "buy", "date": "2026-12-23", "quantity": 40, "unitPrice": 142.45, "amount": 5698 }`
-  (`type`: `buy`, `sell`, `adjust`, `income` ou `corporate`).
+  (`type`: `buy`, `sell`, `adjust`, `income`, `corporate` ou `derivative`).
   A operação devolve `source`: `"b3"` (importada do extrato da B3) ou
   `"manual"` (lançada à mão/pela API; padrão ao criar). Aceita `source`
   no POST/PATCH para marcar a origem; operação antiga sem o campo é
@@ -276,7 +276,40 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   zerados e o custo total é preservado — o preço médio recalcula na
   proporção. Não é aporte nem venda e não entra como fluxo na
   rentabilidade.
-
+- **Opção/derivativo** (`type: "derivative"`): opção ligada ao card do
+  ativo-base (ex.: série `BBASK219` no card BBAS3), sem mexer na
+  quantidade/preço médio da ação. Criar:
+  `{ "type": "derivative", "date": "2025-10-17", "quantity": 300,
+  "unitPrice": 0.31, "derivativeCode": "BBASK219",
+  "derivativeSide": "sell" }` (`derivativeSide`: `sell` = lançamento,
+  `buy` = compra; `unitPrice` é o prêmio por opção, ou informe `amount`
+  com o prêmio total; a data precisa ser anterior ao vencimento da
+  série — `BBASK219` vence em novembro, então lançar em dezembro
+  inferiria o ano seguinte). `optionType` (`call`/`put`),
+  `derivativeUnderlying` e `derivativeExpiry` (vencimento pelo
+  calendário B3: mensal na 3ª sexta, semanal `W1/W2/W4/W5`, feriado
+  antecipa; semanal só infere até ~6 semanas) derivam do código/data —
+  só informe para corrigir. Restrições: a raiz da série precisa bater
+  com o ticker do card (série de outro papel é rejeitada; raiz pode ter
+  dígito, ex.: `B3SA`), `derivativeExpiry` precisa ser vencimento
+  razoável da série (mês da letra, ano próximo da negociação) e
+  `derivativeExerciseCode` idem, só em compra/venda da ação do mesmo
+  papel. `derivativeKind` só aceita `"option"`: **futuros não são
+  suportados** (limitação). Posição aberta no vencimento vira pó
+  (lançador ganha o prêmio, comprador perde), apurado só depois da
+  janela de liquidação (D+4 úteis; antes fica provisório com aviso);
+  exercício não é pó — o prêmio ajusta o custo/valor de venda da ação
+  liquidada (detecção automática provável ou flag
+  `derivativeExerciseCode` na compra/venda da ação, inclusive
+  exercício antecipado/fora da janela). No IR, o resultado entra na
+  caixa comum (15%, sem isenção de R$ 20 mil) no mês do
+  encerramento/vencimento; day trade de opção na caixa day trade;
+  venda por exercício tributa 15% no mês do exercício, fora da isenção
+  de R$ 20 mil. A posição devolve `position.derivatives` com as séries
+  (código, call/put, vencimento, prêmio lançado/comprado, status —
+  inclusive `provisional_expiry` —, exercícios e avisos) e
+  `totalRealized` do papel. Série sem ativo-base cadastrado pode viver
+  num card próprio só de opções (nome = prefixo, ex.: `CXSE`).
 ## Erros comuns
 
 - `401 missing-credentials` / `invalid-key` — chave ausente, errada ou revogada.

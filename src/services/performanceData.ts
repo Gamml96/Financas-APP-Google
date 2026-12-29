@@ -23,6 +23,7 @@ import {
   type BenchmarkPoint,
   type DailyPoint,
   type PerformanceAssetInput,
+  type PerformanceOperation,
   type PerformanceAssetType,
   type PerformancePeriod,
   type PortfolioPerformance,
@@ -40,6 +41,7 @@ import {
 import { isValidCnpj, normalizeCnpj } from './investmentFunds';
 import { isValidTesouroBondRef, tesouroBondKey } from './tesouro';
 import { normalizeTicker } from './investmentQuotes';
+import { analyzeDerivatives } from './derivatives';
 import {
   adjustModeOf,
   isTickerInvestment,
@@ -314,17 +316,40 @@ export function buildPerformanceInputs(
 
   for (const asset of assets) {
     const ops = operationsByAsset.get(asset.id) || [];
-    const operations = ops
+    // Derivativos: a operação de opção não entra como fluxo; o resultado
+    // realizado (zeragem/pó) entra como retorno em caixa no mês em que
+    // realiza, e o prêmio exercido ajusta o valor da compra/venda da ação.
+    const derivativeAnalysis = analyzeDerivatives(ops, to);
+    const operations: PerformanceOperation[] = ops
+      .filter((op) => op.type !== 'derivative')
       .map((op) => ({
-        type: op.type,
+        type: op.type as PerformanceOperation['type'],
         date: toIsoDate(op.date),
         quantity: Number(op.quantity) || 0,
-        amount: Math.abs(Number(op.amount) || 0),
+        amount:
+          Math.abs(Number(op.amount) || 0) +
+          (op.type === 'buy' || op.type === 'sell'
+            ? derivativeAnalysis.stockAdjustments.get(op.id) || 0
+            : 0),
         unitPrice: Number(op.unitPrice) || null,
         adjustMode: op.type === 'adjust' ? adjustModeOf(op) : null,
         corporateKind: op.type === 'corporate' ? op.corporateKind ?? null : null,
       }))
       .filter((op) => op.date && op.date <= to);
+    for (const event of derivativeAnalysis.events) {
+      if (event.date > to) continue;
+      operations.push({
+        type: 'derivative',
+        date: event.date,
+        quantity: event.quantity,
+        amount: event.result,
+        unitPrice: null,
+        adjustMode: null,
+        corporateKind: null,
+      });
+    }
+    operations.sort((a, b) => a.date.localeCompare(b.date));
+    const hasDerivativeGain = derivativeAnalysis.events.length > 0;
 
     const input: PerformanceAssetInput = { id: asset.id, type: asset.type, operations };
 
@@ -332,9 +357,10 @@ export function buildPerformanceInputs(
       const ticker = normalizeTicker(asset.ticker || '');
       const series = ticker ? history.series[ticker] : undefined;
       if (!ticker) {
-        excludedReasons[asset.id] = 'sem ticker cadastrado';
+        // Card só de opções (sem base): entra pelo ganho em caixa.
+        if (!hasDerivativeGain) excludedReasons[asset.id] = 'sem ticker cadastrado';
       } else if (!series || series.points.length === 0) {
-        excludedReasons[asset.id] = 'sem histórico de cotação';
+        if (!hasDerivativeGain) excludedReasons[asset.id] = 'sem histórico de cotação';
       } else {
         input.prices = toPricePoints(series.points);
         // Provento registrado: adjclose só até o primeiro registro;
@@ -458,7 +484,13 @@ export function performanceSignature(
     .map(
       (op) =>
         `${op.investmentId}:${op.type}:${toIsoDate(op.date)}:${num(op.quantity)}:${num(op.unitPrice)}:${num(op.amount)}:${
-          op.type === 'adjust' ? adjustModeOf(op) : op.type === 'corporate' ? op.corporateKind ?? '' : ''
+          op.type === 'adjust'
+            ? adjustModeOf(op)
+            : op.type === 'corporate'
+              ? op.corporateKind ?? ''
+              : op.type === 'derivative'
+                ? `${op.derivativeCode ?? ''}/${op.derivativeSide ?? ''}/${op.derivativeExpiry ?? ''}`
+                : op.derivativeExerciseCode ?? ''
         }`
     )
     .sort()

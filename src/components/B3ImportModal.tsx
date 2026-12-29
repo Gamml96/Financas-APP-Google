@@ -64,6 +64,11 @@ function kindLabel(proposal: B3Proposal): string {
   if (proposal.kind === 'sell') return 'Venda/resgate';
   if (proposal.kind === 'income') return INCOME_KIND_LABEL[proposal.incomeKind ?? 'other'];
   if (proposal.kind === 'corporate') return CORPORATE_KIND_LABEL[proposal.corporateKind ?? 'bonus'];
+  if (proposal.kind === 'derivative') {
+    return `Opção ${proposal.derivativeCode || ''} · ${
+      proposal.derivativeSide === 'sell' ? 'lançamento' : 'compra'
+    } (${proposal.optionType === 'put' ? 'put' : 'call'})`;
+  }
   if (proposal.kind === 'transfer') return 'Transferência';
   return proposal.movement || 'Movimentação';
 }
@@ -82,6 +87,7 @@ const TYPE_FILTERS: Array<{ value: B3ProposalTypeFilter; label: string }> = [
   { value: 'reimbursement', label: 'Reembolso' },
   { value: 'buy', label: 'Compras' },
   { value: 'sell', label: 'Vendas' },
+  { value: 'derivative', label: 'Opções' },
   { value: 'corporate', label: 'Eventos corporativos' },
   { value: 'transfer_ignored', label: 'Transferências/ignorados' },
 ];
@@ -348,7 +354,7 @@ export function B3ImportModal({
                 </button>
                 <span className="text-slate-400 dark:text-slate-500">
                   {reconstruction
-                    ? 'Simulação cronológica antes de gravar; fundos/CDB ficam manuais, opções/futuros fora.'
+                    ? 'Simulação cronológica antes de gravar; fundos/CDB ficam manuais e futuros fora; opções entram ligadas ao ativo-base, sem mexer na posição.'
                     : 'Evento corporativo fica em revisão: aplicar sobre snapshot pode duplicar.'}
                 </span>
               </div>
@@ -373,7 +379,7 @@ export function B3ImportModal({
                     </div>
                   ))}
                   {reconstructionSim.excluded.length > 0 && (
-                    <p className="text-[11px] text-slate-400">{reconstructionSim.excluded.length} itens fora da reconstrução (fundos/CDB/Tesouro manual, opções/futuros, duplicados/ignorados).</p>
+                    <p className="text-[11px] text-slate-400">{reconstructionSim.excluded.length} itens fora da reconstrução (fundos/CDB/Tesouro manual, futuros, duplicados/ignorados).</p>
                   )}
                 </div>
               )}
@@ -490,8 +496,15 @@ export function B3ImportModal({
                           {proposal.unitPrice > 0
                             ? ` × ${formatCurrency(proposal.unitPrice)}`
                             : ''}
+                          {proposal.kind === 'derivative' && proposal.derivativeExpiry
+                            ? ` · vence ${formatDateBR(proposal.derivativeExpiry)}`
+                            : ''}
+                          {proposal.kind === 'derivative' ? ' · prêmio' : ''}
                           {proposal.institution ? ` · ${proposal.institution}` : ''}
                         </p>
+                        <span className="inline-block mt-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 dark:bg-sky-900/30 dark:text-sky-300">
+                          B3
+                        </span>
                         {proposal.reason && (
                           <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
                             {proposal.reason}
