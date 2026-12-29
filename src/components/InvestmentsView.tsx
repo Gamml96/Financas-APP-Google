@@ -25,6 +25,7 @@ import {
   ArrowDown,
   ArrowUpDown,
   SlidersHorizontal,
+  Search,
 } from 'lucide-react';
 import {
   collection,
@@ -44,6 +45,7 @@ import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import {
   CORPORATE_KIND_LABEL,
   INCOME_KIND_LABEL,
+  operationSource,
   INVESTMENT_TYPE_INFO,
   INVESTMENT_TYPE_ORDER,
   type Investment,
@@ -63,6 +65,13 @@ import {
 } from '../services/investments';
 import { normalizeTicker, loadCachedQuotes, fetchQuotes, type Quote } from '../services/investmentQuotes';
 import { assetDisplayLabel, assetDisplayName } from '../services/assetDisplayName';
+import {
+  POSITION_FILTER_LABEL,
+  POSITION_FILTER_ORDER,
+  countPositions,
+  filterPositions,
+  type PositionFilter,
+} from '../services/positionFilter';
 import {
   estimateFixedIncome,
   estimateFixedIncomeQuotas,
@@ -98,6 +107,7 @@ import {
   type TesouroBondRef,
 } from '../services/tesouro';
 import { buildOperationDocData, operationSaveErrorMessage } from '../services/operationSave';
+import { findExistingAsset } from '../services/assetIdentity';
 import { B3ImportModal } from './B3ImportModal';
 import {
   b3AssetDocId,
@@ -352,6 +362,9 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   const [perfClassFilter, setPerfClassFilter] = useState<PerformanceClassFilter>('all');
 
   const [viewMode, setViewMode] = useState<InvestmentsViewMode>(readInitialInvestmentsViewMode);
+  // Filtro de posições: padrão Ativas, encerradas só quando pedidas
+  const [positionFilter, setPositionFilter] = useState<PositionFilter>('active');
+  const [assetSearch, setAssetSearch] = useState('');
   const [tableSort, setTableSort] = useState<InvestmentSortState>({ key: 'name', direction: 'asc' });
 
   useEffect(() => {
@@ -696,7 +709,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   const sparkByAsset = useMemo(() => {
     const map = new Map<
       string,
-      { points: Array<{ date: string; index: number }>; returnPct: number; excluded: boolean; amountOnly: boolean }
+      { points: Array<{ date: string; index: number }>; returnPct: number; excluded: boolean; amountOnly: boolean; estimated: boolean }
     >();
     if (!performanceState.data) return map;
     for (const assetSeries of performanceState.data.assets) {
@@ -707,6 +720,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         returnPct: spark.returnPct,
         excluded: assetSeries.excluded,
         amountOnly: Boolean(assetSeries.amountOnly),
+        estimated: Boolean(assetSeries.estimated),
       });
     }
     return map;
@@ -744,6 +758,30 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       return cmp * direction;
     });
   }, [assets, metricsByAsset, tableSort]);
+
+  const positionItems = useMemo(
+    () =>
+      assets.map((asset) => ({
+        asset,
+        quantity: metricsByAsset.get(asset.id)?.quantity ?? 0,
+        hasHistory: (operationsByAsset.get(asset.id) || []).length > 0,
+      })),
+    [assets, metricsByAsset, operationsByAsset]
+  );
+  const positionCounts = useMemo(() => countPositions(positionItems), [positionItems]);
+  const visibleAssetIds = useMemo(
+    () => new Set(filterPositions(positionItems, positionFilter, assetSearch).map((item) => item.asset.id)),
+    [positionItems, positionFilter, assetSearch]
+  );
+  const visibleSortedAssets = useMemo(
+    () => sortedAssets.filter((asset) => visibleAssetIds.has(asset.id)),
+    [sortedAssets, visibleAssetIds]
+  );
+  const visibleTableAssets = useMemo(
+    () => tableAssets.filter((asset) => visibleAssetIds.has(asset.id)),
+    [tableAssets, visibleAssetIds]
+  );
+  const isSearching = assetSearch.trim().length > 0;
 
   const handleTableSort = (key: InvestmentSortKey) => {
     setTableSort((prev) =>
@@ -812,6 +850,16 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       };
     }
 
+    const existingAsset = assetBeingEdited
+      ? null
+      : findExistingAsset(assets, {
+          type: payload.type,
+          ticker: payload.ticker,
+          fundCnpj: fundCnpjDigits,
+          fundSubclass: fundSubclassValue,
+          tesouro: tesouroRef,
+        });
+
     try {
       if (assetBeingEdited) {
         await updateDoc(doc(db, 'investments', assetBeingEdited.id), {
@@ -829,6 +877,42 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           updatedAt: Timestamp.now(),
         });
         setFeedback({ type: 'success', message: 'Investimento atualizado.' });
+      } else if (existingAsset) {
+        // Papel já existe (ativa ou encerrada): nada de card duplicado —
+        // a compra inicial entra no card atual, reabrindo se encerrada.
+        const existing = existingAsset;
+        const label = assetDisplayLabel(existing);
+        const wasClosed =
+          (metricsByAsset.get(existing.id)?.quantity ?? 0) <= 1e-9 &&
+          (operationsByAsset.get(existing.id) || []).length > 0;
+        if (convertedInitial) {
+          await addDoc(collection(db, 'investmentOperations'), {
+            userId,
+            investmentId: existing.id,
+            type: convertedInitial.type,
+            date: Timestamp.fromDate(convertedInitial.date),
+            quantity: convertedInitial.quantity,
+            unitPrice: convertedInitial.unitPrice,
+            amount: convertedInitial.amount,
+            ...(convertedInitial.quotaDate ? { quotaDate: convertedInitial.quotaDate } : {}),
+            ...(convertedInitial.contractedRate != null
+              ? { contractedRate: convertedInitial.contractedRate }
+              : {}),
+            source: 'manual',
+            createdAt: Timestamp.now(),
+          });
+          setFeedback({
+            type: 'success',
+            message: wasClosed
+              ? `Você já tinha ${label} (posição encerrada) — compra lançada no card existente e posição reaberta.`
+              : `Você já tem ${label} — compra lançada no card existente, sem duplicar.`,
+          });
+        } else {
+          setFeedback({
+            type: 'success',
+            message: `Você já tem ${label} — nenhum card novo criado. Lance a compra dentro do card dele.`,
+          });
+        }
       } else {
         const assetRef = doc(collection(db, 'investments'));
         const batch = writeBatch(db);
@@ -864,6 +948,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
             ...(convertedInitial.contractedRate != null
               ? { contractedRate: convertedInitial.contractedRate }
               : {}),
+            source: 'manual',
             createdAt: Timestamp.now(),
           });
         }
@@ -1083,6 +1168,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
               ? Math.round((proposal.amount / proposal.quantity) * 1e8) / 1e8
               : 0,
         amount: proposal.amount,
+        source: 'b3',
         createdAt: Timestamp.now(),
       };
       if (proposal.kind === 'income') opData.incomeKind = proposal.incomeKind ?? 'other';
@@ -1127,6 +1213,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
             quantity: initial.quantity,
             unitPrice: initial.cost && initial.quantity > 0 ? initial.cost / initial.quantity : 0,
             amount: initial.cost || 0,
+            source: 'b3',
             createdAt: Timestamp.now(),
           },
         });
@@ -1444,7 +1531,9 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
               <div className="flex flex-wrap items-center gap-3">
                 <div className="text-right">
                   <span className="text-xs text-slate-400 dark:text-slate-500">
-                    {assets.length} {assets.length === 1 ? 'ativo' : 'ativos'}
+                    {visibleAssetIds.size === assets.length
+                      ? `${assets.length} ${assets.length === 1 ? 'ativo' : 'ativos'}`
+                      : `${visibleAssetIds.size} de ${assets.length} ativos`}
                   </span>
                   {quotesUpdatedAt && (
                     <p className="text-[10px] text-slate-400 dark:text-slate-500">
@@ -1489,9 +1578,57 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
                 </div>
               </div>
             </div>
-            {viewMode === 'cards' ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <div
+                className="inline-flex items-center gap-1.5"
+                role="group"
+                aria-label="Filtrar posições da carteira"
+              >
+                {POSITION_FILTER_ORDER.map((filter) => (
+                  <button
+                    key={filter}
+                    type="button"
+                    onClick={() => setPositionFilter(filter)}
+                    aria-pressed={positionFilter === filter}
+                    className={cn(
+                      'px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors',
+                      positionFilter === filter
+                        ? 'bg-indigo-600 border-indigo-600 text-white'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                    )}
+                  >
+                    {POSITION_FILTER_LABEL[filter]} · {positionCounts[filter]}
+                  </button>
+                ))}
+              </div>
+              <div className="relative flex-1 min-w-[180px] max-w-xs">
+                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-500 pointer-events-none" />
+                <input
+                  type="search"
+                  value={assetSearch}
+                  onChange={(event) => setAssetSearch(event.target.value)}
+                  placeholder="Buscar ativo..."
+                  aria-label="Buscar ativo na carteira"
+                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                />
+              </div>
+              {isSearching && (
+                <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                  Busca em todas as posições, ativas e encerradas.
+                </span>
+              )}
+            </div>
+            {visibleAssetIds.size === 0 ? (
+              <div className="bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                {isSearching
+                  ? `Nenhum ativo encontrado para "${assetSearch.trim()}".`
+                  : positionFilter === 'closed'
+                    ? 'Nenhuma posição encerrada.'
+                    : 'Nenhuma posição ativa no momento.'}
+              </div>
+            ) : viewMode === 'cards' ? (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                {sortedAssets.map((asset) => {
+                {visibleSortedAssets.map((asset) => {
                   const metrics = metricsByAsset.get(asset.id) || computeAssetMetrics(asset, [], null);
                   const quote = getAssetQuote(asset);
                   return (
@@ -1510,7 +1647,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
               </div>
             ) : (
               <InvestmentsTable
-                assets={tableAssets}
+                assets={visibleTableAssets}
                 metricsByAsset={metricsByAsset}
                 summary={summary}
                 formatCurrency={formatCurrency}
@@ -1655,6 +1792,7 @@ function AssetCard({
     returnPct: number;
     excluded: boolean;
     amountOnly: boolean;
+    estimated: boolean;
   };
   sparkPeriodLabel: string;
   onClick: () => void;
@@ -1915,7 +2053,7 @@ function AssetCard({
                 </p>
                 <p className="text-[10px] text-slate-400 dark:text-slate-500">
                   em {sparkPeriodLabel}
-                  {spark.amountOnly ? ' · só em R$' : ''}
+                  {spark.amountOnly ? ' · só em R$' : spark.estimated ? ' · estimado' : ''}
                 </p>
               </div>
             </>
@@ -2564,6 +2702,14 @@ function InvestmentDetailModal({
                                   ? info.buyLabel
                                   : info.sellLabel}
                           </span>
+                          {operationSource(operation) === 'b3' && (
+                            <span
+                              title="Importado do extrato da B3"
+                              className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-slate-200 text-slate-400 dark:border-slate-700 dark:text-slate-500"
+                            >
+                              B3
+                            </span>
+                          )}
                           <span className="text-xs text-slate-500 dark:text-slate-400">
                             {formatDateBR(operation.date)}
                           </span>

@@ -1,4 +1,4 @@
-import type { CorporateKind, IncomeKind, InvestmentAdjustMode, InvestmentOperationType } from './investments';
+import type { CorporateKind, IncomeKind, InvestmentAdjustMode, InvestmentOperationType, OperationSource } from './investments';
 
 export interface OperationDocInput {
   type: InvestmentOperationType;
@@ -12,6 +12,8 @@ export interface OperationDocInput {
   /** Provento: tipo do rendimento; null limpa */
   incomeKind?: IncomeKind | null;
   corporateKind?: CorporateKind | null;
+  /** Origem do lançamento; padrão 'manual' ao criar, preservada ao editar */
+  source?: OperationSource;
   /** true ao editar: campos anuláveis são gravados como null para limpar */
   editing: boolean;
 }
@@ -29,6 +31,10 @@ export function buildOperationDocData(input: OperationDocInput): Record<string, 
     unitPrice: input.unitPrice,
     amount: input.amount,
   };
+  // Origem: lançamento novo nasce manual (importação B3 grava 'b3' por
+  // fora); editar não muda a origem, salvo pedido explícito.
+  if (input.source) data.source = input.source;
+  else if (!input.editing) data.source = 'manual';
   if (input.editing) {
     data.quotaDate = input.quotaDate;
     data.contractedRate = input.contractedRate ?? null;

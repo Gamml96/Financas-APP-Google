@@ -78,6 +78,8 @@ export interface PerformanceAssetInput {
    * e passa os valores. Tem precedência sobre `prices`.
    */
   values?: ValuePoint[] | null;
+  /** Exclusão deliberada do chamador (ex.: fundo com subclasse ambígua): nem o fallback estimado entra. */
+  forceExcluded?: boolean;
 }
 
 export interface DailyPoint {
@@ -107,6 +109,12 @@ export interface AssetPerformance {
    * cota. Nunca vale R$ 0 silencioso.
    */
   amountOnly?: boolean;
+  /**
+   * Sem série de cotação: curva estimada pelo fluxo de caixa real das
+   * operações (último preço de operação conhecido entre eventos; retorno
+   * do trecho exato: venda + proventos - compra). UI sinaliza estimado.
+   */
+  estimated?: boolean;
   /** Primeiro dia com posição ou fluxo; null se nunca houve */
   firstDate: string | null;
   /**
@@ -124,6 +132,7 @@ export interface PortfolioPerformance {
   /** Ganho em R$ no fim da série: value - netContributed */
   gain: number;
   excludedAssetIds: string[];
+  estimatedAssetIds: string[];
   reliableFrom: string | null;
 }
 
@@ -247,12 +256,24 @@ export function buildAssetPerformance(
     nonAdjustOps.length > 0 &&
     nonAdjustOps.every((op) => Number(op.quantity) > 0 && Number(op.unitPrice) > 0);
   const amountOnlyFund = asset.type === 'fund' && !hasValues && ops.length > 0 && !allOpsHaveQuotas;
-  if (!hasValues && !hasPrices && !amountOnlyFund) {
+  // Sem série de cotação (papel encerrado/renomeado, recibo): entra pelo
+  // fluxo de caixa real em vez de ficar fora — compra/venda/proventos das
+  // operações bastam para o retorno exato do trecho. Renda fixa fica fora
+  // deste fallback (tem estimativa própria por indexador/PU).
+  const estimated =
+    !asset.forceExcluded &&
+    !hasValues &&
+    !hasPrices &&
+    !amountOnlyFund &&
+    asset.type !== 'fixed_income' &&
+    ops.some((op) => (op.type === 'buy' || op.type === 'sell') && op.quantity > 0 && op.amount > 0);
+  if (!hasValues && !hasPrices && !amountOnlyFund && !estimated) {
     return {
       id: asset.id,
       type: asset.type,
       excluded: true,
       amountOnly: false,
+      estimated: false,
       firstDate,
       reliableFrom,
       daily: [],
@@ -274,6 +295,8 @@ export function buildAssetPerformance(
   let netContributed = 0;
   /** Valor da posição em modo amount-only (fundo só em R$): o investido. */
   let amountValue = 0;
+  /** Preço sintético do modo estimado: último preço de operação conhecido. */
+  let syntheticPrice = 0;
   const avgCost = () => (quantity > 0 ? totalCost / quantity : 0);
 
   interface OpEffect {
@@ -324,17 +347,25 @@ export function buildAssetPerformance(
     }
     if (op.type === 'corporate') {
       // Evento corporativo: quantidade muda, custo e aportado preservados, sem fluxo.
+      const prevQty = quantity;
       quantity = Math.max(0, quantity + (op.corporateKind === 'reverse_split' ? -opQty : opQty));
+      // Modo estimado: preço sintético anda na proporção inversa, senão a
+      // bonificação/desdobro viraria ganho inventado.
+      if (estimated && syntheticPrice > 0 && prevQty > 0 && quantity > 0) {
+        syntheticPrice = (syntheticPrice * prevQty) / quantity;
+      }
       if (quantity <= 1e-9) { quantity = 0; totalCost = 0; }
       return { flow: 0, ...noAdjust };
     }
     if (op.type === 'buy') {
+      if (estimated && opQty > 0 && amount > 0) syntheticPrice = amount / opQty;
       quantity += opQty;
       totalCost += amount;
       netContributed += amount;
       return { flow: amount, ...noAdjust };
     }
     if (op.type === 'sell') {
+      if (estimated && opQty > 0 && amount > 0) syntheticPrice = amount / opQty;
       const sold = Math.min(opQty, quantity);
       totalCost -= sold * avgCost();
       quantity -= sold;
@@ -346,6 +377,7 @@ export function buildAssetPerformance(
       return { flow: -amount, ...noAdjust };
     }
     if (op.adjustMode === 'initial') {
+      if (estimated && opQty > 0 && amount > 0) syntheticPrice = amount / opQty;
       quantity = opQty;
       totalCost = amount;
       // Reancora o aportado no custo informado: ganho anterior sai da conta.
@@ -424,7 +456,8 @@ export function buildAssetPerformance(
   // retornos seguintes sem salto espúrio na transição.
   let returnScale = lastClose > 0 && lastReturn > 0 ? lastClose / lastReturn : 0;
 
-  const effClose = () => (lastClose > 0 ? lastClose : avgCost());
+  const effClose = () =>
+    estimated && syntheticPrice > 0 ? syntheticPrice : lastClose > 0 ? lastClose : avgCost();
   const effReturn = () => {
     if (lastReturn > 0 && returnScale > 0) return lastReturn * returnScale;
     return effClose();
@@ -488,6 +521,12 @@ export function buildAssetPerformance(
             : 0;
         if (amountOnlyAdjust) netContributed += delta;
         dailyReturn = (value - flow - delta - prevValue) / prevValue;
+      } else if (estimated) {
+        // Caixa manda: (valor - fluxo - correção - anterior) / anterior.
+        // Venda total: (0 + venda - anterior); provento: (valor + provento
+        // - anterior); compra nova revalia o estoque ao preço da operação.
+        const delta = reconcileQtyDiff * effClose();
+        dailyReturn = (value - flow - delta - prevValue) / prevValue;
       } else if (prevReturnValue > 0) {
         // Retorno pelo adjclose: fluxo e correção convertidos para a
         // escala do adjclose do dia; valor/peso/ganho seguem pelo close.
@@ -512,6 +551,7 @@ export function buildAssetPerformance(
     type: asset.type,
     excluded: false,
     amountOnly: amountOnlyFund,
+    estimated,
     firstDate,
     reliableFrom,
     daily: withIndex(raw),
@@ -562,9 +602,10 @@ export function aggregatePerformance(
   const excludedAssetIds = assets
     .filter((asset) => asset.excluded && (!typeFilter || asset.type === typeFilter))
     .map((asset) => asset.id);
+  const estimatedAssetIds = included.filter((asset) => asset.estimated).map((asset) => asset.id);
 
   if (included.length === 0 || included[0].daily.length === 0) {
-    return { daily: [], returnPct: 0, gain: 0, excludedAssetIds, reliableFrom: null };
+    return { daily: [], returnPct: 0, gain: 0, excludedAssetIds, estimatedAssetIds, reliableFrom: null };
   }
 
   const days = included[0].daily.map((point) => point.date);
@@ -625,6 +666,7 @@ export function aggregatePerformance(
     returnPct: round4(index - 100),
     gain: last ? round2(last.value - last.netContributed) : 0,
     excludedAssetIds,
+    estimatedAssetIds,
     reliableFrom,
   };
 }

@@ -108,6 +108,23 @@ export function fundMonthsCost(fundCount: number, from: string, to: string): num
  * Divide os CNPJs em grupos que respeitam o teto de 366 fundo-meses por
  * requisição. Um fundo sozinho nunca estoura (range máximo ~122 meses).
  */
+/**
+ * Teto de tickers por requisição do /api/history (MAX_TICKERS=30 no
+ * servidor, que corta o excedente em silêncio). Com a reconstrução B3 a
+ * carteira passou de 30 papéis e os últimos da lista — inclusive FIIs
+ * atuais — ficavam "sem histórico de cotação" sem nunca terem sido
+ * buscados. Cliente busca em lotes abaixo do teto.
+ */
+export const MAX_TICKERS_PER_REQUEST = 25;
+
+export function chunkTickers(tickers: string[]): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < tickers.length; i += MAX_TICKERS_PER_REQUEST) {
+    chunks.push(tickers.slice(i, i + MAX_TICKERS_PER_REQUEST));
+  }
+  return chunks.length > 0 ? chunks : [[]];
+}
+
 export function chunkFunds(cnpjs: string[], from: string, to: string): string[][] {
   const perFund = fundMonthsCost(1, from, to);
   const maxPerChunk = Math.max(1, Math.floor(MAX_FUND_MONTHS / Math.max(1, perFund)));
@@ -353,6 +370,7 @@ export function buildPerformanceInputs(
         if (needsQuota) {
           excludedReasons[asset.id] =
             'fundo com mais de uma subclasse de cotas; selecione a subclasse em Editar';
+          input.forceExcluded = true;
         }
       } else {
         // Subclasse escolhida: só os pontos dela (null = série única, quando
@@ -499,28 +517,24 @@ export async function loadPerformanceData(
     )
   );
 
-  const chunks = chunkFunds(fundCnpjs, from, to);
+  const fundChunks = chunkFunds(fundCnpjs, from, to);
+  const tickerChunks = chunkTickers([...tickers, 'IBOV']);
   const history: HistoryPayload = { series: {}, funds: {}, tesouro: {}, errors: [] };
-  if (chunks.length === 0) {
-    const payload = await fetchHistoryChunk([...tickers, 'IBOV'], [], from, to, tesouroKeys);
+  // Uma chamada por lote (o maior entre lotes de tickers e de fundos);
+  // Tesouro vai na primeira. Nenhum ticker é cortado pelo teto do servidor.
+  const calls = Math.max(fundChunks.length, tickerChunks.length, 1);
+  for (let i = 0; i < calls; i++) {
+    const payload = await fetchHistoryChunk(
+      tickerChunks[i] || [],
+      fundChunks[i] || [],
+      from,
+      to,
+      i === 0 ? tesouroKeys : []
+    );
     Object.assign(history.series, payload.series);
+    Object.assign(history.funds, payload.funds);
     Object.assign(history.tesouro, payload.tesouro);
     history.errors.push(...payload.errors);
-  } else {
-    // Tickers+IBOV+Tesouro vão na primeira chamada; as demais só fundos.
-    for (let i = 0; i < chunks.length; i++) {
-      const payload = await fetchHistoryChunk(
-        i === 0 ? [...tickers, 'IBOV'] : [],
-        chunks[i],
-        from,
-        to,
-        i === 0 ? tesouroKeys : []
-      );
-      Object.assign(history.series, payload.series);
-      Object.assign(history.funds, payload.funds);
-      Object.assign(history.tesouro, payload.tesouro);
-      history.errors.push(...payload.errors);
-    }
   }
 
   const indices = await indicesPromise;

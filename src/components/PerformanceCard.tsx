@@ -208,18 +208,27 @@ export default function PerformanceCard({
     return downsample(rows, 220);
   }, [summary]);
 
-  const warnings = useMemo(() => {
-    if (!data || !summary) return [];
+  const { warnings, excludedWarnings } = useMemo(() => {
+    if (!data || !summary) return { warnings: [] as string[], excludedWarnings: [] as string[] };
     const list: string[] = [];
+    const excluded: string[] = [];
     const nameOf = (id: string) => { const a = assets.find((x) => x.id === id); return a ? assetDisplayName(a).title : 'Ativo'; };
     for (const id of summary.portfolio.excludedAssetIds) {
-      list.push(`${nameOf(id)} fora do gráfico: ${data.excludedReasons[id] || 'sem histórico'}.`);
+      excluded.push(`${nameOf(id)} fora do gráfico: ${data.excludedReasons[id] || 'sem histórico'}.`);
+    }
+    const estimated = data.assets.filter(
+      (a) => a.estimated && (classFilter === 'all' || a.type === classFilter)
+    );
+    if (estimated.length > 0) {
+      excluded.push(
+        `${estimated.length} ${estimated.length === 1 ? 'ativo com curva estimada' : 'ativos com curva estimada'} pelo fluxo de caixa (sem cotação histórica): ${estimated.map((a) => nameOf(a.id)).join(', ')}. O retorno do período é exato pelo caixa; o caminho entre operações é estimado.`
+      );
     }
     const amountOnly = data.assets.filter(
       (a) => a.amountOnly && (classFilter === 'all' || a.type === classFilter)
     );
     for (const asset of amountOnly) {
-      list.push(`${nameOf(asset.id)} está só em R$ (sem cotas): entra pelo valor investido e não acompanha a cota.`);
+      excluded.push(`${nameOf(asset.id)} está só em R$ (sem cotas): entra pelo valor investido e não acompanha a cota.`);
     }
     const reliableFrom = summary.portfolio.reliableFrom;
     if (reliableFrom && summary.sliced.length > 0 && reliableFrom > summary.sliced[0].date) {
@@ -228,11 +237,11 @@ export default function PerformanceCard({
       );
     }
     if (data.hasUnadjusted) {
-      list.push('Algum ativo veio sem preço ajustado: a rentabilidade dele é só variação de preço, sem proventos.');
+      list.push('Algum ativo veio sem preço ajustado e sem provento registrado: a rentabilidade dele é só variação de preço.');
     } else {
-      list.push('Proventos não são registrados: a curva usa preço ajustado, que aproxima o retorno total.');
+      list.push('Proventos registrados entram explicitamente na curva; antes do primeiro registro de cada ativo, o preço ajustado aproxima o retorno total.');
     }
-    return list;
+    return { warnings: list, excludedWarnings: excluded };
   }, [data, summary, assets, classFilter]);
 
   const hasSeries = Boolean(summary && summary.sliced.length > 1);
@@ -404,8 +413,25 @@ export default function PerformanceCard({
         ))}
       </div>
 
-      {warnings.length > 0 && hasSeries && (
+      {hasSeries && (warnings.length > 0 || excludedWarnings.length > 0) && (
         <div className="mt-3 space-y-1">
+          {excludedWarnings.length > 0 && (
+            <details className="text-[11px] text-slate-400 dark:text-slate-500">
+              <summary className="flex items-start gap-1.5 cursor-pointer list-none">
+                <Info className="w-3.5 h-3.5 mt-px shrink-0" />
+                <span>
+                  {excludedWarnings.length}{' '}
+                  {excludedWarnings.length === 1 ? 'ativo fora' : 'ativos fora'} do gráfico — ver
+                  quais
+                </span>
+              </summary>
+              <div className="mt-1 ml-5 space-y-1">
+                {excludedWarnings.map((warning) => (
+                  <p key={warning}>{warning}</p>
+                ))}
+              </div>
+            </details>
+          )}
           {warnings.map((warning) => (
             <p
               key={warning}

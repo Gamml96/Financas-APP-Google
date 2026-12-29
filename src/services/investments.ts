@@ -24,6 +24,26 @@ export type { TesouroBondRef };
 
 export type InvestmentType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_income';
 export type InvestmentOperationType = 'buy' | 'sell' | 'adjust' | 'income' | 'corporate';
+/** Origem do lançamento: importado do extrato da B3 ou lançado manualmente. */
+export type OperationSource = 'b3' | 'manual';
+export const OPERATION_SOURCES: OperationSource[] = ['b3', 'manual'];
+
+/**
+ * Origem efetiva da operação, sem migração: campo `source` explícito manda;
+ * operação antiga da reconstrução (externalId `recon2026-*`) ou da
+ * importação B3 (id determinístico `b3-*`) conta como B3; o resto, manual.
+ */
+export function operationSource(operation: {
+  id?: string | null;
+  source?: OperationSource | null;
+  externalId?: string | null;
+}): OperationSource {
+  if (operation.source === 'b3' || operation.source === 'manual') return operation.source;
+  if (operation.externalId?.startsWith('recon2026-')) return 'b3';
+  if (operation.id?.startsWith('b3-')) return 'b3';
+  return 'manual';
+}
+
 
 /** Evento corporativo (operação `corporate`): mexe só na quantidade, custo total preservado. */
 export type CorporateKind = 'bonus' | 'split' | 'reverse_split';
@@ -113,6 +133,9 @@ export interface InvestmentOperation {
   incomeKind?: IncomeKind | null;
   /** Evento corporativo: tipo. Só em type='corporate'; quantity é o delta (bônus/split somam, grupamento subtrai) */
   corporateKind?: CorporateKind | null;
+  /** Origem do lançamento; ausente em operação antiga (ver operationSource) */
+  source?: OperationSource | null;
+  externalId?: string | null;
   createdAt?: unknown;
 }
 
