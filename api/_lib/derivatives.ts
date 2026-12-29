@@ -117,6 +117,76 @@ export function isOptionCode(raw: unknown): boolean {
   return parseOptionCode(raw) !== null;
 }
 
+/**
+ * Raiz da série -> ticker negociável do ativo-base. A raiz sozinha não é
+ * papel negociável: BBDC é Bradesco PN (BBDC4), JBSS era JBS ON (JBSS3,
+ * hoje BDR JBSS32 — o card histórico mantém o ticker da época das séries).
+ * Raiz fora do mapa retorna null: raiz+3 pode ser papel inexistente ou
+ * de outra classe, então a importação manda para revisão manual em vez
+ * de pré-selecionar um ticker inventado.
+ */
+export const OPTION_UNDERLYING_TICKERS: Record<string, string> = {
+  BBDC: 'BBDC4',
+  BRAV: 'BRAV3',
+  COGN: 'COGN3',
+  CXSE: 'CXSE3',
+  CYRE: 'CYRE3',
+  JBSS: 'JBSS3',
+  LREN: 'LREN3',
+  // PN/unit líquidas com opção: raiz+3 seria papel errado ou inexistente.
+  PETR: 'PETR4',
+  ITUB: 'ITUB4',
+  ITSA: 'ITSA4',
+  CMIG: 'CMIG4',
+  ELET: 'ELET3',
+  GGBR: 'GGBR4',
+  GOAU: 'GOAU4',
+  KLBN: 'KLBN11',
+  TAEE: 'TAEE11',
+  BPAC: 'BPAC11',
+  SANB: 'SANB11',
+  BRAP: 'BRAP4',
+  FESA: 'FESA4',
+  PINE: 'PINE4',
+  SAPR: 'SAPR11',
+  ALUP: 'ALUP11',
+  ENGI: 'ENGI11',
+  // ON líquidas com opção (base é a própria ON).
+  BBAS: 'BBAS3',
+  VALE: 'VALE3',
+  ABEV: 'ABEV3',
+  WEGE: 'WEGE3',
+  RENT: 'RENT3',
+  SUZB: 'SUZB3',
+  EQTL: 'EQTL3',
+  PRIO: 'PRIO3',
+  RADL: 'RADL3',
+  SBSP: 'SBSP3',
+  B3SA: 'B3SA3',
+  BBSE: 'BBSE3',
+  CSAN: 'CSAN3',
+  EMBR: 'EMBR3',
+  HYPE: 'HYPE3',
+  MGLU: 'MGLU3',
+  MULT: 'MULT3',
+  PSSA: 'PSSA3',
+  RAIZ: 'RAIZ4',
+  RDOR: 'RDOR3',
+  RAIL: 'RAIL3',
+  SMTO: 'SMTO3',
+  TOTS: 'TOTS3',
+  UGPA: 'UGPA3',
+  VBBR: 'VBBR3',
+  VIVT: 'VIVT3',
+  YDUQ: 'YDUQ3',
+};
+
+export function underlyingTicker(underlying: unknown): string | null {
+  const root = String(underlying ?? '').trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9]{3}$/.test(root)) return null;
+  return OPTION_UNDERLYING_TICKERS[root] ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // Calendário (datas civis YYYY-MM-DD, aritmética em UTC sobre o dia civil)
 // ---------------------------------------------------------------------------

@@ -23,6 +23,7 @@ import { normalizeTicker } from './investmentQuotes';
 import {
   inferOptionExpiry,
   parseOptionCode,
+  underlyingTicker,
   type DerivativeSide,
   type OptionType,
 } from './derivatives';
@@ -447,27 +448,58 @@ function matchExistingAsset(
 }
 
 /**
- * Ativo-base da opção pelo prefixo do código (BBAS -> BBAS3). Sem base
- * cadastrada, casa o card próprio de opções já criado (nome = prefixo,
- * sem ticker). Mais de um candidato (PETR3/PETR4) = ambíguo, revisão.
+ * Ativo-base da opção: só casa ticker EXATO do mapa raiz->base
+ * (PETR -> PETR4). Card de outra classe com o mesmo prefixo (PETR3)
+ * nunca recebe a opção: vira revisão, com o card da base certa como
+ * proposta. Raiz fora do mapa também é revisão — sem ticker inventado
+ * (raiz+3 pode não existir). Sem nenhum candidato, casa o card legado
+ * de opções já criado (nome = raiz, sem ticker).
  */
 function matchDerivativeBase(
   underlying: string,
   assets: Investment[]
-): { asset?: Investment; ambiguous: boolean; candidates: Investment[] } {
-  const candidates = assets.filter(
+): { asset?: Investment; ambiguous: boolean; candidates: Investment[]; knownTicker: string | null } {
+  const knownTicker = underlyingTicker(underlying);
+  const prefixCandidates = assets.filter(
     (a) =>
       (a.type === 'stock' || a.type === 'etf' || a.type === 'fii') &&
       a.ticker &&
       normalizeTicker(a.ticker).startsWith(underlying)
   );
-  if (candidates.length > 0) {
-    return { asset: candidates[0], ambiguous: candidates.length > 1, candidates };
+  if (knownTicker) {
+    const exact = prefixCandidates.filter(
+      (a) => normalizeTicker(a.ticker as string) === knownTicker
+    );
+    if (exact.length === 1) {
+      return { asset: exact[0], ambiguous: false, candidates: prefixCandidates, knownTicker };
+    }
+    if (exact.length > 1) {
+      return { asset: undefined, ambiguous: true, candidates: prefixCandidates, knownTicker };
+    }
+    // Nenhum card da classe certa: se há outra classe com o prefixo,
+    // revisão (não anexar errado); sem candidato, cria a base do mapa.
+    return {
+      asset: undefined,
+      ambiguous: prefixCandidates.length > 0,
+      candidates: prefixCandidates,
+      knownTicker,
+    };
+  }
+  if (prefixCandidates.length > 0) {
+    // Raiz fora do mapa com card(s) de prefixo: classe desconhecida.
+    return { asset: undefined, ambiguous: true, candidates: prefixCandidates, knownTicker };
   }
   const standalone = assets.find(
-    (a) => !a.ticker && a.name.trim().toUpperCase() === underlying
+    (a) =>
+      (!a.ticker || normalizeTicker(a.ticker) === underlying) &&
+      a.name.trim().toUpperCase() === underlying
   );
-  return { asset: standalone, ambiguous: false, candidates: standalone ? [standalone] : [] };
+  return {
+    asset: standalone,
+    ambiguous: false,
+    candidates: standalone ? [standalone] : [],
+    knownTicker,
+  };
 }
 
 const CENT = 0.01;
@@ -898,14 +930,24 @@ export function buildB3Proposals(
       base.assetLabel = assetLabel(existing);
       base.assetType = existing.type;
     } else if (isDerivative && parsed.derivative) {
-      // Série sem ativo-base: cria card próprio (encerrado, só com as
-      // opções) ao aprovar, em vez de descartar a operação.
-      base.newAsset = {
-        name: parsed.derivative.underlying,
-        type: 'stock',
-        notes: `Card de opções de ${parsed.derivative.underlying} (sem ativo-base cadastrado)`,
-      };
-      base.assetLabel = parsed.derivative.underlying;
+      // Série sem ativo-base cadastrado: cria o card do ativo-base real
+      // (ticker negociável, ex.: BRAV -> BRAV3; BBDC -> BBDC4), encerrado
+      // com quantidade zero e os derivativos dentro — nunca card com a
+      // raiz solta, que não é papel negociável.
+      const baseTicker = derivativeMatch?.knownTicker ?? null;
+      if (baseTicker) {
+        base.newAsset = {
+          name: baseTicker,
+          ticker: baseTicker,
+          type: 'stock',
+          notes: `Ativo-base das opções ${parsed.derivative.underlying} (criado pela importação B3, sem posição na ação)`,
+        };
+        base.assetLabel = baseTicker;
+      } else {
+        // Raiz fora do mapa: nenhum ticker pré-selecionado (raiz+3 pode
+        // não existir); revisão manual para cadastrar a base real.
+        base.assetLabel = parsed.derivative.underlying;
+      }
     } else if (parsed.type) {
       base.newAsset = {
         name: parsed.ticker || parsed.name,
@@ -949,11 +991,22 @@ export function buildB3Proposals(
       return;
     }
 
-    if (isDerivative && derivativeMatch?.ambiguous && existing) {
+    if (isDerivative && derivativeMatch?.ambiguous) {
+      const known = derivativeMatch.knownTicker;
       proposals.push({
         ...base,
         status: 'review',
-        reason: `mais de um ativo com o prefixo ${parsed.derivative?.underlying}: confira se a base é ${assetLabel(existing)} antes de aprovar`,
+        reason: known
+          ? `base da opção é ${known}, mas só há card de outra classe com o prefixo ${parsed.derivative?.underlying} (${derivativeMatch.candidates.map(assetLabel).join(', ')}): aprovar cria o card ${known} encerrado, sem anexar na classe errada`
+          : `raiz ${parsed.derivative?.underlying} fora do mapa de ativos-base e há card(s) com esse prefixo (${derivativeMatch.candidates.map(assetLabel).join(', ')}): confira a classe do ativo-base antes de aprovar`,
+      });
+      return;
+    }
+    if (isDerivative && parsed.derivative && !existing && !base.newAsset) {
+      proposals.push({
+        ...base,
+        status: 'review',
+        reason: `raiz ${parsed.derivative.underlying} fora do mapa de ativos-base: cadastre o ativo-base real e reimporte (nenhum ticker foi pré-selecionado)`,
       });
       return;
     }
