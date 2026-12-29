@@ -4,7 +4,8 @@ import { API_SCOPES, type ApiKeySummary, type CreatedApiKey, DEFAULT_API_SCOPES,
 import { type PushStatus } from '../services/pushNotifications';
 import { type AllowedUser, type UserProfile, type UserProfileUpdate } from '../types';
 import { cn } from '../utils/cn';
-import { AlertTriangle, Bell, Bot, Calendar, Check, Copy, Download, Key, Loader2, RefreshCcw, Trash2, User as UserIcon } from 'lucide-react';
+import { AlertTriangle, Bell, Bot, Calendar, Check, Copy, Download, Key, Landmark, Loader2, RefreshCcw, Trash2, User as UserIcon } from 'lucide-react';
+import { BrokerFeesManager } from './BrokerFeesManager';
 import { useEffect, useState } from 'react';
 
 export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pushStatus, pushBusy, onEnablePush, onDisablePush }: { userProfile: UserProfile | null, onUpdateProfile: (data: UserProfileUpdate) => Promise<void>, onResetData: () => void, pushStatus: PushStatus, pushBusy: boolean, onEnablePush: () => void | Promise<void>, onDisablePush: () => void | Promise<void> }) {
@@ -229,6 +230,14 @@ export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pus
             As notificações serão enviadas no horário definido para as contas que vencem no período de antecedência.
           </p>
         </div>
+      </div>
+
+      <div className="pt-6 border-t border-slate-100 dark:border-slate-800">
+        <div className="flex items-center gap-2 mb-2">
+          <Landmark className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+          <h3 className="text-sm font-semibold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider">Corretoras e taxas</h3>
+        </div>
+        <BrokerFeesManager />
       </div>
 
       <div className="pt-6 border-t border-slate-100 dark:border-slate-800">

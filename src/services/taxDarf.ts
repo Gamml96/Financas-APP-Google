@@ -19,9 +19,33 @@
  * caixa. DARF < R$ 10 acumula para o mês seguinte. Cripto/exterior/renda
  * fixa/fundos e futuros fora (futuros: limitação declarada).
  *
- * Limitação: sem taxas; IRRF é estimado — conferir com a nota.
+ * Taxas de corretagem estimadas por corretora (Ajustes, sem vigência —
+ * a configuração atual vale para todo o histórico): compra capitaliza no
+ * custo (reconhecida na venda, na proporção vendida), venda deduz do
+ * resultado, opção deduz as duas pernas no mês do encerramento/vencimento
+ * (pó: só a abertura), exercício deduz abertura + taxa de exercício no
+ * mês do exercício (compra por exercício capitaliza as duas no custo,
+ * exibidas no mês do exercício), day trade deduz as duas pernas na caixa
+ * day. Operação partida (day/swing/exercício) rateia a taxa fixa pela
+ * quantidade; a taxa de exercício é por liquidação da ação (tabela
+ * clássica sobre o volume total exercido nela), fatiada entre as
+ * séries alocadas. A exibição das taxas capitalizadas segue o custo
+ * médio (fração da posição vendida), não FIFO, para reconciliar com
+ * o custo da venda. Sem corretora na operação (ou corretora fora da
+ * configuração): taxa zero com aviso no mês do reconhecimento.
+ *
+ * Limitação: só corretagem configurada (emolumentos/liquidação/ISS da
+ * nota fora); IRRF é estimado — conferir com a nota.
  */
 import { analyzeDerivatives } from './derivatives';
+import {
+  exerciseFeeAllocationsForSettlement,
+  feeAllocationFor,
+  type BrokerFeeAllocation,
+  type BrokerFeeConfig,
+} from './brokerFees';
+
+export type { BrokerFeeAllocation, BrokerFeeConfig };
 import {
   adjustModeOf,
   corporateQuantityDelta,
@@ -72,7 +96,16 @@ export interface TaxSale {
   derivative?: boolean;
   /** Venda por exercício: fora da isenção de 20k e do IRRF de 0,005% */
   exercised?: boolean;
+  /** Taxas estimadas deduzidas neste resultado (compra via custo + venda). */
+  fees: number;
+  feeAllocations: BrokerFeeAllocation[];
   warning?: string;
+}
+
+export interface TaxMonthBrokerFees {
+  brokerId: string | null;
+  brokerName: string;
+  amount: number;
 }
 
 export interface TaxMonthCategory {
@@ -98,6 +131,9 @@ export interface TaxMonth {
   dueDate: string; // último dia útil (seg-sex) do mês seguinte, YYYY-MM-DD
   /** Avisos do mês (pó provisório, exercício provável/fora da janela etc.) */
   warnings: string[];
+  /** Taxas estimadas reconhecidas no mês, por corretora. */
+  brokerFees: TaxMonthBrokerFees[];
+  totalFees: number;
 }
 
 const FIXED_INCOME_ETF = new Set(['LFTB11','LFTS11','IMAB11','B5P211','IB5M11','IDKA11','IRFM11','DEBB11','FIXA11','BLFT11','NTNS11','LFTB11']);
@@ -140,9 +176,15 @@ interface EffectiveOp {
   type: 'buy' | 'sell';
   quantity: number;
   amount: number;
+  brokerId: string | null;
+  operationId: string;
+  /** Quantidade total da operação original (rateio da taxa fixa). */
+  totalQuantity: number;
   /** Porção exercida segregada: nunca day trade, mês do exercício */
   exercised?: boolean;
   exerciseCode?: string;
+  /** Exercício: taxa do exercício + taxa da perna de abertura da opção. */
+  exerciseFeeAllocations?: BrokerFeeAllocation[];
 }
 
 /**
@@ -153,7 +195,8 @@ interface EffectiveOp {
 export function computeTaxMonths(
   assets: Investment[],
   operations: InvestmentOperation[],
-  todayIso?: string
+  todayIso?: string,
+  brokerFees: BrokerFeeConfig[] = []
 ): TaxMonth[] {
   const byAsset = new Map<string, InvestmentOperation[]>();
   for (const op of operations) {
@@ -173,12 +216,23 @@ export function computeTaxMonths(
   };
   // Prêmios de opções por dia, somando todos os cards (IRRF).
   const premiumDayMap = new Map<string, { commonPremiumNet: number; dayTradeResult: number }>();
+  // Taxas reconhecidas por mês (exibição por corretora + avisos).
+  const feeAllocationsByMonth = new Map<string, BrokerFeeAllocation[]>();
+  const addFeeAllocations = (date: string, allocations: BrokerFeeAllocation[]) => {
+    if (allocations.length === 0) return;
+    const month = date.slice(0, 7);
+    const list = feeAllocationsByMonth.get(month) || [];
+    list.push(...allocations);
+    feeAllocationsByMonth.set(month, list);
+  };
+  const feesOf = (allocations: BrokerFeeAllocation[]) =>
+    round2(allocations.reduce((sum, allocation) => sum + allocation.amount, 0));
 
   for (const asset of assets) {
     const assetOps = byAsset.get(asset.id) || [];
     // Derivativos ligados ao papel (ou card próprio sem base): eventos de
     // encerramento/pó entram na apuração; exercício segrega a ação abaixo.
-    const derivativeAnalysis = analyzeDerivatives(assetOps, todayIso);
+    const derivativeAnalysis = analyzeDerivatives(assetOps, todayIso, brokerFees);
     for (const warning of derivativeAnalysis.warningDetails) {
       addWarning(warning.date, warning.message);
     }
@@ -200,6 +254,9 @@ export function computeTaxMonths(
       ])
     );
     for (const event of derivativeAnalysis.events) {
+      // Opção: as duas pernas deduzem no mês do encerramento/vencimento
+      // (day trade de opção: as duas pernas na caixa day, mesmo mês).
+      addFeeAllocations(event.date, event.feeAllocations);
       sales.push({
         date: event.date,
         month: event.date.slice(0, 7),
@@ -211,6 +268,8 @@ export function computeTaxMonths(
         proceeds: event.proceeds,
         cost: event.cost,
         result: event.result,
+        fees: event.fees,
+        feeAllocations: event.feeAllocations,
         warning: seriesWarnings.get(`${event.code}|${event.expiry}`) || undefined,
       });
     }
@@ -221,6 +280,64 @@ export function computeTaxMonths(
     let quantity = 0;
     let totalCost = 0;
     const avg = () => (quantity > 1e-9 ? totalCost / quantity : 0);
+    // Taxas de compra capitalizadas no custo médio: vender uma fração
+    // da posição reconhece a mesma fração de TODAS as taxas ainda no
+    // custo (não FIFO — o custo da venda é preço médio, então a taxa
+    // exibida/reconhecida precisa reconciliar com ele, inclusive na
+    // divisão por corretora). `displayed` = já exibida no mês do
+    // exercício (compra por exercício), não exibir de novo.
+    interface CostFeeEntry {
+      allocations: BrokerFeeAllocation[];
+      displayed: boolean;
+    }
+    const costFeePool: CostFeeEntry[] = [];
+    const pushCostFees = (allocations: BrokerFeeAllocation[], displayed: boolean) => {
+      if (allocations.length > 0) costFeePool.push({ allocations, displayed });
+    };
+    const consumeCostFees = (
+      sellQuantity: number
+    ): { allocations: BrokerFeeAllocation[]; toDisplay: BrokerFeeAllocation[] } => {
+      const allocations: BrokerFeeAllocation[] = [];
+      const toDisplay: BrokerFeeAllocation[] = [];
+      // Fração da posição atual (antes da venda) que está saindo.
+      const fraction =
+        quantity > 1e-9 ? Math.min(1, Math.max(0, sellQuantity / quantity)) : 1;
+      for (const entry of costFeePool) {
+        const taken: BrokerFeeAllocation[] = [];
+        entry.allocations = entry.allocations.map((allocation) => {
+          const amount = round2(allocation.amount * fraction);
+          taken.push({ ...allocation, amount });
+          return { ...allocation, amount: round2(allocation.amount - amount) };
+        });
+        allocations.push(...taken);
+        if (!entry.displayed) toDisplay.push(...taken);
+      }
+      for (let idx = costFeePool.length - 1; idx >= 0; idx--) {
+        costFeePool[idx].allocations = costFeePool[idx].allocations.filter(
+          (allocation) => allocation.amount > 0 || allocation.missingBroker || allocation.unknownBroker
+        );
+        if (costFeePool[idx].allocations.length === 0) costFeePool.splice(idx, 1);
+      }
+      if (fraction >= 1) costFeePool.length = 0;
+      return { allocations, toDisplay };
+    };
+    // Ajuste de conferência mantém o preço médio: a taxa ainda no
+    // custo escala na mesma proporção da quantidade corrigida.
+    // Split/bonificação/grupamento não mexem no valor da taxa (só
+    // espalham pelas novas quantidades via fração da posição).
+    const scaleCostFeePool = (oldQuantity: number, newQuantity: number) => {
+      if (oldQuantity <= 1e-9) {
+        if (newQuantity <= 1e-9) costFeePool.length = 0;
+        return;
+      }
+      const ratio = Math.max(0, newQuantity) / oldQuantity;
+      for (const entry of costFeePool) {
+        entry.allocations = entry.allocations.map((allocation) => ({
+          ...allocation,
+          amount: round2(allocation.amount * ratio),
+        }));
+      }
+    };
 
     // Operações efetivas: a porção exercida de cada liquidação vira
     // operação própria na data do exercício (prêmio ajustando o valor);
@@ -250,16 +367,22 @@ export function computeTaxMonths(
           // se informado); sem ele, limitação explícita na tela.
           if (op.corporateKind === 'bonus' && Number(op.amount) > 0) totalCost += Number(op.amount);
           quantity = Math.max(0, quantity + corporateQuantityDelta(op));
-          if (quantity <= 1e-9) { quantity = 0; totalCost = 0; }
+          // Split/bonificação/grupamento: valor total da taxa no custo
+          // preservado (espalha pela nova quantidade na fração vendida).
+          if (quantity <= 1e-9) { quantity = 0; totalCost = 0; costFeePool.length = 0; }
         } else {
           const q = Math.max(0, Number(op.quantity) || 0);
           if (adjustModeOf(op) === 'initial') {
             quantity = q;
             totalCost = Math.max(0, Number(op.amount) || 0);
+            costFeePool.length = 0;
           } else {
             const pm = avg() || Math.max(0, Number(op.unitPrice) || 0);
+            const oldQuantity = quantity;
             if (q > 0) quantity = q;
             totalCost = quantity * pm;
+            // Conferência mantém preço médio: taxa no custo escala junto.
+            scaleCostFeePool(oldQuantity, quantity);
           }
         }
         i++; continue;
@@ -268,19 +391,82 @@ export function computeTaxMonths(
       const q = Math.max(0, Number(op.quantity) || 0);
       const amt = Math.abs(Number(op.amount) || 0) || q * Math.max(0, Number(op.unitPrice) || 0);
       const opAllocations = allocations.get(op.id) || [];
+      const opType: 'buy' | 'sell' = op.type === 'sell' ? 'sell' : 'buy';
       let exercisedQty = 0;
+      // Taxa de exercício é por LIQUIDAÇÃO (esta operação da ação), não
+      // por alocação/série: primeiro monta as porções exercidas, depois
+      // calcula uma taxa só por corretora/data de exercício sobre o
+      // volume total e fatia entre as alocações pelo volume de cada uma.
+      interface ExercisePortion {
+        allocation: (typeof opAllocations)[number];
+        allocQty: number;
+        portion: number;
+        ratio: number;
+        openingAllocations: BrokerFeeAllocation[];
+        exerciseBrokerId: string | null;
+      }
+      const exercisePortions: ExercisePortion[] = [];
       for (const allocation of opAllocations) {
         const allocQty = Math.min(allocation.quantity, Math.max(0, q - exercisedQty));
         if (allocQty <= 1e-9) continue;
         exercisedQty += allocQty;
         const portion = q > 0 ? (amt * allocQty) / q : 0;
-        pushEffective({
-          date: allocation.exerciseDate,
-          type: op.type,
-          quantity: allocQty,
-          amount: portion + allocation.premiumAdjustment * (allocQty / allocation.quantity),
-          exercised: true,
-          exerciseCode: allocation.code,
+        const ratio = allocation.quantity > 1e-9 ? allocQty / allocation.quantity : 0;
+        // Corretora do exercício: a da liquidação (ou, sem ela, a da
+        // perna de abertura da opção); volume = valor financeiro
+        // exercido (strike x quantidade, antes do ajuste do prêmio).
+        const openingAllocations = allocation.feeAllocations.map((fee) => ({
+          ...fee,
+          amount: round2(fee.amount * ratio),
+        }));
+        const exerciseBrokerId =
+          allocation.stockBrokerId || openingAllocations[0]?.brokerId || null;
+        if (
+          allocation.stockBrokerId &&
+          openingAllocations[0]?.brokerId &&
+          allocation.stockBrokerId !== openingAllocations[0].brokerId
+        ) {
+          addWarning(
+            allocation.exerciseDate,
+            `${allocation.code}: exercício com corretora da liquidação (${allocation.stockBrokerId}) diferente da abertura da opção (${openingAllocations[0].brokerId}); taxa de exercício estimada pela liquidação — confira.`
+          );
+        }
+        exercisePortions.push({
+          allocation,
+          allocQty,
+          portion,
+          ratio,
+          openingAllocations,
+          exerciseBrokerId,
+        });
+      }
+      const exerciseGroups = new Map<string, ExercisePortion[]>();
+      for (const portion of exercisePortions) {
+        const key = `${portion.exerciseBrokerId ?? ''}|${portion.allocation.exerciseDate}`;
+        const group = exerciseGroups.get(key) || [];
+        group.push(portion);
+        exerciseGroups.set(key, group);
+      }
+      for (const group of exerciseGroups.values()) {
+        const exerciseFees = exerciseFeeAllocationsForSettlement(
+          brokerFees,
+          group[0].exerciseBrokerId,
+          group.map((portion) => portion.portion),
+          op.id
+        );
+        group.forEach((portion, index) => {
+          pushEffective({
+            date: portion.allocation.exerciseDate,
+            type: opType,
+            quantity: portion.allocQty,
+            amount: portion.portion + portion.allocation.premiumAdjustment * portion.ratio,
+            brokerId: op.brokerId ?? null,
+            operationId: op.id,
+            totalQuantity: q,
+            exercised: true,
+            exerciseCode: portion.allocation.code,
+            exerciseFeeAllocations: [exerciseFees[index], ...portion.openingAllocations],
+          });
         });
       }
       const commonQty = q - exercisedQty;
@@ -290,6 +476,9 @@ export function computeTaxMonths(
           type: op.type,
           quantity: commonQty,
           amount: q > 0 ? (amt * commonQty) / q : amt,
+          brokerId: op.brokerId ?? null,
+          operationId: op.id,
+          totalQuantity: q,
         });
       }
       i++;
@@ -310,50 +499,88 @@ export function computeTaxMonths(
       // Exercício primeiro (posição/custo do dia), sem casar day trade:
       // exercício + negociação no mesmo dia não é day trade (art. 65 §13).
       for (const op of dayOps.filter((entry) => entry.exercised)) {
+        const exerciseFees = op.exerciseFeeAllocations || [];
         if (op.type === 'buy') {
-          totalCost += op.amount;
+          // Compra por exercício: prêmio ajusta o custo e as taxas
+          // (exercício + abertura da opção) capitalizam junto; exibidas
+          // no mês do exercício, sem exibir de novo na venda futura.
+          const fees = feesOf(exerciseFees);
+          totalCost += op.amount + fees;
           quantity += op.quantity;
+          pushCostFees(exerciseFees, true);
+          addFeeAllocations(date, exerciseFees);
         } else {
           const category: TaxCategory =
             cls === 'fii' ? 'fii' : cls === 'etf_bdr' ? 'etf_bdr_swing' : 'exercise';
           const pm = avg();
           const cost = op.quantity * pm;
+          const consumed = consumeCostFees(op.quantity);
+          const feeAllocations = [...consumed.allocations, ...exerciseFees];
+          addFeeAllocations(date, [...consumed.toDisplay, ...exerciseFees]);
           sales.push({
             date, month, ticker, category, exercised: true,
             quantity: op.quantity, proceeds: round2(op.amount), cost: round2(cost),
-            result: round2(op.amount - cost),
+            result: round2(op.amount - cost - feesOf(exerciseFees)),
+            fees: feesOf(feeAllocations),
+            feeAllocations,
             warning: op.quantity > quantity + 1e-9
               ? 'venda por exercício maior que a posição registrada (custo pode estar incompleto)'
               : undefined,
           });
           quantity = Math.max(0, quantity - op.quantity);
           totalCost = quantity * pm;
-          if (quantity <= 1e-9) { quantity = 0; totalCost = 0; }
+          if (quantity <= 1e-9) { quantity = 0; totalCost = 0; costFeePool.length = 0; }
         }
       }
       // Day trade FIFO: primeiro lote de compra com o primeiro de venda.
-      interface Lot { quantity: number; unitPrice: number }
+      interface Lot {
+        quantity: number;
+        unitPrice: number;
+        brokerId: string | null;
+        operationId: string;
+        totalQuantity: number;
+      }
       const buyLots: Lot[] = [];
       const sellLots: Lot[] = [];
       for (const op of dayOps.filter((entry) => !entry.exercised)) {
-        const lot = {
+        const lot: Lot = {
           quantity: op.quantity,
           unitPrice: op.quantity > 0 ? op.amount / op.quantity : 0,
+          brokerId: op.brokerId,
+          operationId: op.operationId,
+          totalQuantity: op.totalQuantity,
         };
         if (op.type === 'buy') buyLots.push(lot);
         else sellLots.push(lot);
       }
+      const lotFee = (lot: Lot, kind: 'equity' | 'day_trade', lotQuantity: number) =>
+        feeAllocationFor(brokerFees, lot.brokerId, kind, {
+          fraction: lot.totalQuantity > 1e-9 ? lotQuantity / lot.totalQuantity : 1,
+          operationId: lot.operationId,
+        });
       while (buyLots.length > 0 && sellLots.length > 0) {
         const buy = buyLots[0];
         const sell = sellLots[0];
         const dayQty = Math.min(buy.quantity, sell.quantity);
         const proceeds = sell.unitPrice * dayQty;
         const cost = buy.unitPrice * dayQty;
+        if (buy.brokerId && sell.brokerId && buy.brokerId !== sell.brokerId) {
+          addWarning(
+            date,
+            `${ticker} em ${date}: compra e venda no mesmo dia em corretoras diferentes (${buy.brokerId} x ${sell.brokerId}) tratadas como day trade — day trade exige o mesmo intermediário; confira.`
+          );
+        }
+        // Day trade: as duas pernas pagam a taxa de day trade e deduzem
+        // na caixa day (FII day: caixa FII, como o resultado).
+        const feeAllocations = [lotFee(buy, 'day_trade', dayQty), lotFee(sell, 'day_trade', dayQty)];
+        addFeeAllocations(date, feeAllocations);
         sales.push({
           date, month, ticker,
           category: cls === 'fii' ? 'fii' : 'day_trade', dayTrade: true,
           quantity: dayQty, proceeds: round2(proceeds), cost: round2(cost),
-          result: round2(proceeds - cost),
+          result: round2(proceeds - cost - feesOf(feeAllocations)),
+          fees: feesOf(feeAllocations),
+          feeAllocations,
         });
         buy.quantity -= dayQty;
         sell.quantity -= dayQty;
@@ -368,28 +595,67 @@ export function computeTaxMonths(
         const pm = avg();
         const cost = lot.quantity * pm;
         const proceeds = lot.unitPrice * lot.quantity;
+        // Venda swing: taxa da venda deduz; taxa da compra já está no
+        // custo médio e é reconhecida na proporção vendida.
+        const sellFee = lotFee(lot, 'equity', lot.quantity);
+        const consumed = consumeCostFees(lot.quantity);
+        const feeAllocations = [...consumed.allocations, sellFee];
+        addFeeAllocations(date, [...consumed.toDisplay, sellFee]);
         sales.push({
           date, month, ticker, category,
           warning: lot.quantity > quantity + 1e-9
             ? 'venda maior que a posição registrada (custo pode estar incompleto)'
             : undefined,
           quantity: lot.quantity, proceeds: round2(proceeds), cost: round2(cost),
-          result: round2(proceeds - cost),
+          result: round2(proceeds - cost - sellFee.amount),
+          fees: feesOf(feeAllocations),
+          feeAllocations,
         });
         quantity = Math.max(0, quantity - lot.quantity);
         totalCost = quantity * pm;
-        if (quantity <= 1e-9) { quantity = 0; totalCost = 0; }
+        if (quantity <= 1e-9) { quantity = 0; totalCost = 0; costFeePool.length = 0; }
       }
       for (const lot of buyLots) {
-        totalCost += lot.unitPrice * lot.quantity;
+        // Compra swing: taxa capitaliza no custo (preço médio fiscal).
+        const buyFee = lotFee(lot, 'equity', lot.quantity);
+        totalCost += lot.unitPrice * lot.quantity + buyFee.amount;
         quantity += lot.quantity;
+        pushCostFees([buyFee], false);
       }
     }
   }
 
   sales.sort((a, b) => a.date.localeCompare(b.date));
+  // Avisos de taxa: sem corretora / corretora fora da configuração
+  // entram com taxa zero — avisar no mês do reconhecimento.
+  for (const [month, allocations] of feeAllocationsByMonth) {
+    const missing = allocations.filter((allocation) => allocation.missingBroker).length;
+    if (missing > 0) {
+      addWarning(
+        `${month}-01`,
+        `${missing} perna(s) de operação sem corretora neste mês: taxa estimada zero. Informe a corretora na operação (e cadastre as taxas em Ajustes) para estimar.`
+      );
+    }
+    const unknown = new Map<string, number>();
+    for (const allocation of allocations) {
+      if (allocation.unknownBroker && allocation.brokerId) {
+        unknown.set(allocation.brokerId, (unknown.get(allocation.brokerId) || 0) + 1);
+      }
+    }
+    for (const [brokerId, count] of unknown) {
+      addWarning(
+        `${month}-01`,
+        `${count} perna(s) com corretora "${brokerId}" fora da configuração de Ajustes: taxa estimada zero.`
+      );
+    }
+  }
   const warningMonths = [...warningsByMonth.keys()].sort();
-  if (sales.length === 0 && warningMonths.length === 0 && premiumDayMap.size === 0) return [];
+  if (
+    sales.length === 0 &&
+    warningMonths.length === 0 &&
+    premiumDayMap.size === 0 &&
+    feeAllocationsByMonth.size === 0
+  ) return [];
 
   const premiumMonths = [...premiumDayMap.keys()].map((date) => date.slice(0, 7)).sort();
   const monthCandidates = [
@@ -402,6 +668,8 @@ export function computeTaxMonths(
     ...(warningMonths.length > 0
       ? [warningMonths[0], warningMonths[warningMonths.length - 1]]
       : []),
+    // Mês só com taxa reconhecida (ex.: compra por exercício) aparece.
+    ...[...feeAllocationsByMonth.keys()].sort(),
   ].sort();
   const months: string[] = [];
   const first = monthCandidates[0];
@@ -517,11 +785,28 @@ export function computeTaxMonths(
     if (total <= 0) { status = 'exempt'; darfCarry = 0; }
     else if (total < DARF_MINIMUM) { status = 'below_minimum'; darfCarry = total; }
     else { status = 'due'; darfAmount = total; darfCarry = 0; }
+    const monthFeeAllocations = feeAllocationsByMonth.get(month) || [];
+    const brokerFeeTotals = new Map<string, TaxMonthBrokerFees>();
+    for (const allocation of monthFeeAllocations) {
+      const key = allocation.brokerId ?? '';
+      const entry = brokerFeeTotals.get(key) || {
+        brokerId: allocation.brokerId,
+        brokerName: allocation.brokerName,
+        amount: 0,
+      };
+      entry.amount = round2(entry.amount + allocation.amount);
+      brokerFeeTotals.set(key, entry);
+    }
+    const monthBrokerFees = [...brokerFeeTotals.values()].sort(
+      (a, b) => b.amount - a.amount || a.brokerName.localeCompare(b.brokerName)
+    );
     result.push({
       month, categories, sales: monthSales, taxDue,
       darfAccumulatedIn: accumulatedIn, darfAmount,
       darfCarryOut: darfCarry, status, dueDate: darfDueDate(month),
       warnings: warningsByMonth.get(month) || [],
+      brokerFees: monthBrokerFees,
+      totalFees: feesOf(monthFeeAllocations),
     });
   }
   return result;

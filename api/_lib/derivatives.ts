@@ -42,6 +42,13 @@
  * Futuros (WIN/WDO etc.) ficam fora: ajuste diário não tem modelo aqui.
  */
 
+import {
+  feeAllocationFor,
+  type BrokerFeeAllocation,
+  type BrokerFeeConfig,
+} from './brokerFees.js';
+
+export type { BrokerFeeAllocation, BrokerFeeConfig };
 export type DerivativeKind = 'option';
 export type DerivativeSide = 'buy' | 'sell';
 export type OptionType = 'call' | 'put';
@@ -66,6 +73,8 @@ export interface DerivativeOperationLike {
   derivativeUnderlying?: string | null;
   /** Flag manual na liquidação da ação: código da série exercida. */
   derivativeExerciseCode?: string | null;
+  /** Corretora da operação (taxa estimada no IR); ausente = sem corretora. */
+  brokerId?: string | null;
   createdAt?: unknown;
 }
 
@@ -310,6 +319,14 @@ export interface DerivativeRealizedEvent {
   proceeds: number;
   /** Custo/prêmio da posição encerrada no evento */
   cost: number;
+  /**
+   * Taxas estimadas das pernas reconhecidas neste evento (abertura +
+   * zeragem; pó: só abertura; day trade: as duas pernas), quando a
+   * análise recebe a configuração de corretoras. `result` já vem
+   * líquido delas nesse caso; sem configuração, 0 e resultado bruto.
+   */
+  fees: number;
+  feeAllocations: BrokerFeeAllocation[];
 }
 
 export interface DerivativeExercise {
@@ -335,6 +352,11 @@ export interface DerivativeExercise {
    * recebido; short call: +prêmio recebido; long put: -prêmio pago.
    */
   premiumAdjustment: number;
+  /** Taxa estimada da perna de abertura da opção exercida (mês do exercício). */
+  openingFees: number;
+  feeAllocations: BrokerFeeAllocation[];
+  /** Corretora da liquidação da ação (cobra o exercício), se informada. */
+  stockBrokerId: string | null;
   /** true quando a flag manual na liquidação confirmou o exercício */
   flagged: boolean;
 }
@@ -448,6 +470,10 @@ function opAmount(op: DerivativeOperationLike): number {
   return Math.abs(Number(op.quantity) || 0) * Math.abs(Number(op.unitPrice) || 0);
 }
 
+interface OpenFeeEntry {
+  allocation: BrokerFeeAllocation;
+}
+
 interface SeriesState {
   parsed: ParsedOptionCode;
   expiry: string;
@@ -460,6 +486,8 @@ interface SeriesState {
   dayTradeResult: number;
   closedAt: string | null;
   events: DerivativeRealizedEvent[];
+  /** Taxas das pernas de abertura ainda não reconhecidas (prêmio médio). */
+  feePool: OpenFeeEntry[];
 }
 
 /**
@@ -498,8 +526,62 @@ function strikeDistance(strikeDigits: string, stockPrice: number): number {
  */
 export function analyzeDerivatives(
   operations: DerivativeOperationLike[],
-  todayIso?: string
+  todayIso?: string,
+  brokerFees?: BrokerFeeConfig[]
 ): DerivativeSummary {
+  // Sem configuração (tela/API de posição): resultado bruto, como antes.
+  // Com configuração (IR/DARF, mesmo lista vazia): taxas das pernas são
+  // reconhecidas no encerramento/vencimento/exercício e o resultado dos
+  // eventos vem líquido; sem corretora na operação, taxa zero sinalizada.
+  const feesEnabled = brokerFees !== undefined;
+  const feeFor = (
+    brokerId: string | null | undefined,
+    kind: 'option' | 'day_trade',
+    fraction: number,
+    operationId?: string | null
+  ): BrokerFeeAllocation | null =>
+    feesEnabled
+      ? feeAllocationFor(brokerFees, brokerId, kind, { fraction, operationId })
+      : null;
+  const scaleAllocation = (
+    allocation: BrokerFeeAllocation | null,
+    ratio: number
+  ): BrokerFeeAllocation | null =>
+    allocation ? { ...allocation, amount: round2(allocation.amount * ratio) } : null;
+  const pushFeePool = (state: SeriesState, allocation: BrokerFeeAllocation | null) => {
+    if (!allocation) return;
+    state.feePool.push({ allocation });
+  };
+  // Reconhece a fração da posição (prêmio médio) que está encerrando/
+  // exercendo/vencendo, de TODAS as pernas de abertura ainda no pool
+  // — não FIFO, para a taxa exibida reconciliar com o prêmio médio.
+  const consumeFeePool = (
+    state: SeriesState,
+    quantity: number,
+    positionQuantity: number
+  ): BrokerFeeAllocation[] => {
+    const fraction =
+      positionQuantity > EPS ? Math.min(1, Math.max(0, quantity / positionQuantity)) : 1;
+    const allocations: BrokerFeeAllocation[] = [];
+    for (const entry of state.feePool) {
+      const amount = round2(entry.allocation.amount * fraction);
+      allocations.push({ ...entry.allocation, amount });
+      entry.allocation = {
+        ...entry.allocation,
+        amount: round2(entry.allocation.amount - amount),
+      };
+    }
+    for (let idx = state.feePool.length - 1; idx >= 0; idx--) {
+      const allocation = state.feePool[idx].allocation;
+      if (allocation.amount <= 0 && !allocation.missingBroker && !allocation.unknownBroker) {
+        state.feePool.splice(idx, 1);
+      }
+    }
+    if (fraction >= 1) state.feePool.length = 0;
+    return allocations;
+  };
+  const feesOf = (allocations: BrokerFeeAllocation[]) =>
+    round2(allocations.reduce((sum, allocation) => sum + allocation.amount, 0));
   const today = todayIso && isIsoDay(todayIso) ? todayIso : derivativeOpDateIso(new Date());
   const warningDetails: DerivativeWarning[] = [];
   const warn = (date: string | null, message: string) =>
@@ -597,6 +679,7 @@ export function analyzeDerivatives(
         dayTradeResult: 0,
         closedAt: null,
         events: [],
+        feePool: [],
       };
       bySeries.set(key, state);
     }
@@ -652,35 +735,65 @@ export function analyzeDerivatives(
       byDay.set(date, list);
     }
 
-    const applyTrade = (side: DerivativeSide, quantity: number, amount: number, date: string) => {
+    interface TradeMeta {
+      brokerId: string | null;
+      operationId: string | null;
+      /** Quantidade total da operação (rateio da taxa fixa por porção). */
+      totalQuantity: number;
+    }
+    const applyTrade = (
+      side: DerivativeSide,
+      quantity: number,
+      amount: number,
+      date: string,
+      meta: TradeMeta
+    ) => {
       if (quantity <= EPS) return;
       const premium = amount / quantity;
       const signed = side === 'buy' ? quantity : -quantity;
+      // Taxa desta porção da operação; reconhecida na zeragem (perna de
+      // fechamento) ou diferida no pool (perna de abertura).
+      const tradeFee = feeFor(
+        meta.brokerId,
+        'option',
+        meta.totalQuantity > EPS ? quantity / meta.totalQuantity : 1,
+        meta.operationId
+      );
       if (Math.abs(state.openQuantity) <= EPS || (state.openQuantity > 0) === (signed > 0)) {
         const newQuantity = state.openQuantity + signed;
         state.avgPremium =
           (state.avgPremium * Math.abs(state.openQuantity) + amount) / Math.abs(newQuantity);
         state.openQuantity = newQuantity;
         state.closedAt = null;
+        pushFeePool(state, tradeFee);
         return;
       }
       // Zeragem (parcial ou total) contra a posição aberta.
       const closeQty = Math.min(Math.abs(state.openQuantity), quantity);
       const wasLong = state.openQuantity > 0;
-      const result = wasLong
+      const grossResult = wasLong
         ? (premium - state.avgPremium) * closeQty
         : (state.avgPremium - premium) * closeQty;
+      // Zeragem reconhece as duas pernas: abertura (pool, prêmio médio) + esta.
+      const closingFee = scaleAllocation(tradeFee, quantity > EPS ? closeQty / quantity : 1);
+      const feeAllocations = [
+        ...consumeFeePool(state, closeQty, Math.abs(state.openQuantity)),
+        ...(closingFee ? [closingFee] : []),
+      ];
+      const fees = feesOf(feeAllocations);
       const event: DerivativeRealizedEvent = {
         date,
         code: parsed.code,
         optionType: parsed.optionType,
         expiry,
         quantity: closeQty,
-        result: round2(result),
+        result: round2(grossResult - fees),
         dayTrade: false,
         kind: 'close',
         proceeds: round2(wasLong ? premium * closeQty : state.avgPremium * closeQty),
         cost: round2(wasLong ? state.avgPremium * closeQty : premium * closeQty),
+        fees,
+        feeAllocations,
       };
       state.events.push(event);
       state.realizedResult = round2(state.realizedResult + event.result);
@@ -696,6 +809,10 @@ export function analyzeDerivatives(
         state.openQuantity = side === 'buy' ? remainder : -remainder;
         state.avgPremium = premium;
         state.closedAt = null;
+        pushFeePool(
+          state,
+          scaleAllocation(tradeFee, quantity > EPS ? remainder / quantity : 0)
+        );
       }
     };
 
@@ -703,13 +820,25 @@ export function analyzeDerivatives(
       const dayOps = byDay.get(date) || [];
       // Day trade FIFO: primeiro lote de compra casa com o primeiro de
       // venda do dia (não a média do dia).
-      interface Lot { quantity: number; unitPremium: number }
+      interface Lot {
+        quantity: number;
+        unitPremium: number;
+        brokerId: string | null;
+        operationId: string | null;
+        totalQuantity: number;
+      }
       const buyLots: Lot[] = [];
       const sellLots: Lot[] = [];
       for (const op of dayOps) {
         const quantity = Math.abs(Number(op.quantity) || 0);
         const amount = opAmount(op);
-        const lot = { quantity, unitPremium: quantity > 0 ? amount / quantity : 0 };
+        const lot: Lot = {
+          quantity,
+          unitPremium: quantity > 0 ? amount / quantity : 0,
+          brokerId: op.brokerId ?? null,
+          operationId: op.id ?? null,
+          totalQuantity: quantity,
+        };
         if (op.derivativeSide === 'sell') {
           sellLots.push(lot);
           state.premiumSold = round2(state.premiumSold + amount);
@@ -724,17 +853,32 @@ export function analyzeDerivatives(
         const quantity = Math.min(buy.quantity, sell.quantity);
         const proceeds = sell.unitPremium * quantity;
         const cost = buy.unitPremium * quantity;
+        if (buy.brokerId && sell.brokerId && buy.brokerId !== sell.brokerId) {
+          const message = `${parsed.code} em ${date}: compra e venda no mesmo dia em corretoras diferentes (${buy.brokerId} x ${sell.brokerId}) tratadas como day trade — day trade exige o mesmo intermediário; confira.`;
+          if (!seriesWarnings.some((warning) => warning.message === message)) {
+            seriesWarnings.push({ date, message });
+          }
+        }
+        // Day trade: as duas pernas pagam a taxa de day trade da
+        // corretora de cada uma, deduzidas na caixa day do mês.
+        const feeAllocations = [
+          feeFor(buy.brokerId, 'day_trade', buy.totalQuantity > EPS ? quantity / buy.totalQuantity : 1, buy.operationId),
+          feeFor(sell.brokerId, 'day_trade', sell.totalQuantity > EPS ? quantity / sell.totalQuantity : 1, sell.operationId),
+        ].filter((allocation): allocation is BrokerFeeAllocation => allocation !== null);
+        const fees = feesOf(feeAllocations);
         const event: DerivativeRealizedEvent = {
           date,
           code: parsed.code,
           optionType: parsed.optionType,
           expiry,
           quantity,
-          result: round2(proceeds - cost),
+          result: round2(proceeds - cost - fees),
           dayTrade: true,
           kind: 'close',
           proceeds: round2(proceeds),
           cost: round2(cost),
+          fees,
+          feeAllocations,
         };
         state.events.push(event);
         state.realizedResult = round2(state.realizedResult + event.result);
@@ -753,13 +897,13 @@ export function analyzeDerivatives(
         premiumDay(date).commonPremiumNet = round2(
           premiumDay(date).commonPremiumNet + lot.unitPremium * lot.quantity
         );
-        applyTrade('sell', lot.quantity, lot.unitPremium * lot.quantity, date);
+        applyTrade('sell', lot.quantity, lot.unitPremium * lot.quantity, date, lot);
       }
       for (const lot of buyLots) {
         premiumDay(date).commonPremiumNet = round2(
           premiumDay(date).commonPremiumNet - lot.unitPremium * lot.quantity
         );
-        applyTrade('buy', lot.quantity, lot.unitPremium * lot.quantity, date);
+        applyTrade('buy', lot.quantity, lot.unitPremium * lot.quantity, date, lot);
       }
     }
 
@@ -816,6 +960,10 @@ export function analyzeDerivatives(
         });
       }
     }
+    // Exercício reconhece a taxa da perna de abertura da opção no mês
+    // do exercício (a taxa do exercício em si quem calcula é o IR, pelo
+    // volume financeiro da liquidação e modo da corretora).
+    const feeAllocations = consumeFeePool(state, quantity, seriesWork.remaining);
     const exercise: DerivativeExercise = {
       stockOperationId: entry.op.id ?? null,
       date: entry.date,
@@ -826,6 +974,9 @@ export function analyzeDerivatives(
       stockSide,
       quantity,
       premiumAdjustment: round2(signedAdjustment),
+      openingFees: feesOf(feeAllocations),
+      feeAllocations,
+      stockBrokerId: entry.op.brokerId ?? null,
       flagged,
     };
     seriesWork.exercises.push(exercise);
@@ -1022,18 +1173,23 @@ export function analyzeDerivatives(
       } else {
         const long = positionAtExpiry > 0;
         const dustQty = seriesWork.remaining;
-        const result = long ? -state.avgPremium * dustQty : state.avgPremium * dustQty;
+        const grossResult = long ? -state.avgPremium * dustQty : state.avgPremium * dustQty;
+        // Pó reconhece a taxa da perna de abertura no mês do vencimento.
+        const feeAllocations = consumeFeePool(state, dustQty, dustQty);
+        const fees = feesOf(feeAllocations);
         const event: DerivativeRealizedEvent = {
           date: expiry,
           code: parsed.code,
           optionType: parsed.optionType,
           expiry,
           quantity: dustQty,
-          result: round2(result),
+          result: round2(grossResult - fees),
           dayTrade: false,
           kind: 'expiry',
           proceeds: round2(long ? 0 : state.avgPremium * dustQty),
           cost: round2(long ? state.avgPremium * dustQty : 0),
+          fees,
+          feeAllocations,
         };
         state.events.push(event);
         state.realizedResult = round2(state.realizedResult + event.result);

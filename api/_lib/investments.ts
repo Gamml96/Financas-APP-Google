@@ -174,6 +174,12 @@ export interface InvestmentOperation {
   derivativeUnderlying?: string | null;
   /** Liquidação da ação: flag manual do código da série exercida nela */
   derivativeExerciseCode?: string | null;
+  /**
+   * Corretora da operação (id de `userSettings.brokerFees`), para estimar
+   * a taxa no IR/DARF. Só compra/venda de ação/ETF/FII e opção; ausente/
+   * null = sem corretora (taxa estimada zero, com aviso no DARF).
+   */
+  brokerId?: string | null;
   /** Origem do lançamento; ausente em operação antiga (ver operationSource) */
   source?: OperationSource | null;
   createdAt?: unknown;
