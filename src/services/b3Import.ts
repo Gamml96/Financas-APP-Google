@@ -48,8 +48,6 @@ export interface B3Proposal {
   amount: number;
   incomeKind?: IncomeKind;
   corporateKind?: CorporateKind;
-  /** Grupamento: quantidade da linha é a resultante (alvo), não o delta */
-  targetQuantity?: number;
   /** Ativo existente casado (ticker/Tesouro/nome), quando houver */
   assetId?: string;
   assetLabel?: string;
@@ -121,12 +119,6 @@ export function parseB3Date(value: unknown): string {
   return '';
 }
 
-// Units (pacote ON+PN) terminam em 11 mas são ação, não FII.
-const KNOWN_UNITS = new Set([
-  'BPAC11', 'TAEE11', 'KLBN11', 'SANB11', 'SAPR11', 'ALUP11', 'ENGI11',
-  'RANI11', 'ISAE11', 'TRPL11', 'BIDI11', 'MODL11', 'SULA11', 'PSSA11',
-]);
-
 const KNOWN_ETFS = new Set([
   'BOVA11', 'IVVB11', 'SMAL11', 'HASH11', 'BOVV11', 'XBOV11', 'PIBB11',
   'ECOO11', 'GOVE11', 'MATB11', 'FIND11', 'ISUS11', 'DIVO11', 'SPXI11',
@@ -162,9 +154,7 @@ export function parseB3Product(product: string): ParsedProduct {
 
   // Ticker antes de Tesouro: ETF de Tesouro Selic ("LFTS11 - ... TESOURO
   // SELIC ETF") é ETF cotado, não título do Tesouro Direto.
-  const tickerFirst = raw
-    .toUpperCase()
-    .match(/^([A-Z]{4}ETF\d{2}|[A-Z]{4}\d{1,2})\b/);
+  const tickerFirst = raw.toUpperCase().match(/^([A-Z]{4}\d{1,2})\b/);
   const tesouro = tickerFirst
     ? null
     : norm.match(/tesouro\s+(selic|prefixado|ipca\+?|igpm|renda\+?|educa\+?)/);
@@ -207,22 +197,16 @@ export function parseB3Product(product: string): ParsedProduct {
     };
   }
 
-  const tickerMatch = raw
-    .toUpperCase()
-    .match(/\b([A-Z]{4}ETF\d{2}|[A-Z]{4}\d{1,2})\b/);
+  const tickerMatch = raw.toUpperCase().match(/\b([A-Z]{4}\d{1,2})\b/);
   if (tickerMatch) {
-    const rawTicker = normalizeTicker(tickerMatch[1]);
-    // ETF renomeado na B3: mesmo fundo, ticker novo no extrato recente.
-    const ticker = rawTicker === 'LFTSETF11' ? 'LFTS11' : rawTicker;
+    const ticker = normalizeTicker(tickerMatch[1]);
     const suffix = ticker.replace(/^[A-Z]{4}/, '');
     const type: InvestmentType =
-      KNOWN_ETFS.has(ticker) || /ETF\d{2}$/.test(ticker) || /\betf\b/.test(norm)
+      KNOWN_ETFS.has(ticker) || /\betf\b/.test(norm)
         ? 'etf'
-        : KNOWN_UNITS.has(ticker)
-          ? 'stock'
-          : suffix === '11'
-            ? 'fii'
-            : 'stock';
+        : suffix === '11'
+          ? 'fii'
+          : 'stock';
     const name = raw.replace(new RegExp(`^${ticker}\\s*[-–—]?\\s*`, 'i'), '').trim() || ticker;
     return { ticker, type, name };
   }
@@ -433,12 +417,8 @@ function businessDayDiff(from: string, to: string): number {
 
 interface LendingMarker {
   rowIndex: number;
-  /**
-   * 'return' = taxa/fim/devolução; 'any' = contrato sem valor, que pode
-   * preceder tanto a entrega (liquidação débito) quanto a devolução
-   * sem taxa (liquidação crédito) — quem decide é a liquidação seguinte.
-   */
-  phase: 'return' | 'any';
+  /** 'out' = contrato/saída para o tomador; 'return' = fim/devolução */
+  phase: 'out' | 'return';
   key: string;
   quantity: number;
   date: string;
@@ -479,7 +459,6 @@ function matchLendingLiquidations(
     if (!product || !movement) return;
     const date = parseB3Date(pickField(row, 'date'));
     const quantity = Math.abs(parseB3Number(pickField(row, 'quantity')));
-    const amount = Math.abs(parseB3Number(pickField(row, 'amount')));
     if (!date || quantity <= 0) return;
     const mov = normalizeText(movement);
     const dir = normalizeText(String(pickField(row, 'direction') ?? ''));
@@ -494,16 +473,7 @@ function matchLendingLiquidations(
     if (isLending) {
       if (/renova/.test(mov)) return; // renovação não move custódia
       const explicitReturn = /devolu|fim|encerr|vencimento|retorno/.test(mov);
-      // Padrão real B3: contrato de saída é "Empréstimo" Credito SEM valor
-      // e a entrega é a liquidação Debito do dia seguinte; na devolução,
-      // "Empréstimo" Credito COM valor pequeno (taxa do doador) precede a
-      // liquidação Credito com valor cheio de referência. Taxa = retorno.
-      const phase =
-        explicitReturn || isOut || (isIn && amount > 0)
-          ? 'return'
-          : isIn
-            ? 'any'
-            : null;
+      const phase = explicitReturn || isOut ? 'return' : isIn ? 'out' : null;
       if (phase) {
         markers.push({ rowIndex, phase, key, quantity, date, consumed: false });
       }
@@ -528,15 +498,14 @@ function matchLendingLiquidations(
       let best: LendingMarker | undefined;
       let bestDiff = Number.POSITIVE_INFINITY;
       for (const marker of markers) {
-        if (marker.consumed) continue;
-        if (liquidation.phase === 'out' && marker.phase !== 'any') continue;
+        if (marker.consumed || marker.phase !== liquidation.phase) continue;
         if (marker.key !== liquidation.key) continue;
         if (Math.abs(marker.quantity - liquidation.quantity) > 1e-6) continue;
         const diff = businessDayDiff(marker.date, liquidation.date);
-        // Marcador sempre antes da liquidação (mesmo dia até 2 dias úteis):
-        // taxa/contrato registrado depois não casa — evita a liquidação
-        // roubar o marcador da devolução seguinte.
-        const inWindow = diff >= 0 && diff <= 2;
+        // Saída: contrato no mesmo dia ou dia útil anterior à liquidação.
+        // Devolução: fim/devolução a até 1 dia útil da liquidação.
+        const inWindow =
+          liquidation.phase === 'out' ? diff >= 0 && diff <= 1 : Math.abs(diff) <= 1;
         if (!inWindow) continue;
         if (Math.abs(diff) < bestDiff) {
           best = marker;
@@ -546,79 +515,6 @@ function matchLendingLiquidations(
       if (best) {
         best.consumed = true;
         matched.add(liquidation.rowIndex);
-        return;
-      }
-      // Devolução consolidada: liquidação crédito cuja quantidade é a
-      // soma de taxas de empréstimo recentes (lotes devolvidos juntos).
-      if (liquidation.phase === 'return') {
-        const candidates = markers.filter(
-          (marker) =>
-            !marker.consumed &&
-            marker.phase === 'return' &&
-            marker.key === liquidation.key &&
-            businessDayDiff(marker.date, liquidation.date) >= 0 &&
-            businessDayDiff(marker.date, liquidation.date) <= 2
-        );
-        const combo: LendingMarker[] = [];
-        const search = (start: number, remaining: number): boolean => {
-          if (Math.abs(remaining) <= 1e-6) return combo.length >= 2;
-          if (combo.length >= 3 || remaining < -1e-6) return false;
-          for (let i = start; i < candidates.length; i++) {
-            combo.push(candidates[i]);
-            if (search(i + 1, remaining - candidates[i].quantity)) return true;
-            combo.pop();
-          }
-          return false;
-        };
-        if (search(0, liquidation.quantity)) {
-          combo.forEach((marker) => (marker.consumed = true));
-          matched.add(liquidation.rowIndex);
-        }
-      }
-    });
-  return matched;
-}
-
-/**
- * Atualização que é conversão de recibo de subscrição (XXXX13 -> XXXX11):
- * existe linha "Recibo de Subscrição" do mesmo emissor/quantidade antes
- * (janela de 90 dias). As demais Atualizações (retorno de custódia etc.)
- * seguem ignoradas. Retorna os rowIndex das conversões.
- */
-function matchSubscriptionConversions(
-  rows: Array<Record<string, unknown>>
-): Set<number> {
-  const receipts: Array<{ base: string; quantity: number; date: string; consumed: boolean }> = [];
-  const updates: Array<{ rowIndex: number; base: string; quantity: number; date: string }> = [];
-  rows.forEach((row, rowIndex) => {
-    const product = String(pickField(row, 'product') ?? '').trim();
-    const movement = normalizeText(String(pickField(row, 'movement') ?? ''));
-    const date = parseB3Date(pickField(row, 'date'));
-    const quantity = Math.abs(parseB3Number(pickField(row, 'quantity')));
-    const ticker = parseB3Product(product).ticker;
-    if (!date || quantity <= 0 || !ticker) return;
-    const base = ticker.slice(0, 4);
-    if (/recibo de subscri/.test(movement)) {
-      receipts.push({ base, quantity, date, consumed: false });
-    } else if (/atualiza/.test(movement)) {
-      updates.push({ rowIndex, base, quantity, date });
-    }
-  });
-  const matched = new Set<number>();
-  updates
-    .sort((a, b) => a.date.localeCompare(b.date) || a.rowIndex - b.rowIndex)
-    .forEach((update) => {
-      const receipt = receipts.find(
-        (r) =>
-          !r.consumed &&
-          r.base === update.base &&
-          Math.abs(r.quantity - update.quantity) <= 1e-6 &&
-          r.date <= update.date &&
-          businessDayDiff(r.date, update.date) <= 65
-      );
-      if (receipt) {
-        receipt.consumed = true;
-        matched.add(update.rowIndex);
       }
     });
   return matched;
@@ -635,7 +531,6 @@ export function buildB3Proposals(
 ): B3Proposal[] {
   const proposals: B3Proposal[] = [];
   const lendingLiquidations = matchLendingLiquidations(rows);
-  const subscriptionConversions = matchSubscriptionConversions(rows);
   const opsByAsset = new Map<string, InvestmentOperation[]>();
   for (const op of operations) {
     const list = opsByAsset.get(op.investmentId) || [];
@@ -655,10 +550,7 @@ export function buildB3Proposals(
     let amount = Math.abs(parseB3Number(pickField(row, 'amount')));
     if (amount <= 0 && quantity > 0 && unitPrice > 0) amount = quantity * unitPrice;
 
-    const isSubscriptionConversion = subscriptionConversions.has(rowIndex);
-    const classified = isSubscriptionConversion
-      ? ({ kind: 'buy' } as Classified)
-      : classifyB3Movement(movement, direction, amount);
+    const classified = classifyB3Movement(movement, direction, amount);
     const parsed = parseB3Product(product);
     const base: B3Proposal = {
       rowIndex,
@@ -673,8 +565,6 @@ export function buildB3Proposals(
       amount: Math.round(amount * 100) / 100,
       incomeKind: classified.incomeKind,
       corporateKind: classified.corporateKind,
-      targetQuantity:
-        classified.corporateKind === 'reverse_split' ? quantity : undefined,
     };
 
     if (!date) {
@@ -711,7 +601,7 @@ export function buildB3Proposals(
       proposals.push({ ...base, status: 'ignored', reason: 'evento corporativo sem quantidade no arquivo: confira manualmente' });
       return;
     }
-    if (amount <= 0 && classified.kind !== 'corporate' && !isSubscriptionConversion) {
+    if (amount <= 0 && classified.kind !== 'corporate') {
       proposals.push({
         ...base,
         status: 'ignored',
@@ -774,15 +664,6 @@ export function buildB3Proposals(
         status: 'review',
         reason:
           'Tesouro identificado pela família/ano, mas o vencimento exato não vem no arquivo: cadastre o título e reimporte, ou aprove após conferir',
-      });
-      return;
-    }
-    if (isSubscriptionConversion) {
-      proposals.push({
-        ...base,
-        status: 'review',
-        reason:
-          'subscrição convertida: recibo virou cota/ação; quantidade entra, mas o custo pago na subscrição não vem nesta linha — informe o custo editando a operação após aprovar',
       });
       return;
     }
@@ -1112,14 +993,9 @@ export function simulateB3Reconstruction(
     } else if (proposal.kind === 'income') {
       state.incomeTotal += proposal.amount;
     } else if (proposal.kind === 'corporate') {
-      if (proposal.corporateKind === 'reverse_split') {
-        // Linha de grupamento traz a quantidade RESULTANTE (alvo):
-        // delta = alvo - posição simulada até aqui.
-        const target = proposal.targetQuantity ?? proposal.quantity;
-        state.quantity = target;
-      } else {
-        state.quantity += proposal.quantity;
-      }
+      const delta =
+        proposal.corporateKind === 'reverse_split' ? -proposal.quantity : proposal.quantity;
+      state.quantity += delta;
       if (state.quantity <= 1e-9 && state.quantity >= -1e-9) {
         state.quantity = 0;
         state.cost = 0;
@@ -1145,41 +1021,4 @@ export function simulateB3Reconstruction(
     })
     .sort((a, b) => a.label.localeCompare(b.label));
   return { assets, excluded, needsInitial: assets.some((a) => a.neededInitialQuantity > 0) };
-}
-
-
-/**
- * Quantidade a gravar por proposta aprovada. Só difere da linha no
- * grupamento: a operação `corporate` grava o delta removido
- * (posição simulada cronologicamente - alvo), nunca o alvo.
- */
-export function resolveB3WriteQuantities(
-  proposals: B3Proposal[],
-  initial: Record<string, B3InitialPosition> = {}
-): Map<number, number> {
-  const quantities = new Map<string, number>();
-  const writeQuantity = new Map<number, number>();
-  const sorted = [...proposals].sort(
-    (a, b) => a.date.localeCompare(b.date) || a.rowIndex - b.rowIndex
-  );
-  for (const proposal of sorted) {
-    const key = b3ProposalAssetKey(proposal);
-    if (!quantities.has(key)) {
-      quantities.set(key, Math.max(0, Number(initial[key]?.quantity) || 0));
-    }
-    const current = quantities.get(key) || 0;
-    if (proposal.kind === 'buy') quantities.set(key, current + proposal.quantity);
-    else if (proposal.kind === 'sell') quantities.set(key, current - proposal.quantity);
-    else if (proposal.kind === 'corporate') {
-      if (proposal.corporateKind === 'reverse_split') {
-        const target = proposal.targetQuantity ?? proposal.quantity;
-        writeQuantity.set(proposal.rowIndex, Math.max(0, current - target));
-        quantities.set(key, target);
-        continue;
-      }
-      quantities.set(key, current + proposal.quantity);
-    }
-    writeQuantity.set(proposal.rowIndex, proposal.quantity);
-  }
-  return writeQuantity;
 }

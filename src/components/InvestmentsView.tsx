@@ -104,7 +104,6 @@ import {
   b3ProposalDocId,
   chunkB3Writes,
   b3ProposalAssetKey,
-  resolveB3WriteQuantities,
   type B3InitialPosition,
   type B3Proposal,
 } from '../services/b3Import';
@@ -1045,8 +1044,6 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     // regrava os mesmos documentos, sem duplicar operação nem ativo.
     const writes: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
     const createdByKey = new Map<string, string>();
-    // Grupamento grava delta removido, não a quantidade-alvo da linha.
-    const writeQuantities = resolveB3WriteQuantities(proposals, initialPositions);
     for (const proposal of proposals) {
       let assetId = proposal.assetId;
       if (!assetId && proposal.newAsset) {
@@ -1075,7 +1072,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         investmentId: assetId,
         type: proposal.kind,
         date: Timestamp.fromDate(new Date(y, m - 1, d, 12, 0, 0, 0)),
-        quantity: writeQuantities.get(proposal.rowIndex) ?? proposal.quantity,
+        quantity: proposal.quantity,
         unitPrice:
           proposal.unitPrice > 0
             ? proposal.unitPrice
