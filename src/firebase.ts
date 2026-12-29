@@ -38,9 +38,11 @@ import {
 } from './services/investmentCache';
 import defaultFirebaseConfig from '../firebase-applet-config.json';
 
-// Preview pode apontar para um projeto Firebase separado (cota e dados
-// próprios) via variáveis VITE_FIREBASE_* definidas só no ambiente
-// Preview da Vercel. Sem elas, vale a config versionada (produção).
+// Preview pode apontar para um projeto Firebase próprio (cota e dados
+// de teste separados dos de produção) via variáveis VITE_FIREBASE_*
+// definidas só no ambiente Preview da Vercel. Sem elas, vale a config
+// versionada (produção). O servidor aceita token desse projeto via a
+// mesma variável (api/_lib/sessionAuth.ts).
 const env = import.meta.env;
 const firebaseConfig = env.VITE_FIREBASE_PROJECT_ID ? {
   apiKey: env.VITE_FIREBASE_API_KEY,

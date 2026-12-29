@@ -167,6 +167,51 @@ export async function verifyFirebaseIdToken(
  * qualquer trabalho caro de quem chama. Token ausente ou malformado é
  * rejeitado sem tocar rede/Firestore.
  */
+/**
+ * Projeto Firebase cujos tokens este ambiente aceita. Preview usa
+ * projeto próprio (vidi-preview) via VITE_FIREBASE_PROJECT_ID — a
+ * mesma variável que configura o cliente — enquanto a service
+ * account do servidor continua sendo a de produção. Sem a variável
+ * (produção), vale o projeto da service account. A variável vem do
+ * deploy, nunca do cliente: token de outro projeto segue rejeitado
+ * por aud/iss.
+ */
+export function resolveSessionProjectId(
+  env: Record<string, string | undefined>,
+  serviceAccountProjectId: string
+): string {
+  return env.FIREBASE_PROJECT_ID || env.VITE_FIREBASE_PROJECT_ID || serviceAccountProjectId;
+}
+
+export function resolveSessionDatabaseId(
+  env: Record<string, string | undefined>,
+  usingEnvProject: boolean
+): string {
+  if (usingEnvProject) return env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || '(default)';
+  return env.FIRESTORE_DATABASE_ID || DEFAULT_DB_ID;
+}
+
+/**
+ * Whitelist no projeto do ambiente quando ele difere do da service
+ * account (preview): lê allowed_users/<email> via REST do Firestore
+ * com o próprio ID token do usuário — as regras permitem get do
+ * próprio e-mail. Sem afrouxar: 404/403 = fora da whitelist.
+ */
+async function isAllowedViaRest(
+  token: string,
+  projectId: string,
+  databaseId: string,
+  email: string
+): Promise<boolean> {
+  const url =
+    `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}` +
+    `/databases/${encodeURIComponent(databaseId)}/documents/allowed_users/${encodeURIComponent(email)}`;
+  const response = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
+  if (response.status === 200) return true;
+  if (response.status === 403 || response.status === 404) return false;
+  throw new SessionAuthError(503, 'auth-unavailable', 'Não foi possível validar a sessão agora.');
+}
+
 export async function requireAllowedSession(
   authorizationHeader: string | string[] | undefined
 ): Promise<SessionInfo> {
@@ -178,15 +223,24 @@ export async function requireAllowedSession(
     throw new SessionAuthError(401, 'missing-credentials', 'Envie a sessão em "Authorization: Bearer <ID token>".');
   }
 
-  const { db, projectId } = getServerAdmin();
+  const { db, projectId: serviceAccountProjectId } = getServerAdmin();
+  const projectId = resolveSessionProjectId(process.env, serviceAccountProjectId);
   const session = await verifyFirebaseIdToken(token, projectId);
   // Whitelist também no servidor: sessão de conta Google fora de
   // allowed_users não entra. Sem exigir email_verified: produção não
   // exige nas regras e usuários atuais podem ter e-mail não verificado.
   if (session.email !== ADMIN_EMAIL) {
+    const usingEnvProject = projectId !== serviceAccountProjectId;
     const allowed =
       session.email.length > 0 &&
-      (await db.collection('allowed_users').doc(session.email).get()).exists;
+      (usingEnvProject
+        ? await isAllowedViaRest(
+            token,
+            projectId,
+            resolveSessionDatabaseId(process.env, true),
+            session.email
+          )
+        : (await db.collection('allowed_users').doc(session.email).get()).exists);
     if (!allowed) {
       throw new SessionAuthError(403, 'not-allowed', 'Esta conta não está autorizada a usar o Vidi.');
     }
