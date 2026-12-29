@@ -7,16 +7,21 @@ import {
   classifyInvestmentSyncError,
   clearInvestmentCache,
   decodeCacheValue,
+  deriveInvestmentIndexNotice,
   encodeCacheValue,
   FULL_RECONCILIATION_INTERVAL_MS,
   initialInvestmentSyncState,
+  investmentCacheCorruptionMessage,
   investmentCacheKey,
   investmentSyncErrorMessage,
   isFirestoreQuotaError,
   isInvestmentCachePersistSuppressed,
+  isValidCachedAsset,
+  isValidCachedOperation,
   loadInvestmentCache,
   planInvestmentSync,
   reconcileInvestmentSnapshot,
+  resetWatermarkForReconciliation,
   resumeInvestmentCachePersist,
   saveInvestmentCacheCollection,
   simulateInvestmentListenerReads,
@@ -84,7 +89,8 @@ const operation = (id: string, extra: Record<string, unknown> = {}): InvestmentO
     ...extra,
   }) as InvestmentOperation;
 
-const META = { cursor: { seconds: 1_700_000_200, nanoseconds: 0 }, lastFullSyncAt: 1_700_000_300_000 };
+const NOW = 1_700_000_300_000;
+const META = { cursor: { seconds: 1_700_000_200, nanoseconds: 0 }, lastFullSyncAt: NOW };
 
 describe('serialização do cache (Timestamp)', () => {
   it('round-trip preserva seconds/nanoseconds aninhados', () => {
@@ -129,9 +135,9 @@ describe('serialização do cache (Timestamp)', () => {
 describe('cache local por usuário com cursor', () => {
   it('salva e hidrata ativos, operações, cursor e reconciliação', () => {
     const storage = new FakeStorage();
-    expect(saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, 111)).toBe(true);
+    expect(saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, NOW)).toBe(true);
     expect(
-      saveInvestmentCacheCollection(storage, 'user-1', 'operations', [operation('op1')], META, 222)
+      saveInvestmentCacheCollection(storage, 'user-1', 'operations', [operation('op1')], META, NOW + 1000)
     ).toBe(true);
 
     const loaded = loadInvestmentCache(storage, 'user-1');
@@ -139,8 +145,8 @@ describe('cache local por usuário com cursor', () => {
     expect(loaded.assets[0].ticker).toBe('A1');
     expect(loaded.operations).toHaveLength(1);
     expect(toDate(loaded.operations[0].date).getTime()).toBe(1_700_000_000_123);
-    expect(loaded.assetsSavedAt).toBe(111);
-    expect(loaded.operationsSavedAt).toBe(222);
+    expect(loaded.assetsSavedAt).toBe(NOW);
+    expect(loaded.operationsSavedAt).toBe(NOW + 1000);
     expect(loaded.assetsMeta.cursor).toEqual(META.cursor);
     expect(loaded.assetsMeta.lastFullSyncAt).toBe(META.lastFullSyncAt);
     expect(loaded.assetsMeta.hasCache).toBe(true);
@@ -148,7 +154,7 @@ describe('cache local por usuário com cursor', () => {
 
   it('não vaza cache entre usuários', () => {
     const storage = new FakeStorage();
-    saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, 111);
+    saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, NOW);
     const other = loadInvestmentCache(storage, 'user-2');
     expect(other.assets).toEqual([]);
     expect(other.assetsMeta.hasCache).toBe(false);
@@ -239,17 +245,17 @@ describe('cache local por usuário com cursor', () => {
 
   it('falha ao persistir remove o cache velho da coleção', () => {
     const storage = new FakeStorage();
-    expect(saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, 111)).toBe(true);
+    expect(saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, NOW)).toBe(true);
     storage.failOnSet = true;
-    expect(saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a2')], META, 222)).toBe(false);
+    expect(saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a2')], META, NOW + 1000)).toBe(false);
     expect(storage.has(investmentCacheKey('user-1', 'assets'))).toBe(false);
     expect(loadInvestmentCache(storage, 'user-1').assetsMeta.hasCache).toBe(false);
   });
 
   it('teto por coleção e teto total removem o cache velho', () => {
     const storage = new FakeStorage();
-    saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, 111);
-    saveInvestmentCacheCollection(storage, 'user-1', 'operations', [operation('op1')], META, 111);
+    saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, NOW);
+    saveInvestmentCacheCollection(storage, 'user-1', 'operations', [operation('op1')], META, NOW);
     const assetsLen = storage.getItem(investmentCacheKey('user-1', 'assets'))!.length;
     const opsLen = storage.getItem(investmentCacheKey('user-1', 'operations'))!.length;
     // Teto total menor que a soma: salvar operações de novo falha e apaga o velho
@@ -275,21 +281,21 @@ describe('cache local por usuário com cursor', () => {
 describe('logout limpa cache e vence o flush de desmontagem', () => {
   it('clear apaga as duas coleções e save posterior não ressuscita', () => {
     const storage = new FakeStorage();
-    saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, 111);
-    saveInvestmentCacheCollection(storage, 'user-1', 'operations', [operation('op1')], META, 111);
+    saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, NOW);
+    saveInvestmentCacheCollection(storage, 'user-1', 'operations', [operation('op1')], META, NOW);
     clearInvestmentCache(storage, 'user-1', 999);
     expect(storage.has(investmentCacheKey('user-1', 'assets'))).toBe(false);
     expect(storage.has(investmentCacheKey('user-1', 'operations'))).toBe(false);
     expect(isInvestmentCachePersistSuppressed(storage, 'user-1')).toBe(true);
     // Flush tardio da desmontagem (mesma aba ou outra): não grava.
-    expect(saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, 1000)).toBe(false);
+    expect(saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, NOW)).toBe(false);
     expect(storage.has(investmentCacheKey('user-1', 'assets'))).toBe(false);
     // Outro usuário não é afetado pela flag.
-    expect(saveInvestmentCacheCollection(storage, 'user-2', 'assets', [{ ...asset('a1'), userId: 'user-2' }], META, 1000)).toBe(true);
+    expect(saveInvestmentCacheCollection(storage, 'user-2', 'assets', [{ ...asset('a1'), userId: 'user-2' }], META, NOW)).toBe(true);
     // Próximo login monta a tela e libera a persistência.
     resumeInvestmentCachePersist(storage, 'user-1');
     expect(isInvestmentCachePersistSuppressed(storage, 'user-1')).toBe(false);
-    expect(saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, 1001)).toBe(true);
+    expect(saveInvestmentCacheCollection(storage, 'user-1', 'assets', [asset('a1')], META, NOW)).toBe(true);
   });
 });
 
@@ -299,6 +305,7 @@ describe('watermark: plano e avanço do cursor', () => {
     cursor: { seconds: 1_700_000_200, nanoseconds: 0 },
     lastFullSyncAt: 1_700_000_300_000,
     hasCache: true,
+    corruption: null,
     ...extra,
   });
 
@@ -521,6 +528,315 @@ describe('simulação honesta de leituras (regra dos 30 min + watermark)', () =>
   });
 });
 
+describe('teto anti-futuro do cursor e reset na reconciliação', () => {
+  const legit = fakeTimestamp(1_700_000_200, 500_000_000);
+  const future = fakeTimestamp(1_700_000_200 + 86_400, 0); // +1 dia vs NOW
+  const poisonedCursor = { seconds: 1_700_000_200 + 86_400, nanoseconds: 0 };
+
+  it('updatedAt futuro não avança o cursor além do teto (nem clampar)', () => {
+    // Só o futuro: cursor não nasce.
+    expect(advanceWatermark(null, [future], { now: NOW })).toBeNull();
+    // Futuro + legítimo: vale o legítimo menos a folga.
+    expect(advanceWatermark(null, [future, legit], { now: NOW })).toEqual({
+      seconds: 1_700_000_200,
+      nanoseconds: 400_000_000,
+    });
+    // Cursor são + só futuro: fica onde estava (doc futuro relê depois).
+    const cursor = { seconds: 1_700_000_200, nanoseconds: 400_000_000 };
+    expect(advanceWatermark(cursor, [future], { now: NOW })).toEqual(cursor);
+  });
+
+  it('skew pequeno (relógio do servidor adiantado) ainda avança', () => {
+    const slightlyAhead = fakeTimestamp(NOW / 1000 + 60, 0);
+    expect(advanceWatermark(null, [slightlyAhead], { now: NOW })).toEqual({
+      seconds: NOW / 1000 + 59,
+      nanoseconds: 900_000_000,
+    });
+  });
+
+  it('cursor já envenenado perde o piso: sem candidato são vira null', () => {
+    expect(advanceWatermark(poisonedCursor, [], { now: NOW })).toBeNull();
+    expect(advanceWatermark(poisonedCursor, [future], { now: NOW })).toBeNull();
+    // Com candidato são, reseta para ele em vez de manter o veneno.
+    expect(advanceWatermark(poisonedCursor, [legit], { now: NOW })).toEqual({
+      seconds: 1_700_000_200,
+      nanoseconds: 400_000_000,
+    });
+  });
+
+  it('reconciliação completa reseta: regride, esvazia e ignora futuro', () => {
+    const highCursor = { seconds: 1_700_000_250, nanoseconds: 0 };
+    // Avanço normal nunca regride...
+    expect(advanceWatermark(highCursor, [legit], { now: NOW })).toEqual(highCursor);
+    // ...mas o reset a partir do conjunto autoritativo regride.
+    expect(resetWatermarkForReconciliation([legit], { now: NOW })).toEqual({
+      seconds: 1_700_000_200,
+      nanoseconds: 400_000_000,
+    });
+    expect(
+      advanceWatermark(highCursor, [legit], { now: NOW, reset: true })
+    ).toEqual({ seconds: 1_700_000_200, nanoseconds: 400_000_000 });
+    // Coleção vazia / só futuro / só legado sem updatedAt: sem cursor.
+    expect(resetWatermarkForReconciliation([], { now: NOW })).toBeNull();
+    expect(resetWatermarkForReconciliation([future], { now: NOW })).toBeNull();
+    expect(resetWatermarkForReconciliation([null, undefined], { now: NOW })).toBeNull();
+  });
+
+  it('gravar nunca persiste cursor futuro/malformado', () => {
+    const storage = new FakeStorage();
+    expect(
+      saveInvestmentCacheCollection(
+        storage,
+        'user-1',
+        'assets',
+        [asset('a1')],
+        { cursor: poisonedCursor, lastFullSyncAt: NOW },
+        NOW
+      )
+    ).toBe(true);
+    const loaded = loadInvestmentCache(storage, 'user-1', { now: NOW });
+    expect(loaded.assets).toHaveLength(1); // itens hidratam
+    expect(loaded.assetsMeta.cursor).toBeNull(); // veneno não persiste
+    expect(loaded.assetsMeta.corruption).toBeNull(); // já saneado na gravação
+    expect(planInvestmentSync(loaded.assetsMeta, { now: NOW }).mode).toBe('full');
+  });
+});
+
+describe('cursor corrompido vira erro/recuperação, não silêncio', () => {
+  const putAssets = (storage: FakeStorage, payload: Record<string, unknown>) =>
+    storage.setItem(
+      investmentCacheKey('user-1', 'assets'),
+      JSON.stringify({
+        version: 2,
+        userId: 'user-1',
+        savedAt: NOW,
+        cursor: META.cursor,
+        lastFullSyncAt: NOW,
+        items: [{ id: 'a1', userId: 'user-1', name: 'Meu', type: 'stock' }],
+        ...payload,
+      })
+    );
+
+  it('cursor futuro no disco: itens hidratam, cursor cai, plano é recuperação', () => {
+    const storage = new FakeStorage();
+    putAssets(storage, { cursor: { seconds: NOW / 1000 + 86_400, nanoseconds: 0 } });
+    const loaded = loadInvestmentCache(storage, 'user-1', { now: NOW });
+    expect(loaded.assets.map((a) => a.id)).toEqual(['a1']);
+    expect(loaded.assetsMeta.cursor).toBeNull();
+    expect(loaded.assetsMeta.corruption).toBe('future-cursor');
+    const plan = planInvestmentSync(loaded.assetsMeta, { now: NOW });
+    expect(plan.mode).toBe('full');
+    expect(plan.reason).toBe('corrupt-cursor');
+    expect(plan.cursor).toBeNull();
+  });
+
+  it('cursor malformado ou sem reconciliação válida: invalid-cursor', () => {
+    const storage = new FakeStorage();
+    for (const payload of [
+      { cursor: { seconds: 'amanhã', nanoseconds: 0 } },
+      { cursor: { seconds: 1_700_000_200.5, nanoseconds: 0 } },
+      { cursor: { seconds: 1_700_000_200, nanoseconds: 1_000_000_000 } },
+      { cursor: { seconds: -5, nanoseconds: 0 } },
+      { lastFullSyncAt: null },
+      { lastFullSyncAt: NOW + 86_400_000 },
+    ]) {
+      putAssets(storage, payload);
+      const loaded = loadInvestmentCache(storage, 'user-1', { now: NOW });
+      expect(loaded.assets).toHaveLength(1);
+      expect(loaded.assetsMeta.cursor).toBeNull();
+      expect(loaded.assetsMeta.corruption).toBe('invalid-cursor');
+      expect(planInvestmentSync(loaded.assetsMeta, { now: NOW }).reason).toBe('corrupt-cursor');
+    }
+  });
+
+  it('payload/itens corrompidos: corrupt-cache, sem fingir que não havia cache', () => {
+    const storage = new FakeStorage();
+    storage.setItem(investmentCacheKey('user-1', 'assets'), '{não é json');
+    let loaded = loadInvestmentCache(storage, 'user-1', { now: NOW });
+    expect(loaded.assets).toEqual([]);
+    expect(loaded.assetsMeta.hasCache).toBe(false);
+    expect(loaded.assetsMeta.corruption).toBe('invalid-payload');
+    expect(planInvestmentSync(loaded.assetsMeta, { now: NOW }).reason).toBe('corrupt-cache');
+
+    putAssets(storage, {
+      items: [{ id: 'x', userId: 'user-1', name: 'X', type: 'banana' }],
+    });
+    loaded = loadInvestmentCache(storage, 'user-1', { now: NOW });
+    expect(loaded.assetsMeta.corruption).toBe('invalid-items');
+    expect(planInvestmentSync(loaded.assetsMeta, { now: NOW }).reason).toBe('corrupt-cache');
+  });
+
+  it('estado nasce em erro/recuperação e a confirmação do servidor limpa', () => {
+    let state = initialInvestmentSyncState('full', NOW, 'future-cursor');
+    expect(state.status).toBe('error');
+    expect(state.errorKind).toBe('corrupt-cache');
+    expect(investmentCacheCorruptionMessage('future-cursor')).toContain('inválido');
+    state = transitionInvestmentSync(state, { type: 'start', mode: 'full' });
+    expect(state.status).toBe('syncing');
+    state = transitionInvestmentSync(state, { type: 'server-confirmed', savedAt: NOW + 1 });
+    expect(state.status).toBe('synced');
+    expect(state.errorKind).toBeNull();
+    // Evento explícito também marca recuperação.
+    state = transitionInvestmentSync(state, { type: 'corrupt-cache' });
+    expect(state.status).toBe('error');
+    expect(state.errorKind).toBe('corrupt-cache');
+  });
+
+  it('meta em memória com cursor futuro também cai em recuperação no plano', () => {
+    const plan = planInvestmentSync(
+      {
+        savedAt: NOW,
+        cursor: { seconds: NOW / 1000 + 86_400, nanoseconds: 0 },
+        lastFullSyncAt: NOW,
+        hasCache: true,
+        corruption: null,
+      },
+      { now: NOW }
+    );
+    expect(plan).toEqual({ mode: 'full', reason: 'corrupt-cursor', cursor: null });
+  });
+});
+
+describe('hidratação valida derivativo, corporateKind e type', () => {
+  const derivativeOp = (extra: Record<string, unknown> = {}) => ({
+    id: 'op-deriv',
+    userId: 'user-1',
+    investmentId: 'a1',
+    type: 'derivative',
+    date: { seconds: 1_700_000_000, nanoseconds: 0 },
+    quantity: 100,
+    unitPrice: 1.5,
+    amount: 150,
+    derivativeKind: 'option',
+    derivativeCode: 'BBASK219', // K = call de novembro
+    derivativeSide: 'buy',
+    optionType: 'call',
+    derivativeExpiry: '2026-11-20',
+    derivativeUnderlying: 'BBAS',
+    ...extra,
+  });
+  const plainOp = (extra: Record<string, unknown> = {}) => ({
+    id: 'op1',
+    userId: 'user-1',
+    investmentId: 'a1',
+    type: 'buy',
+    date: { seconds: 1_700_000_000, nanoseconds: 0 },
+    quantity: 10,
+    unitPrice: 25.5,
+    amount: 255,
+    ...extra,
+  });
+
+  it('derivativo consistente hidrata; inconsistências descartam', () => {
+    expect(isValidCachedOperation(derivativeOp(), 'user-1')).toBe(true);
+    for (const extra of [
+      { optionType: 'put' }, // letra K é call
+      { derivativeCode: 'BBASW219' }, // W fora de A-X
+      { derivativeCode: 'banana' },
+      { derivativeUnderlying: 'PETR' }, // base != raiz do código
+      { derivativeSide: 'hold' },
+      { derivativeKind: 'future' },
+      { derivativeExpiry: '2026-02-30' },
+      { derivativeExpiry: '20/11/2026' },
+      { amount: 999 }, // amount != quantidade x prêmio
+      { quantity: 0 },
+      { derivativeExerciseCode: 'BBASK219' }, // flag não vale em derivativo
+    ]) {
+      expect(isValidCachedOperation(derivativeOp(extra), 'user-1')).toBe(false);
+    }
+    // Put consistente (letra M-X) hidrata.
+    expect(
+      isValidCachedOperation(
+        derivativeOp({ derivativeCode: 'BBASW219'.replace('W', 'X'), optionType: 'put' }),
+        'user-1'
+      )
+    ).toBe(true);
+  });
+
+  it('campo de derivativo fora de derivative e flag de exercício inválida descartam', () => {
+    expect(isValidCachedOperation(plainOp({ derivativeCode: 'BBASK219' }), 'user-1')).toBe(false);
+    expect(isValidCachedOperation(plainOp({ derivativeKind: 'option' }), 'user-1')).toBe(false);
+    expect(
+      isValidCachedOperation(plainOp({ derivativeExerciseCode: 'BBASK219' }), 'user-1')
+    ).toBe(true);
+    expect(
+      isValidCachedOperation(plainOp({ derivativeExerciseCode: 'lixo' }), 'user-1')
+    ).toBe(false);
+    expect(
+      isValidCachedOperation(
+        plainOp({ type: 'income', incomeKind: 'dividend', derivativeExerciseCode: 'BBASK219' }),
+        'user-1'
+      )
+    ).toBe(false);
+  });
+
+  it('corporateKind/incomeKind/adjustMode/source inválidos descartam; legado ausente ok', () => {
+    expect(
+      isValidCachedOperation(plainOp({ type: 'corporate', corporateKind: 'bonus' }), 'user-1')
+    ).toBe(true);
+    expect(isValidCachedOperation(plainOp({ type: 'corporate' }), 'user-1')).toBe(true);
+    expect(
+      isValidCachedOperation(plainOp({ type: 'corporate', corporateKind: 'desdobro' }), 'user-1')
+    ).toBe(false);
+    expect(
+      isValidCachedOperation(plainOp({ type: 'income', incomeKind: 'banana' }), 'user-1')
+    ).toBe(false);
+    expect(
+      isValidCachedOperation(plainOp({ type: 'adjust', adjustMode: 'banana' }), 'user-1')
+    ).toBe(false);
+    expect(isValidCachedOperation(plainOp({ source: 'planilha' }), 'user-1')).toBe(false);
+    expect(isValidCachedOperation(plainOp({ quantity: -1 }), 'user-1')).toBe(false);
+    expect(isValidCachedOperation(plainOp({ type: 'banana' }), 'user-1')).toBe(false);
+  });
+
+  it('type de ativo fora do modelo (crypto/other) descarta a coleção', () => {
+    const base = { id: 'a1', userId: 'user-1', name: 'Meu' };
+    for (const type of ['stock', 'fii', 'etf', 'fund', 'fixed_income']) {
+      expect(isValidCachedAsset({ ...base, type }, 'user-1')).toBe(true);
+    }
+    for (const type of ['crypto', 'other', 'banana']) {
+      expect(isValidCachedAsset({ ...base, type }, 'user-1')).toBe(false);
+    }
+  });
+});
+
+describe('indexNotice limpa quando o índice volta a funcionar', () => {
+  const indexError = Object.assign(new Error('The query requires an index.'), {
+    code: 'firestore/failed-precondition',
+  });
+
+  it('fallback arma no erro de índice e só limpa com watermark confirmado', () => {
+    let state = initialInvestmentSyncState('watermark', NOW);
+    expect(deriveInvestmentIndexNotice(state)).toBeNull();
+    state = transitionInvestmentSync(state, { type: 'error', error: indexError });
+    expect(state.indexFallback).toBe(true);
+    expect(deriveInvestmentIndexNotice(state)).toContain('Índice de sincronização');
+    // Cai para completa: confirmar a completa NÃO prova o índice.
+    state = transitionInvestmentSync(state, { type: 'start', mode: 'full' });
+    expect(deriveInvestmentIndexNotice(state)).not.toBeNull();
+    state = transitionInvestmentSync(state, { type: 'server-confirmed', savedAt: NOW + 1 });
+    expect(state.status).toBe('synced');
+    expect(deriveInvestmentIndexNotice(state)).not.toBeNull();
+    // Nova tentativa de watermark (ex.: Sincronizar tudo): aviso fica
+    // até o servidor confirmar a query com índice.
+    state = transitionInvestmentSync(state, { type: 'start', mode: 'watermark' });
+    expect(deriveInvestmentIndexNotice(state)).not.toBeNull();
+    state = transitionInvestmentSync(state, { type: 'server-confirmed', savedAt: NOW + 2 });
+    expect(state.indexFallback).toBe(false);
+    expect(deriveInvestmentIndexNotice(state)).toBeNull();
+  });
+
+  it('erro que não é de índice não arma o aviso', () => {
+    let state = initialInvestmentSyncState('watermark', NOW);
+    state = transitionInvestmentSync(state, {
+      type: 'error',
+      error: Object.assign(new Error('Quota exceeded.'), { code: 'firestore/resource-exhausted' }),
+    });
+    expect(state.indexFallback).toBe(false);
+    expect(deriveInvestmentIndexNotice(state)).toBeNull();
+  });
+});
+
 describe('fiação no app (fonte)', () => {
   const view = readFileSync(new URL('../src/components/InvestmentsView.tsx', import.meta.url), 'utf8');
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
@@ -533,6 +849,23 @@ describe('fiação no app (fonte)', () => {
     expect(view).toContain('{ includeMetadataChanges: true }');
     expect(view).toContain("window.addEventListener('pagehide', onPageHide)");
     expect(view).toContain('planInvestmentSync');
+  });
+
+  it('sync completa reseta o cursor e corrupção/índice derivam do estado', () => {
+    // Reset só na reconciliação completa ainda não registrada.
+    expect(view).toContain(
+      "runtime.mode === 'full' && runtime.fullReconciled && !runtime.fullSyncRecorded"
+    );
+    // meta.corruption entra no estado inicial e na mensagem da tela.
+    expect(view).toContain('initialCache.assetsMeta.corruption');
+    expect(view).toContain('metas.operations.corruption');
+    expect(view).toContain('investmentCacheCorruptionMessage');
+    expect(view).toContain("type: 'corrupt-cache'");
+    // Banner de índice derivado dos estados, sem setState próprio.
+    expect(view).toContain(
+      'deriveInvestmentIndexNotice(syncStates.assets, syncStates.operations)'
+    );
+    expect(view).not.toContain('setIndexNotice');
   });
 
   it('key={user.uid} remonta a tela por usuário', () => {
@@ -564,10 +897,25 @@ describe('fiação no app (fonte)', () => {
   });
 
   it('API exclui via tombstone e filtra excluídos das leituras', () => {
-    expect(api).toContain('batch.update(opRef, { deletedAt: now, updatedAt: now })');
-    expect(api).toContain('await ref.update({ deletedAt: now, updatedAt: now })');
-    expect(api).toContain('await opRef.update({ deletedAt: now, updatedAt: now })');
+    // Tombstone com serverTimestamp (lote do ativo, ativo e operação):
+    // deletedAt + updatedAt juntos, senão o watermark não enxerga.
+    const tombstones = [
+      ...api.matchAll(
+        /deletedAt: FieldValue\.serverTimestamp\(\),\s*\n\s*updatedAt: FieldValue\.serverTimestamp\(\),/g
+      ),
+    ];
+    expect(tombstones.length).toBeGreaterThanOrEqual(3);
     expect(api).toContain('isTombstoned');
+  });
+
+  it('rules limitam updatedAt/deletedAt a request.time + 5 min sem quebrar legado', () => {
+    const rules = readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8');
+    // Teto anti-futuro nas duas coleções do watermark.
+    expect(rules).toContain("data[field] <= request.time + duration.value(5, 'm')");
+    const writeTsUses = [...rules.matchAll(/optWriteTs\(data, '(updatedAt|deletedAt)'\)/g)];
+    expect(writeTsUses).toHaveLength(4); // investments + investmentOperations
+    // Ausente/null continua válido (legado sem updatedAt não quebra).
+    expect(rules).toContain("return !(field in data) || data[field] == null ||");
   });
 
   it('índice composto userId+updatedAt declarado para as duas coleções', () => {

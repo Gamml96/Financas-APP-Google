@@ -41,11 +41,31 @@
  * futura deles entra pelo watermark; o que escapar disso a
  * reconciliação periódica corrige.
  *
+ * Cursor envenenado: `updatedAt` muito no futuro (relógio adulterado,
+ * escrita via Admin SDK, que ignora as rules) NÃO avança o cursor além
+ * do teto `agora + WATERMARK_MAX_FUTURE_SKEW_MS` — senão toda escrita
+ * real seguinte ficaria `<= cursor` e invisível até a reconciliação.
+ * O documento futuro é relido a cada abertura (1 leitura) até ser
+ * reescrito com `updatedAt` são. Cursor salvo já futuro/corrompido
+ * vira estado de erro/recuperação (`meta.corruption`): itens válidos
+ * hidratam, mas a abertura força reconciliação completa, que RESETA
+ * o cursor a partir do conjunto autoritativo (pode regredir ou virar
+ * null se a coleção esvaziou) em vez de só avançar monotonicamente.
+ *
  * Módulo puro: não importa Firebase nem acessa rede. O storage é
  * injetável para teste; no app é o `localStorage` do navegador.
  */
 
-import type { Investment, InvestmentOperation } from './investments';
+import {
+  CORPORATE_KINDS,
+  INCOME_KINDS,
+  INVESTMENT_ADJUST_MODES,
+  INVESTMENT_OPERATION_TYPES,
+  INVESTMENT_TYPES,
+  OPERATION_SOURCES,
+  type Investment,
+  type InvestmentOperation,
+} from './investments';
 
 export interface InvestmentCacheStorage {
   getItem(key: string): string | null;
@@ -61,6 +81,23 @@ export interface InvestmentWatermark {
   nanoseconds: number;
 }
 
+/**
+ * Cache presente mas não confiável. Não é "sem cache": é estado de
+ * erro/recuperação — a abertura força reconciliação completa e a tela
+ * pode avisar, em vez de confiar silenciosamente num cursor podre ou
+ * fingir que nunca houve cache.
+ * - `invalid-payload`: JSON/versão/dono/savedAt ilegíveis (itens fora).
+ * - `invalid-items`: algum item com forma inválida (coleção fora).
+ * - `invalid-cursor`: cursor malformado ou sem reconciliação válida
+ *   que o sustente (itens válidos hidratam, cursor cai para null).
+ * - `future-cursor`: cursor além do teto anti-futuro (idem).
+ */
+export type InvestmentCacheCorruption =
+  | 'invalid-payload'
+  | 'invalid-items'
+  | 'invalid-cursor'
+  | 'future-cursor';
+
 export interface InvestmentCollectionCacheMeta {
   /** Epoch ms da última persistência confirmada pelo servidor. */
   savedAt: number | null;
@@ -69,6 +106,8 @@ export interface InvestmentCollectionCacheMeta {
   lastFullSyncAt: number | null;
   /** Havia payload válido deste usuário/coleção no aparelho. */
   hasCache: boolean;
+  /** Corrupção detectada na leitura; null = payload são ou ausente. */
+  corruption: InvestmentCacheCorruption | null;
 }
 
 export interface LoadedInvestmentCache {
@@ -108,6 +147,15 @@ export const FULL_RECONCILIATION_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
  * 1) e o cursor continua estável entre aberturas sem mudança.
  */
 export const WATERMARK_OVERLAP_MS = 100;
+/**
+ * Teto anti-futuro do cursor: `updatedAt` além de `agora + 5 min` é
+ * tratado como envenenado e não avança (nem é aceito vindo do disco).
+ * 5 min cobre o skew normal relógio do aparelho × servidor (o
+ * `serverTimestamp()` é hora do servidor; as rules usam a mesma
+ * tolerância contra `request.time`) sem deixar um `updatedAt` de
+ * 2100 esconder todas as escritas reais seguintes.
+ */
+export const WATERMARK_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 export function investmentCacheKey(userId: string, collection: InvestmentCacheCollection): string {
   return `${KEY_PREFIX}:v1:${userId}:${collection}`;
@@ -308,12 +356,39 @@ function isValidWatermark(value: unknown): value is InvestmentWatermark {
   const wm = value as Record<string, unknown>;
   return (
     typeof wm.seconds === 'number' &&
-    Number.isFinite(wm.seconds) &&
+    Number.isInteger(wm.seconds) &&
     typeof wm.nanoseconds === 'number' &&
     Number.isInteger(wm.nanoseconds) &&
     wm.nanoseconds >= 0 &&
     wm.nanoseconds < 1_000_000_000
   );
+}
+
+/**
+ * Cursor aceitável: forma válida, depois do epoch e dentro da faixa
+ * de Timestamp do Firestore. Cursor negativo/zero ou absurdo é
+ * corrupção, não watermark (a query `> cursor` leria tudo ou nada).
+ */
+function isValidCursorWatermark(value: unknown): value is InvestmentWatermark {
+  return (
+    isValidWatermark(value) &&
+    value.seconds >= 0 &&
+    value.seconds <= 253_402_300_799 &&
+    (value.seconds > 0 || value.nanoseconds > 0)
+  );
+}
+
+export function watermarkToMs(wm: InvestmentWatermark): number {
+  return wm.seconds * 1000 + wm.nanoseconds / 1_000_000;
+}
+
+/** Cursor/candidato além do teto anti-futuro para o `now` dado. */
+export function isFutureWatermark(
+  wm: InvestmentWatermark,
+  now: number = Date.now(),
+  maxFutureSkewMs: number = WATERMARK_MAX_FUTURE_SKEW_MS
+): boolean {
+  return watermarkToMs(wm) > now + maxFutureSkewMs;
 }
 
 /** `updatedAt` (Timestamp/Date/forma do cache/ISO) -> watermark, ou null. */
@@ -352,7 +427,44 @@ function subtractOverlap(wm: InvestmentWatermark): InvestmentWatermark {
     seconds -= 1;
     nanoseconds += 1_000_000_000;
   }
+  // Nunca abaixo do epoch: cursor negativo seria rejeitado na leitura
+  // do cache e viraria "corrupção" a cada abertura.
+  if (seconds < 0) return { seconds: 0, nanoseconds: 0 };
   return { seconds, nanoseconds };
+}
+
+export interface AdvanceWatermarkOptions {
+  /** Epoch ms de referência do teto anti-futuro (injetável p/ teste). */
+  now?: number;
+  maxFutureSkewMs?: number;
+  /**
+   * Reconciliação completa: `updatedAtValues` é o conjunto
+   * AUTORITATIVO inteiro, então o cursor é resetado a partir dele —
+   * pode regredir (documento de maior `updatedAt` apagado de verdade,
+   * cursor envenenado) ou virar null (coleção vazia/sem `updatedAt`
+   * são). Sem reset, o avanço é monotônico sobre o subconjunto que a
+   * query de watermark devolveu.
+   */
+  reset?: boolean;
+}
+
+/** Maior `updatedAt` são (válido, > epoch, dentro do teto) ou null. */
+function maxSaneWatermark(
+  updatedAtValues: readonly unknown[],
+  now: number,
+  maxFutureSkewMs: number
+): InvestmentWatermark | null {
+  let max: InvestmentWatermark | null = null;
+  for (const value of updatedAtValues) {
+    const wm = watermarkFromValue(value);
+    if (!wm || !isValidCursorWatermark(wm)) continue;
+    // Futuro além do teto: ignora o candidato em vez de clampar —
+    // clampar para agora+skew esconderia escritas reais dos próximos
+    // minutos; ignorar só relê esse documento a cada abertura.
+    if (isFutureWatermark(wm, now, maxFutureSkewMs)) continue;
+    if (!max || compareWatermarks(wm, max) > 0) max = wm;
+  }
+  return max;
 }
 
 /**
@@ -360,46 +472,100 @@ function subtractOverlap(wm: InvestmentWatermark): InvestmentWatermark {
  * pelo servidor (quem chama garante isso; snapshot de cache/pendente
  * nunca avança). Sem candidato maior que o cursor atual, devolve o
  * próprio cursor — é o que torna a abertura sem mudanças estável.
+ *
+ * Teto anti-futuro: candidato além de `now + skew` não avança nada.
+ * Cursor atual já envenenado (futuro/malformado) perde o piso
+ * monotônico: sem candidato são, o resultado é null — sinal de
+ * recuperação que força sync completa na próxima abertura, em vez de
+ * persistir o veneno. Com `reset: true` (reconciliação completa) o
+ * piso é sempre ignorado; ver `resetWatermarkForReconciliation`.
  */
 export function advanceWatermark(
   cursor: InvestmentWatermark | null,
-  updatedAtValues: readonly unknown[]
+  updatedAtValues: readonly unknown[],
+  options: AdvanceWatermarkOptions = {}
 ): InvestmentWatermark | null {
-  let max: InvestmentWatermark | null = null;
-  for (const value of updatedAtValues) {
-    const wm = watermarkFromValue(value);
-    if (wm && (!max || compareWatermarks(wm, max) > 0)) max = wm;
+  const now = options.now ?? Date.now();
+  const maxFutureSkewMs = options.maxFutureSkewMs ?? WATERMARK_MAX_FUTURE_SKEW_MS;
+  const max = maxSaneWatermark(updatedAtValues, now, maxFutureSkewMs);
+  if (options.reset) {
+    if (!max) return null;
+    const reset = subtractOverlap(max);
+    return isValidCursorWatermark(reset) ? reset : null;
   }
-  if (!max) return cursor;
+  const floor =
+    cursor && isValidCursorWatermark(cursor) && !isFutureWatermark(cursor, now, maxFutureSkewMs)
+      ? cursor
+      : null;
+  if (!max) return floor;
   const next = subtractOverlap(max);
-  if (cursor && compareWatermarks(next, cursor) <= 0) return cursor;
-  return next;
+  if (floor && compareWatermarks(next, floor) <= 0) return floor;
+  // Cursor resultante no epoch (max dentro da folga) não é cursor:
+  // null força sync completa em vez de query `> epoch` lendo tudo.
+  return isValidCursorWatermark(next) ? next : floor;
+}
+
+/**
+ * Cursor ao fim de uma reconciliação completa confirmada: reset a
+ * partir do conjunto autoritativo, sem piso do cursor anterior.
+ * É o que cura cursor envenenado/futuro e coleção que esvaziou.
+ */
+export function resetWatermarkForReconciliation(
+  updatedAtValues: readonly unknown[],
+  options: Omit<AdvanceWatermarkOptions, 'reset'> = {}
+): InvestmentWatermark | null {
+  return advanceWatermark(null, updatedAtValues, { ...options, reset: true });
 }
 
 export type InvestmentSyncMode = 'full' | 'watermark';
 
 export interface InvestmentSyncPlan {
   mode: InvestmentSyncMode;
-  reason: 'no-cache' | 'legacy-no-cursor' | 'periodic' | 'manual' | 'watermark';
+  reason:
+    | 'no-cache'
+    | 'legacy-no-cursor'
+    | 'periodic'
+    | 'manual'
+    | 'watermark'
+    | 'corrupt-cache'
+    | 'corrupt-cursor';
   cursor: InvestmentWatermark | null;
 }
 
 /**
  * Decide como ouvir a coleção nesta abertura:
+ * - cache corrompido (payload/itens) ou cursor corrompido/futuro =>
+ *   completa de recuperação, sem confiar no cursor salvo;
  * - sem cache válido, cache legado sem cursor ou reconciliação vencida
  *   (7 dias) / pedida manualmente => completa;
- * - com cursor e reconciliação em dia => só `updatedAt > cursor`.
+ * - com cursor são e reconciliação em dia => só `updatedAt > cursor`.
+ * O cursor é revalidado aqui (não só na leitura do disco) para meta
+ * montada em memória com cursor envenenado também cair em recuperação.
  */
 export function planInvestmentSync(
   meta: InvestmentCollectionCacheMeta,
   options: { now?: number; forceFull?: boolean } = {}
 ): InvestmentSyncPlan {
   const now = options.now ?? Date.now();
+  if (meta.corruption === 'invalid-payload' || meta.corruption === 'invalid-items') {
+    return { mode: 'full', reason: 'corrupt-cache', cursor: null };
+  }
+  if (meta.corruption === 'invalid-cursor' || meta.corruption === 'future-cursor') {
+    return { mode: 'full', reason: 'corrupt-cursor', cursor: null };
+  }
+  if (
+    meta.cursor &&
+    (!isValidCursorWatermark(meta.cursor) || isFutureWatermark(meta.cursor, now))
+  ) {
+    return { mode: 'full', reason: 'corrupt-cursor', cursor: null };
+  }
   if (options.forceFull) return { mode: 'full', reason: 'manual', cursor: meta.cursor };
   if (!meta.hasCache) return { mode: 'full', reason: 'no-cache', cursor: null };
   if (!meta.cursor) return { mode: 'full', reason: 'legacy-no-cursor', cursor: null };
   if (
     meta.lastFullSyncAt === null ||
+    // Reconciliação "no futuro" nunca venceria: meta podre, refaz.
+    meta.lastFullSyncAt > now + WATERMARK_MAX_FUTURE_SKEW_MS ||
     now - meta.lastFullSyncAt >= FULL_RECONCILIATION_INTERVAL_MS
   ) {
     return { mode: 'full', reason: 'periodic', cursor: meta.cursor };
@@ -416,11 +582,61 @@ export function isInvestmentTombstone(data: Record<string, unknown>): boolean {
 // Validação de forma da hidratação
 // ---------------------------------------------------------------------------
 
-const ASSET_TYPES = new Set(['stock', 'fii', 'etf', 'fund', 'fixed_income', 'crypto', 'other']);
-const OPERATION_TYPES = new Set(['buy', 'sell', 'adjust', 'income', 'corporate', 'derivative']);
+// Conjuntos derivados das constantes de `investments` (fonte única):
+// tipo fora daqui a tela não sabe renderizar — inclusive 'crypto'/'other',
+// que as rules ainda aceitam por legado mas o modelo do app não tem.
+const ASSET_TYPES = new Set<string>(INVESTMENT_TYPES);
+const OPERATION_TYPES = new Set<string>(INVESTMENT_OPERATION_TYPES);
+const CORPORATE_KIND_SET = new Set<string>(CORPORATE_KINDS);
+const INCOME_KIND_SET = new Set<string>(INCOME_KINDS);
+const ADJUST_MODE_SET = new Set<string>(INVESTMENT_ADJUST_MODES);
+const OPERATION_SOURCE_SET = new Set<string>(OPERATION_SOURCES);
+const DERIVATIVE_KIND_SET = new Set(['option']);
+const DERIVATIVE_SIDE_SET = new Set(['buy', 'sell']);
+const OPTION_TYPE_SET = new Set(['call', 'put']);
+/** Mesmo formato das rules/motor de derivativos (raiz pode ter dígito). */
+const OPTION_CODE_RE = /^[A-Z][A-Z0-9]{3}[A-X][0-9]{1,3}(W[1245])?E?$/;
+const DERIVATIVE_FIELDS = [
+  'derivativeKind',
+  'derivativeCode',
+  'derivativeSide',
+  'optionType',
+  'derivativeExpiry',
+  'derivativeUnderlying',
+] as const;
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isNonNegativeNumber(value: unknown): value is number {
+  return isFiniteNumber(value) && value >= 0;
+}
+
+function isOptionalFiniteNumber(value: unknown): boolean {
+  return value === undefined || value === null || isFiniteNumber(value);
+}
+
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === 'string';
+}
+
+function isOptionalEnum(value: unknown, allowed: ReadonlySet<string>): boolean {
+  return value === undefined || value === null || (typeof value === 'string' && allowed.has(value));
+}
+
+function isNullOrAbsent(record: Record<string, unknown>, field: string): boolean {
+  return record[field] === undefined || record[field] === null;
+}
+
+/** YYYY-MM-DD de verdade (mês/dia existentes), não só o formato. */
+function isIsoDay(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+  );
 }
 
 function isTimestampLike(value: unknown): boolean {
@@ -429,6 +645,54 @@ function isTimestampLike(value: unknown): boolean {
 
 function isOptionalTimestamp(value: unknown): boolean {
   return value === undefined || value === null || isTimestampLike(value);
+}
+
+/**
+ * Derivativo hidratado precisa ser consistente como nas rules: código
+ * de opção válido, call/put batendo com a letra do mês (A-L call,
+ * M-X put), base = raiz do código, vencimento ISO e valores > 0 com
+ * amount ~ quantidade × prêmio. Fora de `type='derivative'`, campo de
+ * derivativo presente é dado podre (a escrita atual anula todos); a
+ * flag de exercício só vale em compra/venda com código válido.
+ */
+function isValidCachedDerivativeFields(op: Record<string, unknown>): boolean {
+  if (op.type !== 'derivative') {
+    if (!DERIVATIVE_FIELDS.every((field) => isNullOrAbsent(op, field))) return false;
+    return (
+      isNullOrAbsent(op, 'derivativeExerciseCode') ||
+      ((op.type === 'buy' || op.type === 'sell') &&
+        typeof op.derivativeExerciseCode === 'string' &&
+        OPTION_CODE_RE.test(op.derivativeExerciseCode))
+    );
+  }
+  if (!isNullOrAbsent(op, 'derivativeExerciseCode')) return false;
+  if (typeof op.derivativeKind !== 'string' || !DERIVATIVE_KIND_SET.has(op.derivativeKind)) {
+    return false;
+  }
+  if (typeof op.derivativeCode !== 'string' || !OPTION_CODE_RE.test(op.derivativeCode)) {
+    return false;
+  }
+  if (typeof op.derivativeSide !== 'string' || !DERIVATIVE_SIDE_SET.has(op.derivativeSide)) {
+    return false;
+  }
+  if (typeof op.optionType !== 'string' || !OPTION_TYPE_SET.has(op.optionType)) return false;
+  const monthLetter = op.derivativeCode[4];
+  if (op.optionType === 'call' && !(monthLetter >= 'A' && monthLetter <= 'L')) return false;
+  if (op.optionType === 'put' && !(monthLetter >= 'M' && monthLetter <= 'X')) return false;
+  if (
+    typeof op.derivativeUnderlying !== 'string' ||
+    !/^[A-Z][A-Z0-9]{3}$/.test(op.derivativeUnderlying) ||
+    !op.derivativeCode.startsWith(op.derivativeUnderlying)
+  ) {
+    return false;
+  }
+  if (!isIsoDay(op.derivativeExpiry)) return false;
+  if (!isFiniteNumber(op.quantity) || op.quantity <= 0) return false;
+  if (!isFiniteNumber(op.unitPrice) || op.unitPrice <= 0) return false;
+  if (!isFiniteNumber(op.amount) || op.amount <= 0) return false;
+  const expected = op.quantity * op.unitPrice;
+  const tolerance = op.amount * 0.01 + 0.02;
+  return Math.abs(op.amount - expected) <= tolerance;
 }
 
 /**
@@ -448,13 +712,18 @@ export function isValidCachedAsset(item: unknown, userId: string): item is Inves
     asset.name.length > 0 &&
     typeof asset.type === 'string' &&
     ASSET_TYPES.has(asset.type) &&
-    (asset.ticker === undefined || asset.ticker === null || typeof asset.ticker === 'string') &&
-    (asset.nickname === undefined ||
-      asset.nickname === null ||
-      typeof asset.nickname === 'string') &&
-    (asset.manualValue === undefined ||
-      asset.manualValue === null ||
-      isFiniteNumber(asset.manualValue)) &&
+    isOptionalString(asset.ticker) &&
+    isOptionalString(asset.nickname) &&
+    isOptionalString(asset.fundCnpj) &&
+    isOptionalString(asset.fundSubclass) &&
+    isOptionalString(asset.notes) &&
+    isOptionalFiniteNumber(asset.manualValue) &&
+    (asset.fixedIncome === undefined ||
+      asset.fixedIncome === null ||
+      (typeof asset.fixedIncome === 'object' && !Array.isArray(asset.fixedIncome))) &&
+    (asset.tesouro === undefined ||
+      asset.tesouro === null ||
+      (typeof asset.tesouro === 'object' && !Array.isArray(asset.tesouro))) &&
     isOptionalTimestamp(asset.manualValueAt) &&
     isOptionalTimestamp(asset.createdAt) &&
     isOptionalTimestamp(asset.updatedAt) &&
@@ -478,9 +747,22 @@ export function isValidCachedOperation(
     typeof op.type === 'string' &&
     OPERATION_TYPES.has(op.type) &&
     isTimestampLike(op.date) &&
-    isFiniteNumber(op.quantity) &&
-    isFiniteNumber(op.unitPrice) &&
-    isFiniteNumber(op.amount) &&
+    isNonNegativeNumber(op.quantity) &&
+    isNonNegativeNumber(op.unitPrice) &&
+    isNonNegativeNumber(op.amount) &&
+    // Enums presentes precisam ser conhecidos (rótulo/cálculo quebram
+    // com valor estranho); ausentes seguem válidos por legado — ex.:
+    // corporate antigo sem corporateKind conta como delta positivo.
+    isOptionalEnum(op.corporateKind, CORPORATE_KIND_SET) &&
+    isOptionalEnum(op.incomeKind, INCOME_KIND_SET) &&
+    isOptionalEnum(op.adjustMode, ADJUST_MODE_SET) &&
+    isOptionalEnum(op.source, OPERATION_SOURCE_SET) &&
+    isValidCachedDerivativeFields(op) &&
+    isOptionalString(op.externalId) &&
+    (op.quotaDate === undefined || op.quotaDate === null || isIsoDay(op.quotaDate)) &&
+    isOptionalFiniteNumber(op.contractedRate) &&
+    isOptionalFiniteNumber(op.correctionValue) &&
+    isOptionalFiniteNumber(op.correctionQuantity) &&
     isOptionalTimestamp(op.createdAt) &&
     isOptionalTimestamp(op.updatedAt) &&
     (op.deletedAt === undefined || op.deletedAt === null)
@@ -505,78 +787,118 @@ const EMPTY_META: InvestmentCollectionCacheMeta = {
   cursor: null,
   lastFullSyncAt: null,
   hasCache: false,
+  corruption: null,
 };
+
+function corruptMeta(corruption: InvestmentCacheCorruption): InvestmentCollectionCacheMeta {
+  return { ...EMPTY_META, corruption };
+}
 
 function loadCollection<T extends { id: string; userId: string }>(
   storage: InvestmentCacheStorage | null,
   userId: string,
   collection: InvestmentCacheCollection,
-  validate: (item: unknown, userId: string) => item is T
+  validate: (item: unknown, userId: string) => item is T,
+  now: number
 ): { items: T[]; meta: InvestmentCollectionCacheMeta } {
   if (!storage || !userId) return { items: [], meta: EMPTY_META };
+  let raw: string | null;
   try {
-    const raw = storage.getItem(investmentCacheKey(userId, collection));
-    if (!raw) return { items: [], meta: EMPTY_META };
-    const parsed = JSON.parse(raw) as Partial<CachePayload> | null;
-    if (
-      !parsed ||
-      (parsed.version !== 1 && parsed.version !== CACHE_PAYLOAD_VERSION) ||
-      parsed.userId !== userId ||
-      !Array.isArray(parsed.items) ||
-      parsed.items.length > 100_000 ||
-      !isFiniteNumber(parsed.savedAt) ||
-      parsed.savedAt <= 0
-    ) {
-      return { items: [], meta: EMPTY_META };
-    }
-    const cursor =
-      parsed.version === CACHE_PAYLOAD_VERSION && isValidWatermark(parsed.cursor)
-        ? parsed.cursor
-        : null;
-    const lastFullSyncAt =
-      parsed.version === CACHE_PAYLOAD_VERSION &&
-      isFiniteNumber(parsed.lastFullSyncAt) &&
-      parsed.lastFullSyncAt > 0
-        ? parsed.lastFullSyncAt
-        : null;
-    // Cursor sem reconciliação registrada não é confiável (payload
-    // inconsistente): trata como legado e sincroniza completo.
-    const items: T[] = [];
-    const seenIds = new Set<string>();
-    for (const rawItem of parsed.items) {
-      const item = decodeCacheValue(rawItem);
-      if (!validate(item, userId) || seenIds.has(item.id)) {
-        return { items: [], meta: EMPTY_META };
-      }
-      seenIds.add(item.id);
-      items.push(item);
-    }
-    return {
-      items,
-      meta: {
-        savedAt: parsed.savedAt,
-        cursor: lastFullSyncAt === null ? null : cursor,
-        lastFullSyncAt,
-        hasCache: true,
-      },
-    };
+    raw = storage.getItem(investmentCacheKey(userId, collection));
   } catch {
-    // JSON corrompido / storage indisponível: trata como sem cache.
+    // Storage indisponível não é corrupção do payload: sem cache.
     return { items: [], meta: EMPTY_META };
   }
+  if (!raw) return { items: [], meta: EMPTY_META };
+  let parsed: Partial<CachePayload> | null;
+  try {
+    parsed = JSON.parse(raw) as Partial<CachePayload> | null;
+  } catch {
+    return { items: [], meta: corruptMeta('invalid-payload') };
+  }
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    (parsed.version !== 1 && parsed.version !== CACHE_PAYLOAD_VERSION) ||
+    parsed.userId !== userId ||
+    !Array.isArray(parsed.items) ||
+    parsed.items.length > 100_000 ||
+    !isFiniteNumber(parsed.savedAt) ||
+    parsed.savedAt <= 0
+  ) {
+    return { items: [], meta: corruptMeta('invalid-payload') };
+  }
+  const items: T[] = [];
+  const seenIds = new Set<string>();
+  for (const rawItem of parsed.items) {
+    const item = decodeCacheValue(rawItem);
+    if (!validate(item, userId) || seenIds.has(item.id)) {
+      return { items: [], meta: corruptMeta('invalid-items') };
+    }
+    seenIds.add(item.id);
+    items.push(item);
+  }
+  if (parsed.version === 1) {
+    // Legado sem cursor: hidrata e força sync completa, sem corrupção.
+    return {
+      items,
+      meta: { savedAt: parsed.savedAt, cursor: null, lastFullSyncAt: null, hasCache: true, corruption: null },
+    };
+  }
+  const lastFullSyncAt =
+    isFiniteNumber(parsed.lastFullSyncAt) &&
+    parsed.lastFullSyncAt > 0 &&
+    parsed.lastFullSyncAt <= now + WATERMARK_MAX_FUTURE_SKEW_MS
+      ? parsed.lastFullSyncAt
+      : null;
+  // Daqui em diante os itens são válidos e hidratam; o que pode estar
+  // podre é só o cursor/meta — cai para null e a abertura reconcilia
+  // completo (recuperação), com a corrupção registrada no meta.
+  let cursor: InvestmentWatermark | null = null;
+  let corruption: InvestmentCacheCorruption | null = null;
+  if (parsed.cursor !== null && parsed.cursor !== undefined) {
+    if (!isValidCursorWatermark(parsed.cursor)) {
+      corruption = 'invalid-cursor';
+    } else if (isFutureWatermark(parsed.cursor, now)) {
+      corruption = 'future-cursor';
+    } else if (lastFullSyncAt === null) {
+      // Cursor sem reconciliação válida que o sustente não é confiável.
+      corruption = 'invalid-cursor';
+    } else {
+      cursor = parsed.cursor;
+    }
+  } else if (parsed.lastFullSyncAt !== null && parsed.lastFullSyncAt !== undefined && lastFullSyncAt === null) {
+    corruption = 'invalid-cursor';
+  }
+  return {
+    items,
+    meta: {
+      savedAt: parsed.savedAt,
+      cursor,
+      lastFullSyncAt: corruption ? null : lastFullSyncAt,
+      hasCache: true,
+      corruption,
+    },
+  };
 }
 
-/** Hidrata ativos e operações salvos deste usuário (vazio se não houver). */
+/**
+ * Hidrata ativos e operações salvos deste usuário (vazio se não
+ * houver). `now` é a referência do teto anti-futuro do cursor.
+ */
 export function loadInvestmentCache(
   storage: InvestmentCacheStorage | null,
-  userId: string
+  userId: string,
+  options: { now?: number } = {}
 ): LoadedInvestmentCache {
-  const assets = loadCollection<Investment>(storage, userId, 'assets', isValidCachedAsset);
+  const now = options.now ?? Date.now();
+  const assets = loadCollection<Investment>(storage, userId, 'assets', isValidCachedAsset, now);
   const operations = loadCollection<InvestmentOperation>(
     storage,
     userId,
     'operations',
-    isValidCachedOperation
+    isValidCachedOperation,
+    now
   );
   return {
     assets: assets.items,
@@ -625,12 +947,28 @@ export function saveInvestmentCacheCollection(
     }
   };
   try {
+    // Nunca persistir cursor envenenado: futuro/malformado (ou sem
+    // reconciliação válida) grava como null — itens hidratam na
+    // próxima abertura, mas ela reconcilia completo e reseta o cursor.
+    const lastFullSyncAt =
+      isFiniteNumber(options.lastFullSyncAt) &&
+      options.lastFullSyncAt > 0 &&
+      options.lastFullSyncAt <= now + WATERMARK_MAX_FUTURE_SKEW_MS
+        ? options.lastFullSyncAt
+        : null;
+    const cursor =
+      options.cursor &&
+      isValidCursorWatermark(options.cursor) &&
+      !isFutureWatermark(options.cursor, now) &&
+      lastFullSyncAt !== null
+        ? options.cursor
+        : null;
     const payload: CachePayload = {
       version: CACHE_PAYLOAD_VERSION,
       userId,
       savedAt: now,
-      cursor: options.cursor,
-      lastFullSyncAt: options.lastFullSyncAt,
+      cursor,
+      lastFullSyncAt,
       items: items.map((item) => encodeCacheValue(item)),
     };
     const raw = JSON.stringify(payload);
@@ -756,7 +1094,7 @@ export function reconcileInvestmentSnapshot<T extends { id: string }>(
 // Máquina de estados da sincronização (cota mantém o cache na tela)
 // ---------------------------------------------------------------------------
 
-export type InvestmentSyncErrorKind = 'quota' | 'offline' | 'index' | 'other';
+export type InvestmentSyncErrorKind = 'quota' | 'offline' | 'index' | 'corrupt-cache' | 'other';
 
 export interface InvestmentSyncState {
   status: 'syncing' | 'synced' | 'error';
@@ -764,30 +1102,75 @@ export interface InvestmentSyncState {
   errorKind: InvestmentSyncErrorKind | null;
   /** Última confirmação do servidor (epoch ms); null = nunca nesta cópia. */
   savedAt: number | null;
+  /**
+   * Query de watermark já falhou por índice ausente e a coleção caiu
+   * para sync completa. Só limpa quando um listener de watermark é
+   * confirmado pelo servidor (índice publicado de verdade) — sync
+   * completa confirmada não prova nada sobre o índice. É daqui que o
+   * aviso de índice da tela deve derivar (`deriveInvestmentIndexNotice`),
+   * para ele sumir sozinho quando o índice passar a funcionar.
+   */
+  indexFallback: boolean;
 }
 
 export type InvestmentSyncEvent =
   | { type: 'start'; mode: InvestmentSyncMode }
   | { type: 'cache-snapshot' }
   | { type: 'server-confirmed'; savedAt: number }
+  | { type: 'corrupt-cache' }
   | { type: 'error'; error: unknown };
 
 export function initialInvestmentSyncState(
   mode: InvestmentSyncMode,
-  savedAt: number | null
+  savedAt: number | null,
+  corruption: InvestmentCacheCorruption | null = null
 ): InvestmentSyncState {
-  return { status: 'syncing', mode, errorKind: null, savedAt };
+  // Cache corrompido nasce em estado de erro/recuperação (a abertura
+  // já está planejada como reconciliação completa); a confirmação do
+  // servidor limpa. Sem corrupção, nasce sincronizando como antes.
+  return corruption
+    ? { status: 'error', mode, errorKind: 'corrupt-cache', savedAt, indexFallback: false }
+    : { status: 'syncing', mode, errorKind: null, savedAt, indexFallback: false };
+}
+
+export const INVESTMENT_INDEX_NOTICE =
+  'Índice de sincronização incremental ainda não publicado no Firestore: usando sincronização completa temporária. Publique firestore.indexes.json para voltar à leitura só dos alterados.';
+
+/**
+ * Aviso de índice derivado dos estados das coleções: presente só
+ * enquanto alguma coleção estiver em fallback por índice; some
+ * quando o watermark volta a ser confirmado (índice ok).
+ */
+export function deriveInvestmentIndexNotice(
+  ...states: readonly InvestmentSyncState[]
+): string | null {
+  return states.some((state) => state.indexFallback) ? INVESTMENT_INDEX_NOTICE : null;
+}
+
+export function investmentCacheCorruptionMessage(
+  corruption: InvestmentCacheCorruption
+): string {
+  if (corruption === 'future-cursor' || corruption === 'invalid-cursor') {
+    return 'O marcador de sincronização salvo neste aparelho estava inválido. Recarregando seus investimentos por completo para corrigir.';
+  }
+  return 'A cópia dos investimentos salva neste aparelho estava corrompida e foi descartada. Recarregando por completo do servidor.';
 }
 
 /**
  * Transições por coleção:
- * - start: (re)ouvindo, ainda sem confirmação do servidor;
+ * - start: (re)ouvindo, ainda sem confirmação do servidor; mantém
+ *   `indexFallback` (tentar de novo não prova que o índice existe);
  * - cache-snapshot: snapshot só do IndexedDB — NÃO confirma nada,
  *   savedAt não avança;
  * - server-confirmed: snapshot do servidor (mesmo metadata-only, ex.:
- *   `fromCache` virando false) — sincronizado, savedAt avança;
+ *   `fromCache` virando false) — sincronizado, savedAt avança; se o
+ *   listener confirmado é o de watermark, o índice está ok e o
+ *   fallback/aviso de índice limpa;
+ * - corrupt-cache: cache local podre detectado — estado de
+ *   erro/recuperação até a reconciliação completa confirmar;
  * - error: listener morreu (cota/offline/índice/outro) — dados em
  *   cache continuam na tela com aviso; savedAt fica no último ok.
+ *   Erro de índice no watermark arma `indexFallback`.
  */
 export function transitionInvestmentSync(
   state: InvestmentSyncState,
@@ -799,9 +1182,25 @@ export function transitionInvestmentSync(
     case 'cache-snapshot':
       return state;
     case 'server-confirmed':
-      return { ...state, status: 'synced', errorKind: null, savedAt: event.savedAt };
-    case 'error':
-      return { ...state, status: 'error', errorKind: classifyInvestmentSyncError(event.error) };
+      return {
+        ...state,
+        status: 'synced',
+        errorKind: null,
+        savedAt: event.savedAt,
+        indexFallback: state.mode === 'watermark' ? false : state.indexFallback,
+      };
+    case 'corrupt-cache':
+      return { ...state, status: 'error', errorKind: 'corrupt-cache' };
+    case 'error': {
+      const errorKind = classifyInvestmentSyncError(event.error);
+      return {
+        ...state,
+        status: 'error',
+        errorKind,
+        indexFallback:
+          state.indexFallback || (errorKind === 'index' && state.mode === 'watermark'),
+      };
+    }
   }
 }
 

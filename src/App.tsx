@@ -15,7 +15,10 @@ import { TransactionForm } from './components/TransactionForm';
 import { TransactionList } from './components/TransactionList';
 import { BottomNav, ErrorBoundary, LazyFallback, Logo } from './components/layout';
 import { SummaryCard } from './components/ui';
-import { OperationType, Timestamp, User, addDoc, auth, collection, db, deleteDoc, doc, getDoc, getDocs, handleFirestoreError, logout, onAuthStateChanged, onSnapshot, orderBy, query, setDoc, signInWithGoogle, updateDoc, where, writeBatch } from './firebase';
+import { OperationType, Timestamp, User, addDoc, auth, collection, db, deleteDoc, doc, getDoc, getDocs, handleFirestoreError, onAuthStateChanged, onSnapshot, orderBy, query, setDoc, signInWithGoogle, updateDoc, where, writeBatch } from './firebase';
+import { signOut } from 'firebase/auth';
+import { clearIndexedDbPersistence, terminate, waitForPendingWrites } from 'firebase/firestore';
+import { clearInvestmentCache, defaultInvestmentCacheStorage, resumeInvestmentCachePersist } from './services/investmentCache';
 import { useBodyScrollLock } from './hooks/useBodyScrollLock';
 import { useSheetDrag } from './hooks/useSheetDrag';
 import { ADMIN_EMAIL, APP_ICON, DEFAULT_CATEGORIES, FINANCIAL_TIPS, safeStorage } from './lib/appShared';
@@ -35,13 +38,82 @@ import { ptBR } from 'date-fns/locale';
 import { AlertCircle, AlertTriangle, BarChart3, ArrowDownRight, ArrowUpRight, Bell, BellOff, Calendar, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CreditCard, Eye, EyeOff, FileText, Filter, Layers, LayoutDashboard, List, LogOut, Moon, PieChart as PieChartIcon, Plus, RefreshCcw, Search, Settings, Shield, Sun, Tag, TrendingUp, Wallet, Wifi, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import React from 'react';
-import { Suspense, useEffect, useMemo, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Area, AreaChart, CartesianGrid, Legend, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 
 // Telas pesadas fora do bundle inicial: só baixam quando abertas.
 const FaturaImportModal = React.lazy(() => import('./components/FaturaImportModal'));
 const InvestmentsView = React.lazy(() => import('./components/InvestmentsView'));
 const AnalysisView = React.lazy(() => import('./components/AnalysisView'));
+
+/**
+ * Caches de cotação/índices no localStorage (chaves dos serviços de
+ * cotação, fundos, Tesouro e índices). Não são por usuário, mas
+ * revelam os papéis da carteira de quem usou o aparelho: saem no
+ * logout junto com o cache de investimentos.
+ */
+const QUOTE_CACHE_KEYS = [
+  'vidi_investment_quotes_v1',
+  'vidi_fund_quotes_v1',
+  'vidi_tesouro_quotes_v1',
+  'vidi_investment_indices_v1',
+];
+
+/** Prefixo das chaves do cache de investimentos (ver investmentCache.ts). */
+const INVESTMENT_CACHE_PREFIX = 'vidi:investments-cache:';
+
+/**
+ * Limpa os caches locais de investimentos de TODOS os usuários que já
+ * usaram este aparelho (não só o atual — aparelho compartilhado não
+ * guarda carteira de ninguém) e os caches de cotação.
+ * `clearInvestmentCache` arma a flag que impede o flush de
+ * desmontagem (desta ou de outra aba) de regravar o cache apagado;
+ * as flags ficam de propósito, o dado sai.
+ */
+function clearAllLocalCaches(currentUid: string | undefined): void {
+  const storage = defaultInvestmentCacheStorage();
+  if (!storage || typeof window === 'undefined') return;
+  try {
+    const local = window.localStorage;
+    const keys: string[] = [];
+    for (let i = 0; i < local.length; i++) {
+      const key = local.key(i);
+      if (key) keys.push(key);
+    }
+    const uids = new Set<string>();
+    if (currentUid) uids.add(currentUid);
+    for (const key of keys) {
+      if (!key.startsWith(INVESTMENT_CACHE_PREFIX)) continue;
+      // v1:<uid>:assets|operations ou cleared:<uid>
+      const parts = key.slice(INVESTMENT_CACHE_PREFIX.length).split(':');
+      if ((parts[0] === 'v1' || parts[0] === 'cleared') && parts[1]) uids.add(parts[1]);
+    }
+    uids.forEach((uid) => clearInvestmentCache(storage, uid));
+    // Qualquer chave restante do prefixo que não seja a flag
+    // anti-flush sai também (formato futuro/legado não vaza).
+    for (const key of keys) {
+      if (
+        key.startsWith(INVESTMENT_CACHE_PREFIX) &&
+        !key.startsWith(`${INVESTMENT_CACHE_PREFIX}cleared:`)
+      ) {
+        try {
+          local.removeItem(key);
+        } catch {
+          // Storage indisponível: nada mais a fazer aqui.
+        }
+      }
+    }
+    for (const key of QUOTE_CACHE_KEYS) {
+      try {
+        local.removeItem(key);
+      } catch {
+        // Idem.
+      }
+    }
+  } catch {
+    // localStorage inacessível (modo privado etc.): sem cache para limpar.
+  }
+}
 
 export default function App() {
   return (
@@ -144,6 +216,63 @@ function AppContent() {
       window.removeEventListener('offline', handleOffline);
     };
   }, []);
+
+  const logoutInFlightRef = useRef(false);
+
+  /**
+   * Logout sem deixar dado neste aparelho:
+   * 1. limpa caches locais de investimentos de todos os usuários +
+   *    caches de cotação (flag anti-flush armada);
+   * 2. espera até 1,5s as escritas pendentes — se essa espera
+   *    FALHAR, o signOut é tentado mesmo assim (sair da conta em
+   *    aparelho compartilhado vem primeiro; escrita não confirmada
+   *    é descartada com o cache);
+   * 3. signOut; se ele falhar, usuário continua logado, a persistência
+   *    do cache volta e nada é terminado/recarregado;
+   * 4. limpa os caches de novo (fetch/flush que terminou durante o
+   *    signOut não deixa resíduo), limpa o IndexedDB do Firestore
+   *    (terminate + clearIndexedDbPersistence) e recarrega — o
+   *    terminate torna o `db` inutilizável, o reload é obrigatório.
+   * Se outra aba estiver aberta, a limpeza do IndexedDB pode falhar
+   * (failed-precondition); o reload acontece mesmo assim.
+   */
+  const handleLogout = async () => {
+    if (logoutInFlightRef.current) return;
+    logoutInFlightRef.current = true;
+    const uid = auth.currentUser?.uid ?? user?.uid;
+    clearAllLocalCaches(uid);
+    try {
+      await Promise.race([
+        waitForPendingWrites(db),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    } catch (err) {
+      console.warn(
+        'Falha ao aguardar escritas pendentes no logout; tentando sair mesmo assim.',
+        err
+      );
+    }
+    try {
+      await signOut(auth);
+    } catch (err) {
+      console.error('Falha ao sair da conta:', err);
+      if (uid) resumeInvestmentCachePersist(defaultInvestmentCacheStorage(), uid);
+      logoutInFlightRef.current = false;
+      setToast({
+        message: 'Não foi possível sair agora. Confira sua conexão e tente de novo.',
+        type: 'error',
+      });
+      return;
+    }
+    clearAllLocalCaches(uid);
+    try {
+      await terminate(db);
+      await clearIndexedDbPersistence(db);
+    } catch (err) {
+      console.warn('Não foi possível limpar o cache IndexedDB no logout.', err);
+    }
+    window.location.reload();
+  };
   const [isPrivateMode, setIsPrivateMode] = useState(() => {
     if (typeof window !== 'undefined') {
       return safeStorage.getItem('isPrivateMode') === 'true';
@@ -1745,7 +1874,7 @@ function AppContent() {
   if (isAuthorized === false) {
     return (
       <div className={theme === 'dark' ? 'dark' : ''}>
-        <AccessDeniedView onLogout={logout} userEmail={user.email || ''} />
+        <AccessDeniedView onLogout={() => void handleLogout()} userEmail={user.email || ''} />
       </div>
     );
   }
@@ -1918,7 +2047,7 @@ function AppContent() {
                 {false ? <AlertTriangle className="w-4 h-4" /> : <Shield className="w-4 h-4" />}
               </button>
               <button 
-                onClick={logout}
+                onClick={() => void handleLogout()}
                 className="p-2 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-full transition-colors"
                 title="Logout"
               >

@@ -40,19 +40,57 @@ import defaultFirebaseConfig from '../firebase-applet-config.json';
 
 // Preview pode apontar para um projeto Firebase próprio (cota e dados
 // de teste separados dos de produção) via variáveis VITE_FIREBASE_*
-// definidas só no ambiente Preview da Vercel. Sem elas, vale a config
-// versionada (produção). O servidor aceita token desse projeto via a
-// mesma variável (api/_lib/sessionAuth.ts).
-const env = import.meta.env;
-const firebaseConfig = env.VITE_FIREBASE_PROJECT_ID ? {
-  apiKey: env.VITE_FIREBASE_API_KEY,
-  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN,
-  projectId: env.VITE_FIREBASE_PROJECT_ID,
-  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET,
-  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-  appId: env.VITE_FIREBASE_APP_ID,
-  firestoreDatabaseId: env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || '(default)',
-} : defaultFirebaseConfig;
+// definidas só no ambiente Preview da Vercel. Sem nenhuma delas, vale a
+// config versionada (produção).
+//
+// Override é TUDO OU NADA: se qualquer VITE_FIREBASE_* estiver
+// definida, todas têm de estar (inclusive o banco, explícito —
+// '(default)' no projeto de preview). Override parcial é erro de
+// configuração e o app não sobe: misturar, por exemplo, auth do
+// preview com banco de produção (ou o contrário) vazaria dado de teste
+// para produção em silêncio. Falhar alto na abertura é o comportamento
+// certo; a mensagem lista só os nomes faltantes, nunca valores.
+//
+// No servidor, token desse projeto só é aceito pelos endpoints
+// read-only de mercado enquanto a service account for a de produção;
+// api/v1 bloqueia e o cache CVM fica em memória (api/_lib/sessionAuth.ts,
+// api/v1.ts, api/_lib/cvmFunds.ts). Setup completo em
+// docs/firestore-cache.md ("Preview isolado").
+const FIREBASE_ENV_KEYS = [
+  'VITE_FIREBASE_API_KEY',
+  'VITE_FIREBASE_AUTH_DOMAIN',
+  'VITE_FIREBASE_PROJECT_ID',
+  'VITE_FIREBASE_STORAGE_BUCKET',
+  'VITE_FIREBASE_MESSAGING_SENDER_ID',
+  'VITE_FIREBASE_APP_ID',
+  'VITE_FIREBASE_FIRESTORE_DATABASE_ID',
+] as const;
+
+export function resolveFirebaseConfig(env: Record<string, string | undefined>) {
+  const values = Object.fromEntries(
+    FIREBASE_ENV_KEYS.map((key) => [key, env[key]?.trim() || ''])
+  ) as Record<(typeof FIREBASE_ENV_KEYS)[number], string>;
+  const present = FIREBASE_ENV_KEYS.filter((key) => values[key].length > 0);
+  if (present.length === 0) return defaultFirebaseConfig;
+  if (present.length < FIREBASE_ENV_KEYS.length) {
+    const missing = FIREBASE_ENV_KEYS.filter((key) => !values[key]);
+    throw new Error(
+      `Configuração Firebase parcial: defina todas as variáveis VITE_FIREBASE_* ` +
+        `ou nenhuma. Faltando: ${missing.join(', ')}.`
+    );
+  }
+  return {
+    apiKey: values.VITE_FIREBASE_API_KEY,
+    authDomain: values.VITE_FIREBASE_AUTH_DOMAIN,
+    projectId: values.VITE_FIREBASE_PROJECT_ID,
+    storageBucket: values.VITE_FIREBASE_STORAGE_BUCKET,
+    messagingSenderId: values.VITE_FIREBASE_MESSAGING_SENDER_ID,
+    appId: values.VITE_FIREBASE_APP_ID,
+    firestoreDatabaseId: values.VITE_FIREBASE_FIRESTORE_DATABASE_ID,
+  };
+}
+
+const firebaseConfig = resolveFirebaseConfig(import.meta.env ?? {});
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);

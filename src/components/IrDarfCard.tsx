@@ -15,6 +15,12 @@ interface Props {
   assets: Investment[];
   operations: InvestmentOperation[];
   formatCurrency: (v: number) => string;
+  /**
+   * Ativos/operações confirmados pelo servidor (e online). Sem isso a
+   * apuração pode estar sobre o cache local velho e marcar DARF pago
+   * exige confirmação explícita do usuário.
+   */
+  isDataSynced: boolean;
 }
 
 const MONTH_LABEL = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
@@ -24,7 +30,7 @@ const monthLabel = (month: string) => {
 };
 const dateLabel = (iso: string) => iso.split('-').reverse().join('/');
 
-export default function IrDarfCard({ userId, assets, operations, formatCurrency }: Props) {
+export default function IrDarfCard({ userId, assets, operations, formatCurrency, isDataSynced }: Props) {
   const months = useMemo(() => computeTaxMonths(assets, operations), [assets, operations]);
   const years = useMemo(
     () => [...new Set(months.map((m) => m.month.slice(0, 4)))].sort().reverse(),
@@ -34,17 +40,33 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
   const [openMonth, setOpenMonth] = useState<string | null>(null);
   const [paid, setPaid] = useState<Record<string, boolean>>({});
   const [paidError, setPaidError] = useState<string | null>(null);
+  // Marcações de pago confirmadas pelo servidor? Snapshot só do cache
+  // local (fromCache) pode esconder marcação feita em outro aparelho.
+  const [paidFromServer, setPaidFromServer] = useState(false);
   const activeYear = year || years[0] || '';
 
   useEffect(() => {
     const ref = doc(db, 'userSettings', userId);
-    return onSnapshot(ref, (snap) => {
+    return onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
       const data = snap.exists() ? (snap.data() as { taxDarfPaid?: Record<string, boolean> }) : undefined;
       setPaid(data?.taxDarfPaid || {});
-    }, () => setPaidError('Não consegui carregar os DARFs pagos — confira antes de pagar.'));
+      if (!snap.metadata.fromCache) setPaidFromServer(true);
+    }, () => {
+      // Listener morreu: marcações na tela voltam a ser "cache velho".
+      setPaidFromServer(false);
+      setPaidError('Não consegui carregar os DARFs pagos — confira antes de pagar.');
+    });
   }, [userId]);
 
   const togglePaid = async (month: string) => {
+    // Apuração ou marcações sobre cache velho: o valor/mês pode não
+    // ser o atual. Avisa antes de gravar; cancelar não muda nada.
+    if (!isDataSynced || !paidFromServer) {
+      const confirmed = window.confirm(
+        'Seus investimentos ainda não sincronizaram com o servidor — esta apuração de IR/DARF pode estar sobre a cópia salva neste aparelho, possivelmente desatualizada. Marcar/desmarcar o DARF como pago mesmo assim?'
+      );
+      if (!confirmed) return;
+    }
     const next = { ...paid, [month]: !paid[month] };
     setPaid(next);
     try {
@@ -95,6 +117,12 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
       </p>
       <div className="divide-y divide-slate-100 dark:divide-slate-800">
         {paidError && <p className="text-xs text-rose-600 dark:text-rose-400 mb-2">{paidError}</p>}
+        {(!isDataSynced || !paidFromServer) && (
+          <p className="text-xs text-amber-700 dark:text-amber-300 mb-2">
+            Aguardando sincronização com o servidor — esta apuração pode estar sobre a cópia
+            salva neste aparelho. Confira os valores antes de pagar/marcar como pago.
+          </p>
+        )}
         {yearMonths.map((m) => {
           const open = openMonth === m.month;
           const lossTotal = m.categories.reduce((s, c) => s + c.lossCarryOut, 0);

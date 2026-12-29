@@ -10,7 +10,9 @@
  * 1. Memória do processo (lambda aquecida) por CNPJ + mês.
  * 2. Firestore (coleção server-only `fundQuotaCache`), um doc por CNPJ + mês com
  *    a série diária de cotas. Meses passados ficam imutáveis; o mês corrente é
- *    renovado a cada 6 horas.
+ *    renovado a cada 6 horas. Só quando o projeto da service account é o
+ *    projeto do ambiente: preview (vidi-preview) com service account de
+ *    produção não lê nem grava esse cache (ver getCacheDb).
  * 3. Cache do CSV mensal em memória (curto) para quando vários CNPJs precisam
  *    do mesmo mês no mesmo processo.
  */
@@ -19,6 +21,7 @@ import process from 'node:process';
 import { cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, Timestamp } from 'firebase-admin/firestore';
 import { unzipSync } from 'fflate';
+import { isCrossProjectEnvironment } from './sessionAuth.js';
 
 export interface FundQuotaEntry {
   date: string; // YYYY-MM-DD
@@ -120,13 +123,30 @@ function getCacheDb() {
     const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
     if (!raw) return null;
     const serviceAccount = JSON.parse(raw);
+    const serviceAccountProjectId = String(serviceAccount.project_id || '').trim();
+    // Isolamento preview/produção: se o ambiente declara outro projeto
+    // de sessão (vidi-preview) mas a service account é a de produção,
+    // o cache NÃO lê nem grava no Firestore de produção — segue só com
+    // memória + download da CVM. Com service account do próprio
+    // projeto de preview (escopada em Preview), os projetos batem e o
+    // cache grava no banco de preview. Sem project_id na credencial
+    // também não dá para provar isolamento: memória apenas.
+    if (
+      !serviceAccountProjectId ||
+      isCrossProjectEnvironment(process.env, serviceAccountProjectId)
+    ) {
+      return null;
+    }
     if (!getApps().length) {
       initializeApp({
         credential: cert(serviceAccount),
-        projectId: serviceAccount.project_id,
+        projectId: serviceAccountProjectId,
       });
     }
-    return getFirestore(getApps()[0], process.env.FIRESTORE_DATABASE_ID || DEFAULT_DB_ID);
+    return getFirestore(
+      getApps()[0],
+      process.env.FIRESTORE_DATABASE_ID?.trim() || DEFAULT_DB_ID
+    );
   } catch (error) {
     console.warn('[cvm] cache Firestore indisponível:', (error instanceof Error ? error.message : undefined) || error);
     return null;

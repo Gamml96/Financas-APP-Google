@@ -18,12 +18,22 @@
  * Variáveis de ambiente:
  *  - FIREBASE_SERVICE_ACCOUNT (JSON da service account)
  *  - FIRESTORE_DATABASE_ID (opcional)
+ *  - Se VITE_FIREBASE_PROJECT_ID/FIREBASE_PROJECT_ID declarar outro
+ *    projeto que não o da service account (preview sem service account
+ *    própria), a v1 responde 503 cross-project-blocked em vez de tocar
+ *    o Firestore do outro projeto (ver getDb).
+ *
+ * `updatedAt` é sempre FieldValue.serverTimestamp() (relógio do
+ * Firestore, igual ao app): o watermark de sincronização dos
+ * investimentos depende de updatedAt monotônico do servidor, não do
+ * relógio da lambda. Respostas montadas localmente usam um Timestamp
+ * estimado só para exibição; o gravado é o do servidor.
  */
 
 import process from 'node:process';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import type {
   DocumentData,
   DocumentReference,
@@ -96,6 +106,7 @@ import {
 import {
   SessionAuthError,
   getServerAdmin,
+  isCrossProjectEnvironment,
   requireAllowedSession,
 } from './_lib/sessionAuth.js';
 
@@ -241,8 +252,25 @@ function applyRateHeaders(res: VercelResponse, auth: AuthInfo): void {
 
 function getDb(): Firestore {
   try {
-    return getServerAdmin().db;
+    const { db, projectId } = getServerAdmin();
+    // Isolamento preview/produção (fail-closed): se o ambiente declara
+    // outro projeto de sessão (ex.: cliente no vidi-preview) mas a
+    // service account é a de produção, a v1 inteira fica indisponível
+    // neste deploy — sessão do preview (e também chave de API de
+    // produção usada contra a URL de preview) não lê nem escreve no
+    // Firestore de produção. Para a v1 funcionar no preview, a service
+    // account escopada em Preview tem de ser a do próprio projeto de
+    // preview (ver docs/firestore-cache.md, "Preview isolado").
+    if (!projectId || isCrossProjectEnvironment(process.env, projectId)) {
+      throw new ApiError(
+        503,
+        'cross-project-blocked',
+        'API indisponível neste ambiente: projeto da sessão difere do projeto do servidor.'
+      );
+    }
+    return db;
   } catch (error) {
+    if (error instanceof ApiError) throw error;
     if (error instanceof SessionAuthError) throw new ApiError(error.status, error.code, error.message);
     throw error;
   }
@@ -895,7 +923,7 @@ async function handleUpdateAccount(
     }
   }
 
-  const changes: DocumentData = { ...input, updatedAt: Timestamp.now() };
+  const changes: DocumentData = { ...input, updatedAt: FieldValue.serverTimestamp() };
   if (input.isFavorite === true) await unsetOtherFavorites(db, auth.uid, id);
   await ref.update(changes);
   ok(res, 200, { account: serializeAccount(id, { ...current, ...changes }) });
@@ -1038,7 +1066,7 @@ async function handleUpdateCategory(
   }
   if (input.parentId) await assertValidParent(db, auth, input.parentId, id);
 
-  const changes: DocumentData = { ...input, updatedAt: Timestamp.now() };
+  const changes: DocumentData = { ...input, updatedAt: FieldValue.serverTimestamp() };
   await ref.update(changes);
 
   // Lançamentos guardam a categoria pelo nome: renomear propaga para o
@@ -1764,7 +1792,7 @@ async function handleUpdateTransaction(
   }
 
   const audit: DocumentData = {
-    updatedAt: Timestamp.now(),
+    updatedAt: FieldValue.serverTimestamp(),
     updatedVia: auth.keyId ? 'api' : 'session',
   };
 
@@ -3764,6 +3792,8 @@ async function handleCreateInvestment(
       }
     }
 
+    // `now` é só estimativa para a resposta local; updatedAt gravado é
+    // o relógio do Firestore (watermark não depende da lambda).
     const now = Timestamp.now();
     const assetRef = db.collection('investments').doc();
     const assetData: DocumentData = {
@@ -3771,7 +3801,7 @@ async function handleCreateInvestment(
       name,
       type,
       createdAt: now,
-      updatedAt: now,
+      updatedAt: FieldValue.serverTimestamp(),
     };
     if (ticker) assetData.ticker = ticker;
     if (fundCnpj) assetData.fundCnpj = fundCnpj;
@@ -3786,7 +3816,7 @@ async function handleCreateInvestment(
     if (notesField.value) assetData.notes = notesField.value;
     if (externalId) assetData.externalId = externalId;
 
-    const asset = hydrateInvestment(assetRef.id, assetData);
+    const asset = hydrateInvestment(assetRef.id, { ...assetData, updatedAt: now });
     const batch = db.batch();
     batch.set(assetRef, assetData);
 
@@ -3802,12 +3832,12 @@ async function handleCreateInvestment(
         unitPrice: initialDraft.unitPrice,
         amount: initialDraft.amount,
         createdAt: now,
-        updatedAt: now,
+        updatedAt: FieldValue.serverTimestamp(),
       };
       if (initialDraft.quotaDate) opData.quotaDate = initialDraft.quotaDate;
       if (initialDraft.contractedRate != null) opData.contractedRate = initialDraft.contractedRate;
       batch.set(opRef, opData);
-      initialOpRecord = hydrateOperation(opRef.id, opData);
+      initialOpRecord = hydrateOperation(opRef.id, { ...opData, updatedAt: now });
     }
 
     await batch.commit();
@@ -3938,7 +3968,7 @@ async function handleUpdateInvestment(
     updates.notes = readNotesField(body).value;
   }
 
-  updates.updatedAt = now;
+  updates.updatedAt = FieldValue.serverTimestamp();
   const ref = db.collection('investments').doc(id);
   await ref.update(updates);
   const snap = await ref.get();
@@ -3968,16 +3998,21 @@ async function handleDeleteInvestment(
     .where('userId', '==', auth.uid)
     .where('investmentId', '==', id)
     .get();
-  const now = Timestamp.now();
   const opRefs = opsSnap.docs.filter((doc) => !isTombstoned(doc.data())).map((doc) => doc.ref);
   for (let i = 0; i < opRefs.length; i += 400) {
     const batch = db.batch();
-    opRefs
-      .slice(i, i + 400)
-      .forEach((opRef) => batch.update(opRef, { deletedAt: now, updatedAt: now }));
+    opRefs.slice(i, i + 400).forEach((opRef) =>
+      batch.update(opRef, {
+        deletedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      })
+    );
     await batch.commit();
   }
-  await ref.update({ deletedAt: now, updatedAt: now });
+  await ref.update({
+    deletedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  });
 
   ok(res, 200, { deleted: true, id, deletedOperations: opRefs.length });
 }
@@ -4071,7 +4106,7 @@ async function handleCreateInvestmentOperation(
       unitPrice: draft.unitPrice,
       amount: draft.amount,
       createdAt: now,
-      updatedAt: now,
+      updatedAt: FieldValue.serverTimestamp(),
     };
     if (draft.quotaDate) opData.quotaDate = draft.quotaDate;
     if (draft.contractedRate != null) opData.contractedRate = draft.contractedRate;
@@ -4108,12 +4143,13 @@ async function handleCreateInvestmentOperation(
       batch.update(db.collection('investments').doc(id), {
         manualValue: null,
         manualValueAt: null,
-        updatedAt: now,
+        updatedAt: FieldValue.serverTimestamp(),
       });
       await batch.commit();
     }
 
-    const opRecord = hydrateOperation(opRef.id, opData);
+    // Resposta local com estimativa; o updatedAt gravado é do servidor.
+    const opRecord = hydrateOperation(opRef.id, { ...opData, updatedAt: now });
     const detail = await buildInvestmentDetail(asset, [...existingOps, opRecord]);
     const responseBody: Record<string, unknown> = {
       ok: true,
@@ -4130,10 +4166,7 @@ async function handleCreateInvestmentOperation(
 }
 
 /** Campos gravados no PATCH de operação (exportado para teste do handler). */
-export function buildOperationUpdates(
-  draft: OperationDraft,
-  now: Timestamp
-): DocumentData {
+export function buildOperationUpdates(draft: OperationDraft): DocumentData {
   const updates: DocumentData = {
     type: draft.type,
     quantity: draft.quantity,
@@ -4156,7 +4189,7 @@ export function buildOperationUpdates(
     derivativeExerciseCode: draft.derivativeExerciseCode ?? null,
     correctionValue: draft.correctionValue ?? null,
     correctionQuantity: draft.correctionQuantity ?? null,
-    updatedAt: now,
+    updatedAt: FieldValue.serverTimestamp(),
   };
   if (draft.dateProvided) updates.date = Timestamp.fromDate(draft.date);
   return updates;
@@ -4185,8 +4218,9 @@ async function handleUpdateInvestmentOperation(
   const draft = await parseOperationDraft(asset, editing, body, { operations: existingOps });
   await assertSellAllowed(asset, existingOps, editing, draft);
 
+  // Estimativa só para a resposta local; updatedAt gravado é do servidor.
   const now = Timestamp.now();
-  const updates = buildOperationUpdates(draft, now);
+  const updates = buildOperationUpdates(draft);
   // Origem só muda se o PATCH pedir explicitamente.
   if (hasOwnField(body, 'source') && body.source !== undefined && body.source !== null) {
     updates.source = parseSourceField(body, operationSource(editing));
@@ -4198,11 +4232,19 @@ async function handleUpdateInvestmentOperation(
     await db
       .collection('investments')
       .doc(id)
-      .update({ manualValue: null, manualValueAt: null, updatedAt: now })
+      .update({
+        manualValue: null,
+        manualValueAt: null,
+        updatedAt: FieldValue.serverTimestamp(),
+      })
       .catch(() => undefined);
   }
 
-  const updatedRecord = hydrateOperation(editing.id, { ...rawOp, ...updates });
+  const updatedRecord = hydrateOperation(editing.id, {
+    ...rawOp,
+    ...updates,
+    updatedAt: now,
+  });
   const updatedOps = existingOps.map((op) => (op.id === editing.id ? updatedRecord : op));
   const detail = await buildInvestmentDetail(asset, updatedOps);
   ok(res, 200, {
@@ -4230,8 +4272,10 @@ async function handleDeleteInvestmentOperation(
   }
 
   const existingOps = await loadAssetOperations(db, auth.uid, id);
-  const now = Timestamp.now();
-  await opRef.update({ deletedAt: now, updatedAt: now });
+  await opRef.update({
+    deletedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  });
   const remainingOps = existingOps.filter((op) => op.id !== operationId);
   const detail = await buildInvestmentDetail(asset, remainingOps);
   ok(res, 200, {

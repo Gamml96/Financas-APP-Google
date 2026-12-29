@@ -36,9 +36,10 @@ where('userId', '==', uid) + where('updatedAt', '>', cursor) + orderBy('updatedA
   documento com `updatedAt` ⇒ sincronização completa; o cursor nasce
   dela e o listener troca para watermark na mesma sessão. Documentos
   legados sem `updatedAt` já cacheados continuam válidos: toda escrita
-  atual carimba `updatedAt` (app com `serverTimestamp()`, API v1 com
-  relógio do servidor), então alteração/exclusão futura deles entra
-  pelo watermark.
+  atual carimba `updatedAt` com relógio do Firestore (app com
+  `serverTimestamp()`, API v1 com `FieldValue.serverTimestamp()` —
+  nunca `Timestamp.now()` da lambda), então alteração/exclusão futura
+  deles entra pelo watermark.
 - **Deleções são tombstone**: excluir grava `deletedAt` +
   `updatedAt: serverTimestamp()` em vez de apagar (app e API v1). A
   exclusão feita em outro aparelho/API entra pelo watermark e remove o
@@ -157,3 +158,89 @@ da query inteira, e é o preço da rede de segurança contra escrita sem
   pode sumir da tela ao reabrir offline e voltar quando a fila do
   Firestore confirmar no servidor (o cache local não guarda timestamp
   estimado).
+
+## Preview isolado (projeto Firebase próprio, ex.: `vidi-preview`)
+
+Objetivo: testar PR no preview sem gastar cota nem tocar dado de
+produção. Cliente, auth e Firestore do preview são de um projeto
+Firebase separado; o servidor nunca usa sessão desse projeto para ler
+ou gravar no Firestore de produção.
+
+### 1. Projeto de preview (uma vez)
+
+1. Criar o projeto Firebase de preview (ex.: `vidi-preview`) e um app
+   Web nele; anotar a config (apiKey, authDomain, projectId,
+   storageBucket, messagingSenderId, appId).
+2. Authentication: habilitar **só o provedor Google** (não habilitar
+   e-mail/senha nem anônimo — identidade no servidor é por e-mail
+   verificado) e adicionar os domínios autorizados do preview (o
+   domínio fixo de preview e `localhost`).
+3. Firestore: criar o banco `(default)`, publicar as mesmas
+   `firestore.rules` e os índices de `firestore.indexes.json` **nesse
+   projeto** e aguardar os índices ficarem prontos.
+4. Criar `allowed_users/<email>` para cada pessoa que vai testar
+   (o admin também pode entrar sem o documento, mas o e-mail precisa
+   estar verificado — login Google já vem verificado). Semear só dado
+   de teste; nunca copiar dado real de produção para cá sem pensar.
+
+### 2. Variáveis na Vercel (escopo Preview, nunca Production)
+
+Definir **todas** as sete `VITE_FIREBASE_*` (ver `.env.example`),
+incluindo `VITE_FIREBASE_FIRESTORE_DATABASE_ID=(default)`. O override
+é tudo-ou-nada (`src/firebase.ts`): faltando qualquer uma, o app de
+preview não sobe e a tela de erro lista os nomes faltantes — de
+propósito, para nunca misturar auth de um projeto com banco de outro.
+Depois de mudar variável, redeploy do preview.
+
+### 3. O que funciona em cada modo
+
+**Modo leve (só as `VITE_FIREBASE_*`; service account segue a de
+produção):**
+
+- App (auth + Firestore direto do cliente): tudo no projeto de
+  preview, cota e dados separados.
+- `/api/history` e `/api/tesouro` (read-only, dados de mercado):
+  aceitam a sessão do preview. A whitelist é lida no Firestore de
+  preview via REST com o próprio token; admin e qualquer sessão de
+  outro projeto exigem `email_verified`.
+- `/api/v1`: **bloqueada** com `503 cross-project-blocked` enquanto o
+  projeto da sessão diferir do projeto da service account — vale para
+  sessão do preview e para chave de API de produção usada contra a URL
+  de preview. Nada lê nem escreve no Firestore de produção por aqui.
+- Cache CVM (`fundQuotaCache`): **desligado** nesse estado; cotas vêm
+  de memória do processo + download da CVM, sem ler/gravar o cache de
+  produção. Efeito colateral aceito: lambda fria baixa o ZIP da CVM de
+  novo.
+
+**Isolamento completo (v1 e cache CVM também no preview):**
+
+1. Criar uma service account **no projeto de preview**.
+2. Na Vercel, **só no escopo Preview**, sobrescrever
+   `FIREBASE_SERVICE_ACCOUNT` com o JSON dela e
+   `FIRESTORE_DATABASE_ID=(default)`. Production mantém os valores de
+   produção (variável com escopos diferentes por ambiente).
+3. Conferir que o `project_id` dessa service account é igual a
+   `VITE_FIREBASE_PROJECT_ID`. Se divergir, v1 e cache CVM voltam a
+   bloquear (fail-closed) em vez de vazar para o outro projeto.
+4. Nesse modo, `/api/v1` opera sobre o banco de preview (inclusive
+   `apiKeys` próprias do preview) e o cache CVM grava no preview.
+   Também é o modo que isola `send-reminders`/`snooze`, que usam a
+   mesma service account.
+
+Não definir `FIREBASE_PROJECT_ID` salvo necessidade: ele força o
+projeto de sessão aceito pelo servidor e, se divergir do cliente ou da
+service account, o resultado é o bloqueio acima.
+
+### 4. Verificação depois do setup
+
+- Login no preview mostra só dado de teste (contas/carteira do
+  projeto de preview), e o console do Firebase de produção não ganha
+  leitura/escrita do teste.
+- Modo leve: `GET /api/v1/me` com o token do preview responde
+  `503 cross-project-blocked`; gráficos (`/api/history`) e cota de
+  fundo (`/api/fund-quote`) funcionam.
+- Isolamento completo: `GET /api/v1/me` com o token do preview
+  responde 200 e uma escrita de teste aparece só no console do
+  projeto de preview.
+- Produção sem as `VITE_FIREBASE_*`: comportamento inalterado (config
+  versionada, v1 e cache CVM normais).

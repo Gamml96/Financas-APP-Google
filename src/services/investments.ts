@@ -32,6 +32,14 @@ export type { TesouroBondRef };
 export type { DerivativeKind, DerivativeSide, DerivativeSummary, OptionType };
 
 export type InvestmentType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_income';
+/** Tipos que a tela sabe renderizar; fora disto é dado inválido (cache descarta). */
+export const INVESTMENT_TYPES: InvestmentType[] = [
+  'stock',
+  'fii',
+  'etf',
+  'fund',
+  'fixed_income',
+];
 export type InvestmentOperationType =
   | 'buy'
   | 'sell'
@@ -39,6 +47,14 @@ export type InvestmentOperationType =
   | 'income'
   | 'corporate'
   | 'derivative';
+export const INVESTMENT_OPERATION_TYPES: InvestmentOperationType[] = [
+  'buy',
+  'sell',
+  'adjust',
+  'income',
+  'corporate',
+  'derivative',
+];
 /** Origem do lançamento: importado do extrato da B3 ou lançado manualmente. */
 export type OperationSource = 'b3' | 'manual';
 export const OPERATION_SOURCES: OperationSource[] = ['b3', 'manual'];
@@ -79,6 +95,15 @@ export type IncomeKind =
   | 'reimbursement'
   | 'other';
 
+export const INCOME_KINDS: IncomeKind[] = [
+  'dividend',
+  'jcp',
+  'fund_income',
+  'interest',
+  'lending',
+  'reimbursement',
+  'other',
+];
 export const INCOME_KIND_LABEL: Record<IncomeKind, string> = {
   dividend: 'Dividendo',
   jcp: 'Juros sobre capital próprio',
@@ -97,6 +122,7 @@ export const INCOME_KIND_LABEL: Record<IncomeKind, string> = {
  *   a ser `valor / quantidade` (usado para histórico antigo ou desdobramento).
  */
 export type InvestmentAdjustMode = 'reconcile' | 'initial';
+export const INVESTMENT_ADJUST_MODES: InvestmentAdjustMode[] = ['reconcile', 'initial'];
 
 export interface Investment {
   id: string;
@@ -254,9 +280,18 @@ export function toDate(value: unknown): Date {
     if (typeof ts.toDate === 'function') return (ts.toDate as () => Date)();
     // Forma revivida do cache local ({seconds, nanoseconds}): mantém a
     // precisão de milissegundos para ordenação por createdAt não empatar.
-    if (typeof ts.seconds === 'number') {
-      const nanos = typeof ts.nanoseconds === 'number' ? ts.nanoseconds : 0;
-      return new Date(ts.seconds * 1000 + Math.floor(nanos / 1_000_000));
+    // Forma corrompida (seconds fracionário/fora de faixa) vira epoch em
+    // vez de Invalid Date, que contaminaria ordenações com NaN.
+    if (typeof ts.seconds === 'number' && Number.isInteger(ts.seconds)) {
+      const nanos =
+        typeof ts.nanoseconds === 'number' &&
+        Number.isInteger(ts.nanoseconds) &&
+        ts.nanoseconds >= 0 &&
+        ts.nanoseconds < 1_000_000_000
+          ? ts.nanoseconds
+          : 0;
+      const date = new Date(ts.seconds * 1000 + Math.floor(nanos / 1_000_000));
+      return Number.isNaN(date.getTime()) ? new Date(0) : date;
     }
   }
   const parsed = new Date(value as string | number);

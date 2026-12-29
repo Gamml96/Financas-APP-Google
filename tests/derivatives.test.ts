@@ -16,7 +16,6 @@ import { buildB3Proposals, parseB3Product } from '../src/services/b3Import';
 import { aggregatePerformance, buildAssetPerformance } from '../api/_lib/performance';
 import { buildOperationUpdates, parseOperationDraft } from '../api/v1';
 import { buildOperationDocData } from '../src/services/operationSave';
-import { Timestamp } from 'firebase-admin/firestore';
 
 let seq = 0;
 function op(partial: Partial<InvestmentOperation>): InvestmentOperation {
@@ -498,7 +497,7 @@ describe('API e gravação de derivativo', () => {
       derivativeUnderlying: 'BBAS',
       derivativeExpiry: '2025-11-21',
     });
-    const updates = buildOperationUpdates(draft, Timestamp.now());
+    const updates = buildOperationUpdates(draft);
     expect(updates.derivativeKind).toBe('option');
     expect(updates.derivativeCode).toBe('BBASK219');
   });
@@ -528,7 +527,7 @@ describe('API e gravação de derivativo', () => {
     const draft = await parseOperationDraft(bbas as never, editing as never, {
       type: 'buy', quantity: 100, amount: 2000,
     });
-    const updates = buildOperationUpdates(draft, Timestamp.now());
+    const updates = buildOperationUpdates(draft);
     expect(updates.derivativeCode).toBeNull();
     expect(updates.derivativeSide).toBeNull();
     expect(updates.derivativeExpiry).toBeNull();
