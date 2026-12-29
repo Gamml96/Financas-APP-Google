@@ -25,7 +25,21 @@ import {
   Timestamp,
   enableMultiTabIndexedDbPersistence
 } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+import defaultFirebaseConfig from '../firebase-applet-config.json';
+
+// Preview pode apontar para um projeto Firebase separado (cota e dados
+// próprios) via variáveis VITE_FIREBASE_* definidas só no ambiente
+// Preview da Vercel. Sem elas, vale a config versionada (produção).
+const env = import.meta.env;
+const firebaseConfig = env.VITE_FIREBASE_PROJECT_ID ? {
+  apiKey: env.VITE_FIREBASE_API_KEY,
+  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: env.VITE_FIREBASE_APP_ID,
+  firestoreDatabaseId: env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || '(default)',
+} : defaultFirebaseConfig;
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
