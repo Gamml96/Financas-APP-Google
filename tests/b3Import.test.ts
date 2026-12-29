@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  b3AssetDocId,
+  b3ProposalDocId,
   buildB3Proposals,
+  chunkB3Writes,
   classifyB3Movement,
   parseB3Date,
   parseB3Number,
@@ -14,8 +17,13 @@ import {
   type InvestmentOperation,
 } from '../src/services/investments';
 import { buildAssetPerformance } from '../api/_lib/performance';
-import { buildPerformanceInputs, type HistoryPayload } from '../src/services/performanceData';
-import { parseOperationDraft } from '../api/v1';
+import {
+  buildPerformanceInputs,
+  segmentedReturnPrices,
+  type HistoryPayload,
+} from '../src/services/performanceData';
+import { buildOperationUpdates, parseOperationDraft } from '../api/v1';
+import { Timestamp } from 'firebase-admin/firestore';
 
 const petr: Investment = {
   id: 'petr1',
@@ -228,9 +236,14 @@ describe('fila de propostas', () => {
       unitPrice: 0.85,
       amount: 85,
     });
+    // Multiplicidade: um cadastrado consome uma proposta; a repetição
+    // legítima segue nova e aprovável.
     const proposals = buildB3Proposals([rows[1], rows[1]], [petr], [income]);
     expect(proposals[0].status).toBe('duplicate');
-    expect(proposals[1].status).toBe('duplicate');
+    expect(proposals[1].status).toBe('new');
+    // Sem nenhum cadastrado, duas linhas iguais são as duas novas.
+    const semCadastro = buildB3Proposals([rows[1], rows[1]], [petr], []);
+    expect(semCadastro.map((p) => p.status)).toEqual(['new', 'new']);
   });
 
   it('formato real: Credito/Debito, provento transferido, opção, ETF Tesouro', () => {
@@ -393,7 +406,7 @@ describe('provento no modelo', () => {
     expect(last.index).toBeCloseTo(100, 4);
   });
 
-  it('com provento registrado, performanceData não passa adjclose', () => {
+  it('com provento registrado, adjclose só até o primeiro registro', () => {
     const history: HistoryPayload = {
       series: {
         PETR4: {
@@ -408,13 +421,14 @@ describe('provento no modelo', () => {
     };
     const withIncome = buildPerformanceInputs(
       [petr],
-      new Map([['petr1', ops]]),
+      new Map([['petr1', [ops[0], ops[1]]]]),
       history,
       null,
       '2026-01-01',
       '2026-12-28'
     );
-    expect(withIncome.inputs[0].returnPrices).toEqual([]);
+    // Ponto anterior ao provento (20/03) segue pelo adjclose.
+    expect(withIncome.inputs[0].returnPrices).toEqual([{ date: '2026-01-05', price: 30 }]);
     const withoutIncome = buildPerformanceInputs(
       [petr],
       new Map([['petr1', [existingOp({})]]]),
@@ -442,5 +456,114 @@ describe('provento no modelo', () => {
         incomeKind: 'errado',
       })
     ).rejects.toThrow(/incomeKind/);
+  });
+});
+
+describe('mustFix da revisão PR #29', () => {
+  it('PATCH grava incomeKind: troca kind e converte de/para income', async () => {
+    const asset = { ...petr, nickname: null, ticker: 'PETR4' };
+    const editingIncome = existingOp({
+      id: 'inc1', type: 'income', incomeKind: 'dividend',
+      date: new Date(2026, 2, 20, 12), quantity: 0, unitPrice: 0, amount: 85,
+    });
+    const now = Timestamp.now();
+    // Trocar o tipo do provento
+    const troca = await parseOperationDraft(asset as never, editingIncome as never, {
+      incomeKind: 'jcp',
+    });
+    expect(buildOperationUpdates(troca, now).incomeKind).toBe('jcp');
+    // Converter provento -> compra limpa o incomeKind
+    const viraCompra = await parseOperationDraft(asset as never, editingIncome as never, {
+      type: 'buy', quantity: 10, amount: 350,
+    });
+    expect(buildOperationUpdates(viraCompra, now).incomeKind).toBeNull();
+    // Converter compra -> provento preenche (default other e explícito)
+    const editingBuy = existingOp({});
+    const viraIncome = await parseOperationDraft(asset as never, editingBuy as never, {
+      type: 'income', amount: 85,
+    });
+    expect(buildOperationUpdates(viraIncome, now).incomeKind).toBe('other');
+    const viraJcp = await parseOperationDraft(asset as never, editingBuy as never, {
+      type: 'income', amount: 85, incomeKind: 'jcp',
+    });
+    expect(buildOperationUpdates(viraJcp, now).incomeKind).toBe('jcp');
+  });
+
+  it('adjclose segmentado: passado preservado, split não vira prejuízo', () => {
+    // Close: 10 -> 10 (ex-div antigo, adj sobe) -> 9,50 -> split 2:1 -> 4,75
+    const prices = [
+      { date: '2026-01-05', price: 10 },
+      { date: '2026-02-05', price: 10 },
+      { date: '2026-03-20', price: 9.5 },
+      { date: '2026-04-01', price: 4.75 },
+      { date: '2026-04-02', price: 4.75 },
+    ];
+    const adj = [
+      { date: '2026-01-05', price: 9 },
+      { date: '2026-02-05', price: 9.9 },
+      { date: '2026-03-20', price: 9.9 },
+      { date: '2026-04-01', price: 9.9 },
+      { date: '2026-04-02', price: 9.9 },
+    ];
+    const seg = segmentedReturnPrices(prices, adj, '2026-03-20');
+    // Antes do provento: adjclose (retorno do dividendo antigo preservado)
+    expect(seg[0].price).toBe(9);
+    expect(seg[1].price).toBe(9.9);
+    // No provento: close (9,5/10 sobre 9,9), sem adjclose dobrando
+    expect(seg[2].price).toBeCloseTo(9.9 * 0.95, 8);
+    // Split 2:1: nível não cai pela metade
+    expect(seg[3].price).toBeCloseTo(seg[2].price, 8);
+    expect(seg[4].price).toBeCloseTo(seg[2].price, 8);
+    // Sem provento: adjclose inteiro
+    expect(segmentedReturnPrices(prices, adj, null)).toEqual(adj);
+  });
+
+  it('dedupe considera incomeKind: dividendo e JCP iguais coexistem', () => {
+    const dividendo = existingOp({
+      id: 'op-div', type: 'income', incomeKind: 'dividend',
+      date: new Date(2026, 2, 20, 12), quantity: 100, unitPrice: 0.85, amount: 85,
+    });
+    const jcpRow = { ...rows[1], Movimentação: 'Juros Sobre Capital Próprio' };
+    const proposals = buildB3Proposals([rows[1], jcpRow], [petr], [dividendo]);
+    expect(proposals[0].status).toBe('duplicate');
+    expect(proposals[1]).toMatchObject({ status: 'new', incomeKind: 'jcp' });
+  });
+
+  it('Tesouro com juros semestrais não casa com o título comum', () => {
+    const ipcaComum: Investment = {
+      id: 'tes2', userId: 'u1', name: 'Tesouro IPCA+ 2035', type: 'fixed_income',
+      tesouro: { family: 'ipca', maturity: '2035-05-15' },
+    };
+    expect(parseB3Product('Tesouro IPCA+ com Juros Semestrais 2035').unsupported)
+      .toMatch(/juros semestrais/);
+    expect(parseB3Product('Tesouro Prefixado com Juros Semestrais 2033').unsupported)
+      .toMatch(/fase 2/);
+    const proposals = buildB3Proposals(
+      [{
+        Data: '05/06/2026', 'Entrada/Saída': 'Entrada', Movimentação: 'Compra',
+        Produto: 'Tesouro IPCA+ com Juros Semestrais 2035', Instituição: 'XP',
+        Quantidade: 1, 'Preço unitário': '4.000,00', 'Valor da Operação': '4.000,00',
+      }],
+      [ipcaComum],
+      []
+    );
+    expect(proposals[0].status).toBe('ignored');
+    expect(proposals[0].assetId).toBeUndefined();
+    expect(isApprovable(proposals[0])).toBe(false);
+  });
+
+  it('lote fatiado abaixo de 500 e ids determinísticos p/ retry', () => {
+    const writes = Array.from({ length: 1001 }, (_, i) => i);
+    const chunks = chunkB3Writes(writes);
+    expect(chunks.map((c) => c.length)).toEqual([400, 400, 201]);
+    expect(chunkB3Writes(writes, 9999).every((c) => c.length < 500)).toBe(true);
+    expect(chunkB3Writes([])).toEqual([]);
+    const proposals = buildB3Proposals([rows[1], rows[1]], [petr], []);
+    const id0 = b3ProposalDocId('u1', proposals[0]);
+    expect(b3ProposalDocId('u1', proposals[0])).toBe(id0);
+    // Repetição legítima (outra linha) tem id próprio; outro usuário também
+    expect(b3ProposalDocId('u1', proposals[1])).not.toBe(id0);
+    expect(b3ProposalDocId('u2', proposals[0])).not.toBe(id0);
+    expect(b3AssetDocId('u1', 'PETR4')).toBe(b3AssetDocId('u1', 'PETR4'));
   });
 });

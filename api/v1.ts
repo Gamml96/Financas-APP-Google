@@ -2925,6 +2925,11 @@ export async function parseOperationDraft(
       }
       amount = round2(readPositiveNumber(amountRaw, 'amount'));
       unitPrice = round8(amount / quantity);
+    } else if (amountExplicit && !priceExplicit) {
+      // Amount explícito sem unitPrice: preço derivado (vale também ao
+      // converter provento, cujo unitPrice gravado é 0, para compra).
+      amount = round2(readPositiveNumber(body.amount, 'amount'));
+      unitPrice = round8(amount / quantity);
     } else {
       if (priceRaw === undefined) {
         throw new ApiError(400, 'invalid-request', 'O campo "unitPrice" é obrigatório.');
@@ -3681,6 +3686,30 @@ async function handleCreateInvestmentOperation(
   }
 }
 
+/** Campos gravados no PATCH de operação (exportado para teste do handler). */
+export function buildOperationUpdates(
+  draft: OperationDraft,
+  now: Timestamp
+): DocumentData {
+  const updates: DocumentData = {
+    type: draft.type,
+    quantity: draft.quantity,
+    unitPrice: draft.unitPrice,
+    amount: draft.amount,
+    quotaDate: draft.quotaDate,
+    contractedRate: draft.contractedRate ?? null,
+    adjustMode: draft.adjustMode ?? null,
+    // Converter de/para provento limpa/preenche o tipo; sem isto o PATCH
+    // mantinha o incomeKind antigo (ou nenhum) no documento.
+    incomeKind: draft.type === 'income' ? draft.incomeKind ?? 'other' : null,
+    correctionValue: draft.correctionValue ?? null,
+    correctionQuantity: draft.correctionQuantity ?? null,
+    updatedAt: now,
+  };
+  if (draft.dateProvided) updates.date = Timestamp.fromDate(draft.date);
+  return updates;
+}
+
 async function handleUpdateInvestmentOperation(
   db: Firestore,
   auth: AuthInfo,
@@ -3705,19 +3734,7 @@ async function handleUpdateInvestmentOperation(
   await assertSellAllowed(asset, existingOps, editing, draft);
 
   const now = Timestamp.now();
-  const updates: DocumentData = {
-    type: draft.type,
-    quantity: draft.quantity,
-    unitPrice: draft.unitPrice,
-    amount: draft.amount,
-    quotaDate: draft.quotaDate,
-    contractedRate: draft.contractedRate ?? null,
-    adjustMode: draft.adjustMode ?? null,
-    correctionValue: draft.correctionValue ?? null,
-    correctionQuantity: draft.correctionQuantity ?? null,
-    updatedAt: now,
-  };
-  if (draft.dateProvided) updates.date = Timestamp.fromDate(draft.date);
+  const updates = buildOperationUpdates(draft, now);
   await opRef.update(updates);
 
   // Ajuste de posição substitui o valor manual do investimento.

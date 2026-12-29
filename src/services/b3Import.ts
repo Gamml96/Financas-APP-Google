@@ -152,6 +152,16 @@ export function parseB3Product(product: string): ParsedProduct {
     ? null
     : norm.match(/tesouro\s+(selic|prefixado|ipca\+?|igpm|renda\+?|educa\+?)/);
   if (tesouro) {
+    // Juros semestrais/cupom é fase 2: nunca casar com o título comum da
+    // mesma família/ano (o PU e a curva são outros).
+    if (/juros semestrais|com juros|\bcupom\b/.test(norm)) {
+      return {
+        type: 'fixed_income',
+        name: raw,
+        unsupported:
+          'Tesouro com juros semestrais (cupom) é fase 2: não casa com o título comum, cadastre manualmente',
+      };
+    }
     const yearMatch = raw.match(/(20\d{2})/);
     const year = yearMatch ? Number(yearMatch[1]) : undefined;
     const family =
@@ -303,11 +313,18 @@ function matchExistingAsset(
 const CENT = 0.01;
 
 function isDuplicateOf(
-  proposal: Pick<B3Proposal, 'kind' | 'date' | 'quantity' | 'amount'>,
+  proposal: Pick<B3Proposal, 'kind' | 'date' | 'quantity' | 'amount' | 'incomeKind'>,
   op: InvestmentOperation
 ): boolean {
   const opKind = op.type === 'income' ? 'income' : op.type;
   if (opKind !== proposal.kind) return false;
+  // Dividendo e JCP de mesmo valor/dia são proventos distintos.
+  if (
+    proposal.kind === 'income' &&
+    (op.incomeKind ?? 'other') !== (proposal.incomeKind ?? 'other')
+  ) {
+    return false;
+  }
   if (toIsoDate(op.date) !== proposal.date) return false;
   if (Math.abs(Math.abs(Number(op.amount) || 0) - proposal.amount) > CENT) return false;
   // Provento deduplica por data+ativo+valor; compra/venda também quantidade
@@ -412,26 +429,18 @@ export function buildB3Proposals(
       base.assetLabel = parsed.ticker || parsed.name;
     }
 
-    // Dedupe contra operações existentes do ativo casado e contra
-    // propostas anteriores do próprio arquivo (mesma linha repetida).
+    // Dedupe com multiplicidade: cada operação existente consome no
+    // máximo UMA proposta. Dois proventos legítimos iguais no arquivo
+    // com só um já cadastrado geram um duplicado e um novo; sem nenhum
+    // cadastrado, os dois são novos (repetição real não é descartada).
     const existingOps = existing ? opsByAsset.get(existing.id) || [] : [];
-    const duplicateExisting = existingOps.some((op) => isDuplicateOf(base, op));
-    const duplicateInFile = proposals.some(
-      (p) =>
-        (p.status === 'new' || p.status === 'review') &&
-        p.kind === base.kind &&
-        p.date === base.date &&
-        Math.abs(p.amount - base.amount) <= CENT &&
-        Math.abs(p.quantity - base.quantity) <= 1e-6 &&
-        normalizeText(p.product) === normalizeText(product)
-    );
-    if (duplicateExisting || duplicateInFile) {
+    const matchIndex = existingOps.findIndex((op) => isDuplicateOf(base, op));
+    if (matchIndex >= 0) {
+      existingOps.splice(matchIndex, 1);
       proposals.push({
         ...base,
         status: 'duplicate',
-        reason: duplicateExisting
-          ? 'já existe operação igual (data, ativo, quantidade e valor)'
-          : 'linha repetida dentro do próprio arquivo',
+        reason: 'já existe operação igual (data, ativo, tipo, quantidade e valor)',
       });
       return;
     }
@@ -461,4 +470,60 @@ export function buildB3Proposals(
   });
 
   return proposals;
+}
+
+/** Teto de escritas por writeBatch na aprovação (limite Firestore: 500). */
+export const B3_MAX_WRITES_PER_BATCH = 400;
+
+/** Fatia escritas em lotes abaixo do limite do writeBatch. */
+export function chunkB3Writes<T>(
+  writes: T[],
+  maxPerBatch: number = B3_MAX_WRITES_PER_BATCH
+): T[][] {
+  const size = Math.max(1, Math.min(499, Math.floor(maxPerBatch) || 1));
+  const chunks: T[][] = [];
+  for (let i = 0; i < writes.length; i += size) {
+    chunks.push(writes.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function stableHash(text: string): string {
+  // cyrb53: determinístico entre sessões, suficiente para idempotência.
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36);
+}
+
+/**
+ * Id determinístico da operação importada: repetir a aprovação após erro
+ * parcial regrava o mesmo documento (set), sem duplicar. A linha do
+ * arquivo entra na chave para repetições legítimas seguirem distintas.
+ */
+export function b3ProposalDocId(userId: string, proposal: B3Proposal): string {
+  return `b3-${stableHash(
+    [
+      userId,
+      proposal.rowIndex,
+      proposal.date,
+      proposal.kind,
+      proposal.incomeKind ?? '',
+      normalizeText(proposal.product),
+      normalizeText(proposal.movement),
+      proposal.quantity,
+      proposal.amount,
+    ].join('|')
+  )}`;
+}
+
+/** Id determinístico do ativo criado pela importação (retry não duplica). */
+export function b3AssetDocId(userId: string, key: string): string {
+  return `b3-asset-${stableHash(`${userId}|${key}`)}`;
 }

@@ -98,7 +98,12 @@ import {
 } from '../services/tesouro';
 import { buildOperationDocData, operationSaveErrorMessage } from '../services/operationSave';
 import { B3ImportModal } from './B3ImportModal';
-import type { B3Proposal } from '../services/b3Import';
+import {
+  b3AssetDocId,
+  b3ProposalDocId,
+  chunkB3Writes,
+  type B3Proposal,
+} from '../services/b3Import';
 import PerformanceCard, {
   AssetSparkline,
   periodLabel,
@@ -1026,8 +1031,14 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   };
 
   /** Grava propostas B3 aprovadas: cria ativo novo quando preciso, em lote. */
-  const handleApproveB3Proposals = async (proposals: B3Proposal[]) => {
-    const batch = writeBatch(db);
+  const handleApproveB3Proposals = async (
+    proposals: B3Proposal[],
+    onProgress?: (written: number, total: number) => void
+  ) => {
+    // Monta todas as escritas e fatia em lotes abaixo do limite de 500
+    // do writeBatch. Ids determinísticos: repetir após erro parcial
+    // regrava os mesmos documentos, sem duplicar operação nem ativo.
+    const writes: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
     const createdByKey = new Map<string, string>();
     for (const proposal of proposals) {
       let assetId = proposal.assetId;
@@ -1037,8 +1048,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           `${proposal.newAsset.type}:${proposal.newAsset.name.toLowerCase()}`;
         assetId = createdByKey.get(key);
         if (!assetId) {
-          const assetRef = doc(collection(db, 'investments'));
-          assetId = assetRef.id;
+          assetId = b3AssetDocId(userId, key);
           createdByKey.set(key, assetId);
           const assetData: Record<string, unknown> = {
             userId,
@@ -1048,11 +1058,10 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           };
           if (proposal.newAsset.ticker) assetData.ticker = proposal.newAsset.ticker;
           if (proposal.newAsset.notes) assetData.notes = proposal.newAsset.notes;
-          batch.set(assetRef, assetData);
+          writes.push({ ref: doc(db, 'investments', assetId), data: assetData });
         }
       }
       if (!assetId) continue;
-      const opRef = doc(collection(db, 'investmentOperations'));
       const [y, m, d] = proposal.date.split('-').map(Number);
       const opData: Record<string, unknown> = {
         userId,
@@ -1070,9 +1079,28 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         createdAt: Timestamp.now(),
       };
       if (proposal.kind === 'income') opData.incomeKind = proposal.incomeKind ?? 'other';
-      batch.set(opRef, opData);
+      writes.push({
+        ref: doc(db, 'investmentOperations', b3ProposalDocId(userId, proposal)),
+        data: opData,
+      });
     }
-    await batch.commit();
+    let written = 0;
+    try {
+      for (const chunk of chunkB3Writes(writes)) {
+        const batch = writeBatch(db);
+        for (const write of chunk) batch.set(write.ref, write.data);
+        await batch.commit();
+        written += chunk.length;
+        onProgress?.(written, writes.length);
+      }
+    } catch (error) {
+      console.error('[b3-import] erro ao gravar lote:', error);
+      throw new Error(
+        written > 0
+          ? `Gravados ${written} de ${writes.length} itens antes do erro. Tente aprovar de novo: o que já gravou não duplica.`
+          : 'Não foi possível gravar as propostas aprovadas. Tente novamente.'
+      );
+    }
     setFeedback({
       type: 'success',
       message: `Importação B3: ${proposals.length} ${

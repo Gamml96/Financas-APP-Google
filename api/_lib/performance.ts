@@ -21,8 +21,9 @@
  * retorno total com proventos reinvestidos). Provento REGISTRADO
  * (operação `income`) é retorno explícito do dia em que cai: entra no
  * numerador do TWR, não é aporte e não mexe na posição. Para não contar
- * duas vezes, quem chama NÃO passa `returnPrices` quando o ativo tem
- * provento registrado (o adjclose já embute o provento reinvestido);
+ * duas vezes nem apagar o passado, quem chama segmenta `returnPrices`:
+ * adjclose até o primeiro provento registrado, close depois dele
+ * (segmentedReturnPrices em performanceData, com correção de split);
  * sem registro, o adjclose segue aproximando o retorno total. Usar adjclose como valor
  * distorceria o patrimônio histórico antes de split/provento. Sem
  * `returnPrices`, o retorno usa o próprio close (só variação de preço).

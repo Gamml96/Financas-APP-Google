@@ -20,7 +20,10 @@ interface B3ImportModalProps {
   formatCurrency: (value: number) => string;
   onClose: () => void;
   /** Grava as propostas aprovadas (cria ativo quando necessário). */
-  onApprove: (proposals: B3Proposal[]) => Promise<void>;
+  onApprove: (
+    proposals: B3Proposal[],
+    onProgress?: (written: number, total: number) => void
+  ) => Promise<void>;
 }
 
 const STATUS_INFO: Record<B3Proposal['status'], { label: string; chip: string }> = {
@@ -79,6 +82,7 @@ export function B3ImportModal({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [doneCount, setDoneCount] = useState(0);
+  const [savingProgress, setSavingProgress] = useState<string | null>(null);
 
   const counts = useMemo(() => {
     const result = { new: 0, duplicate: 0, review: 0, ignored: 0 };
@@ -130,7 +134,9 @@ export function B3ImportModal({
     setSaving(true);
     setError(null);
     try {
-      await onApprove(items);
+      await onApprove(items, (written, total) =>
+        setSavingProgress(`Gravando ${written} de ${total}…`)
+      );
       setDoneCount((count) => count + items.length);
       const approvedRows = new Set(items.map((p) => p.rowIndex));
       setProposals((prev) =>
@@ -152,6 +158,7 @@ export function B3ImportModal({
       );
     } finally {
       setSaving(false);
+      setSavingProgress(null);
     }
   };
 
@@ -223,6 +230,9 @@ export function B3ImportModal({
               <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
               <span>{error}</span>
             </div>
+          )}
+          {savingProgress && (
+            <div className="text-xs text-slate-500 dark:text-slate-400">{savingProgress}</div>
           )}
           {doneCount > 0 && (
             <div className="flex items-start gap-2 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 text-emerald-700 dark:text-emerald-300 text-xs">
