@@ -74,6 +74,8 @@ const TYPE_FILTERS: Array<{ value: B3ProposalTypeFilter; label: string }> = [
   { value: 'jcp', label: 'JCP' },
   { value: 'fund_income', label: 'Rendimentos' },
   { value: 'interest', label: 'Juros' },
+  { value: 'lending', label: 'Empréstimo' },
+  { value: 'reimbursement', label: 'Reembolso' },
   { value: 'buy', label: 'Compras' },
   { value: 'sell', label: 'Vendas' },
   { value: 'transfer_ignored', label: 'Transferências/ignorados' },

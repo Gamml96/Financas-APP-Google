@@ -255,7 +255,9 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - **Provento** (`type: "income"`): dividendo/JCP/rendimento recebido.
   Criar: `{ "type": "income", "date": "2026-12-23", "amount": 123.45,
   "incomeKind": "dividend" }` (`incomeKind`: `dividend`, `jcp`,
-  `fund_income`, `interest` ou `other`; padrão `other`). Provento é retorno:
+  `fund_income`, `interest`, `lending` (taxa de empréstimo de ativos/BTC),
+  `reimbursement` (provento reembolsado pelo tomador no empréstimo) ou
+  `other`; padrão `other`). Provento é retorno:
   não é aporte, não mexe em quantidade/preço médio e entra na rentabilidade
   do dia em que cai. A posição devolve `incomeYear` (recebido no ano),
   `incomeTotal` e `yieldOnCostPct`. Ativo com provento registrado usa preço

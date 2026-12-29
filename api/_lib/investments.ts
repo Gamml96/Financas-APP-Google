@@ -39,8 +39,23 @@ export type InvestmentType = (typeof INVESTMENT_TYPES)[number];
 export type InvestmentOperationType = 'buy' | 'sell' | 'adjust' | 'income';
 
 /** Tipo do provento recebido (operação `income`): não é aporte nem venda. */
-export type IncomeKind = 'dividend' | 'jcp' | 'fund_income' | 'interest' | 'other';
-export const INCOME_KINDS: IncomeKind[] = ['dividend', 'jcp', 'fund_income', 'interest', 'other'];
+export type IncomeKind =
+  | 'dividend'
+  | 'jcp'
+  | 'fund_income'
+  | 'interest'
+  | 'lending'
+  | 'reimbursement'
+  | 'other';
+export const INCOME_KINDS: IncomeKind[] = [
+  'dividend',
+  'jcp',
+  'fund_income',
+  'interest',
+  'lending',
+  'reimbursement',
+  'other',
+];
 
 /**
  * Modo do ajuste de posição:

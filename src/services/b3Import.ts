@@ -144,6 +144,10 @@ export function parseB3Product(product: string): ParsedProduct {
   if (/^opcao de (compra|venda)\b/.test(norm)) {
     return { name: raw, unsupported: 'opções não são suportadas no Vidi: confira manualmente' };
   }
+  // Futuros (WIN/WDO etc.): ajuste diário, sem posição no papel.
+  if (/^futuro\b/.test(norm)) {
+    return { name: raw, unsupported: 'futuros não são suportados no Vidi: confira manualmente' };
+  }
 
   // Ticker antes de Tesouro: ETF de Tesouro Selic ("LFTS11 - ... TESOURO
   // SELIC ETF") é ETF cotado, não título do Tesouro Direto.
@@ -227,7 +231,11 @@ const LENDING_REASON =
   'empréstimo de ativos (BTC): propriedade mantida, liquidação não é compra/venda';
 
 /** Movimentação da B3 -> compra/venda/provento/transferência/outros. */
-export function classifyB3Movement(movement: string, direction: string): Classified {
+export function classifyB3Movement(
+  movement: string,
+  direction: string,
+  amount = 0
+): Classified {
   const mov = normalizeText(movement);
   const dir = normalizeText(direction);
   const isIn = dir.startsWith('entrada') || dir === 'credito' || dir === 'c';
@@ -249,12 +257,13 @@ export function classifyB3Movement(movement: string, direction: string): Classif
   if (/pagamento de juros|^juros|juros$|cupom/.test(mov)) {
     return { kind: 'income', incomeKind: 'interest' };
   }
-  if (/reembolso/.test(mov)) {
-    return {
-      kind: 'other',
-      ignoredReason: 'reembolso (subscrição/amortização): confira manualmente, não é provento comum',
-    };
-  }
+  // Reembolso: provento pago enquanto o papel estava emprestado (BTC),
+  // repassado pelo tomador ao doador. É receita, com tipo próprio porque
+  // o tratamento fiscal pode diferir do dividendo direto.
+  if (/reembolso/.test(mov)) return { kind: 'income', incomeKind: 'reimbursement' };
+  // Leilão de fração: frações de bonificação/grupamento vendidas em leilão
+  // e creditadas em dinheiro — é venda da fração, com valor e quantidade.
+  if (/leilao de fra/.test(mov)) return { kind: 'sell' };
   if (/amortiza/.test(mov)) {
     return {
       kind: 'other',
@@ -262,19 +271,53 @@ export function classifyB3Movement(movement: string, direction: string): Classif
     };
   }
   // Empréstimo de ativos (BTC): a propriedade é mantida, só a custódia
-  // muda. A linha do contrato/renovação/devolução nunca vira operação; a
-  // liquidação casada com ela é tratada em buildB3Proposals. Juros/
-  // rendimento do empréstimo são provento e já foram classificados acima.
+  // muda. Contrato/renovação/devolução sem valor nunca vira operação; a
+  // liquidação casada é tratada em buildB3Proposals. Linha de Empréstimo
+  // Credito COM valor é a taxa recebida pelo doador (renovação/contrato):
+  // provento de empréstimo. Debito com valor (taxa paga/IR) não é receita.
   if (
     /emprestimo|devolucao de ativos/.test(mov) &&
     !/juros|rendimento|remuneracao/.test(mov)
   ) {
-    return { kind: 'other', ignoredReason: LENDING_REASON };
-  }
-  if (/bonifica|desdobramento|desdobro|grupamento|atualiza|cessao|direitos|subscri|leilao de fra|garantia|bloqueio|desbloqueio|taxa|imposto|irrf|come.?cotas/.test(mov)) {
+    if (isIn && amount > 0) return { kind: 'income', incomeKind: 'lending' };
     return {
       kind: 'other',
-      ignoredReason: `movimentação "${movement}" não vira operação automaticamente`,
+      ignoredReason:
+        isOut && amount > 0
+          ? 'empréstimo de ativos (BTC) com valor a débito (taxa paga/imposto): confira manualmente, não é receita'
+          : LENDING_REASON,
+    };
+  }
+  // Eventos que mexem só em quantidade/código, sem dinheiro na linha.
+  // Não viram ajuste automático: a quantidade da linha é o delta do evento
+  // (ou o código novo), e a posição cadastrada já reflete o evento —
+  // aplicar de novo duplicaria. Motivo preciso para conferir na fila.
+  const corporate: Array<[RegExp, string]> = [
+    [/bonifica/, 'bonificação em ativos: quantidade nova sem custo na linha; a posição atual já reflete, ajuste manual se faltar'],
+    [/desdobramento|desdobro/, 'desdobramento (split): só muda quantidade/preço médio na proporção; confira se a posição já reflete'],
+    [/grupamento/, 'grupamento (inplit): só muda quantidade/preço médio na proporção; confira se a posição já reflete'],
+    [/fracao em ativos/, 'fração em ativos: sobra de bonificação/grupamento retirada da custódia; o dinheiro vem no leilão de fração'],
+    [/atualiza/, 'atualização: substituição de instrumento (ex.: recibo de subscrição virando ação/cota); a compra já entrou pela liquidação'],
+    [/cessao de direitos/, 'cessão de direitos: direito de subscrição vendido/transferido; o valor, se houve, vem na liquidação'],
+    [/direitos? de subscri|direito de subscri/, 'direito de subscrição recebido: é o direito de comprar, não a compra; expira se não exercer'],
+    [/recibo de subscri/, 'recibo de subscrição: comprovante do exercício, vira ação/cota na atualização'],
+    [/solicitacao de subscri|subscri/, 'subscrição: pedido/exercício sem valor na linha; a compra entra pela liquidação'],
+    [/garantia|bloqueio|desbloqueio/, 'garantia/bloqueio de custódia: não altera a posição'],
+    [/taxa|imposto|irrf|come.?cotas/, 'taxa/imposto retido: confira manualmente, não é operação do ativo'],
+  ];
+  for (const [pattern, reason] of corporate) {
+    if (pattern.test(mov)) return { kind: 'other', ignoredReason: reason };
+  }
+  // "COMPRA / VENDA" de renda fixa (CDB etc.): quem decide é a direção.
+  if (/^compra \/ venda$/.test(mov)) {
+    if (isIn) return { kind: 'buy' };
+    if (isOut) return { kind: 'sell' };
+    return { kind: 'other', ignoredReason: 'compra/venda de renda fixa sem Entrada/Saída identificada' };
+  }
+  if (/^vencimento$/.test(mov)) {
+    return {
+      kind: 'other',
+      ignoredReason: 'vencimento sem valor na linha: o resgate/saldo vem em linha própria, confira manualmente',
     };
   }
   if (/compra|aplicacao|aquisicao/.test(mov)) return { kind: 'buy' };
@@ -501,7 +544,7 @@ export function buildB3Proposals(
     let amount = Math.abs(parseB3Number(pickField(row, 'amount')));
     if (amount <= 0 && quantity > 0 && unitPrice > 0) amount = quantity * unitPrice;
 
-    const classified = classifyB3Movement(movement, direction);
+    const classified = classifyB3Movement(movement, direction, amount);
     const parsed = parseB3Product(product);
     const base: B3Proposal = {
       rowIndex,
@@ -638,6 +681,8 @@ export type B3ProposalTypeFilter =
   | 'jcp'
   | 'fund_income'
   | 'interest'
+  | 'lending'
+  | 'reimbursement'
   | 'buy'
   | 'sell'
   | 'transfer_ignored';
@@ -663,6 +708,8 @@ function matchesType(proposal: B3Proposal, type: B3ProposalTypeFilter): boolean 
     case 'jcp':
     case 'fund_income':
     case 'interest':
+    case 'lending':
+    case 'reimbursement':
       return proposal.kind === 'income' && (proposal.incomeKind ?? 'other') === type;
     case 'buy':
       return proposal.kind === 'buy';

@@ -26,13 +26,22 @@ export type InvestmentType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_income';
 export type InvestmentOperationType = 'buy' | 'sell' | 'adjust' | 'income';
 
 /** Tipo do provento recebido (operação `income`): não é aporte nem venda. */
-export type IncomeKind = 'dividend' | 'jcp' | 'fund_income' | 'interest' | 'other';
+export type IncomeKind =
+  | 'dividend'
+  | 'jcp'
+  | 'fund_income'
+  | 'interest'
+  | 'lending'
+  | 'reimbursement'
+  | 'other';
 
 export const INCOME_KIND_LABEL: Record<IncomeKind, string> = {
   dividend: 'Dividendo',
   jcp: 'Juros sobre capital próprio',
   fund_income: 'Rendimento',
   interest: 'Juros',
+  lending: 'Empréstimo de ativos',
+  reimbursement: 'Reembolso de proventos',
   other: 'Provento',
 };
 

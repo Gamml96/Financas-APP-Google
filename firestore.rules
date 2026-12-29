@@ -156,7 +156,7 @@ service cloud.firestore {
         (!('adjustMode' in data) || data.adjustMode == null || data.adjustMode in ['reconcile', 'initial']) &&
         optNum(data, 'contractedRate') &&
         (!('incomeKind' in data) || data.incomeKind == null ||
-          data.incomeKind in ['dividend', 'jcp', 'fund_income', 'interest', 'other']) &&
+          data.incomeKind in ['dividend', 'jcp', 'fund_income', 'interest', 'lending', 'reimbursement', 'other']) &&
         optTs(data, 'createdAt') && optTs(data, 'updatedAt') &&
         (!('quotaDate' in data) || data.quotaDate == null || (data.quotaDate is string && data.quotaDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
     }

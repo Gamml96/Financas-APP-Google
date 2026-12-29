@@ -319,8 +319,8 @@ describe('fila de propostas', () => {
     expect(byRow.get(4)?.newAsset).toMatchObject({ ticker: 'LFTS11', type: 'etf' });
     expect(byRow.get(5)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'interest' });
     expect(byRow.get(6)?.status).toBe('ignored');
-    expect(byRow.get(7)?.status).toBe('ignored');
-    expect(byRow.get(7)?.reason).toMatch(/reembolso/);
+    // Reembolso de provento do empréstimo (BTC) é receita, tipo próprio
+    expect(byRow.get(7)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'reimbursement' });
     expect(byRow.get(8)?.status).toBe('ignored');
     expect(byRow.get(8)?.reason).toMatch(/sem valor nem preço/);
   });
@@ -788,4 +788,47 @@ describe('filtros da fila de propostas', () => {
     const ignored = filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'transfer_ignored' });
     expect([...setB3FilteredSelection(new Set(), ignored, true)]).toEqual([]);
   });
+  it('auditoria de tipos: empréstimo/reembolso, renda fixa, futuros e eventos', () => {
+    const row = (mov: string, dir: string, produto: string, qtd: unknown, preco: unknown, valor: unknown) => ({
+      Data: '10/03/2026', 'Entrada/Saída': dir, Movimentação: mov, Produto: produto,
+      Instituição: 'CORRETORA X', Quantidade: qtd, 'Preço unitário': preco, 'Valor da Operação': valor,
+    });
+    const rows = [
+      row('Empréstimo', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 100, '-', 4.2), // taxa BTC
+      row('Empréstimo', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 100, '-', '-'), // contrato
+      row('Empréstimo', 'Debito', 'ABCD3 - EMPRESA EXEMPLO', 100, '-', 1.1), // taxa paga
+      row('Reembolso', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 0, '-', 55),
+      row('COMPRA / VENDA', 'Credito', 'CDB - CDBEXEMPLO1 - BANCO X', 10, 100, 1000),
+      row('COMPRA / VENDA', 'Debito', 'CDB - CDBEXEMPLO1 - BANCO X', 10, 110, 1100),
+      row('APLICAÇÃO', 'Credito', 'CDB - CDBEXEMPLO2', 5, 100, 500),
+      row('RESGATE ANTECIPADO', 'Debito', 'CDB - CDBEXEMPLO2', 5, 105, 525),
+      row('VENCIMENTO', 'Debito', 'CDB - CDBEXEMPLO3 - BANCO X', 1, '-', '-'),
+      row('Compra', 'Credito', 'Futuro - WINM99', '-', 130000, '-'),
+      row('Leilão de Fração', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 0.5, 20, 10),
+      row('Bonificação em Ativos', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 10, '-', '-'),
+      row('Atualização', 'Credito', 'ABCD11 - FUNDO EXEMPLO', 20, '-', '-'),
+      row('Cessão de Direitos', 'Credito', 'ABCD12 - EMPRESA EXEMPLO', 20, '-', '-'),
+    ];
+    const proposals = buildB3Proposals(rows, [], []);
+    const byRow = new Map(proposals.map((p) => [p.rowIndex, p]));
+    expect(byRow.get(0)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'lending', amount: 4.2 });
+    expect(byRow.get(1)?.status).toBe('ignored');
+    expect(byRow.get(2)?.status).toBe('ignored');
+    expect(byRow.get(2)?.reason).toMatch(/não é receita/);
+    expect(byRow.get(3)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'reimbursement' });
+    expect(byRow.get(4)).toMatchObject({ kind: 'buy' });
+    expect(byRow.get(5)).toMatchObject({ kind: 'sell' });
+    expect(byRow.get(6)).toMatchObject({ kind: 'buy' });
+    expect(byRow.get(7)).toMatchObject({ kind: 'sell' });
+    expect(byRow.get(8)?.reason).toMatch(/vencimento sem valor/);
+    expect(byRow.get(9)?.reason).toMatch(/futuros não são suportados/);
+    expect(byRow.get(10)).toMatchObject({ kind: 'sell', amount: 10 });
+    expect(byRow.get(11)?.reason).toMatch(/bonificação/);
+    expect(byRow.get(12)?.reason).toMatch(/atualização/);
+    expect(byRow.get(13)?.reason).toMatch(/cessão de direitos/);
+    // Filtros novos da fila
+    expect(filterB3Proposals(proposals, { ...B3_ALL_FILTERS, type: 'lending' }).map((p) => p.rowIndex)).toEqual([0]);
+    expect(filterB3Proposals(proposals, { ...B3_ALL_FILTERS, type: 'reimbursement' }).map((p) => p.rowIndex)).toEqual([3]);
+  });
+
 });
