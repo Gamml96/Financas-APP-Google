@@ -107,6 +107,7 @@ import {
   type TesouroBondRef,
 } from '../services/tesouro';
 import { buildOperationDocData, operationSaveErrorMessage } from '../services/operationSave';
+import { findExistingAsset } from '../services/assetIdentity';
 import { B3ImportModal } from './B3ImportModal';
 import {
   b3AssetDocId,
@@ -848,6 +849,16 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       };
     }
 
+    const existingAsset = assetBeingEdited
+      ? null
+      : findExistingAsset(assets, {
+          type: payload.type,
+          ticker: payload.ticker,
+          fundCnpj: fundCnpjDigits,
+          fundSubclass: fundSubclassValue,
+          tesouro: tesouroRef,
+        });
+
     try {
       if (assetBeingEdited) {
         await updateDoc(doc(db, 'investments', assetBeingEdited.id), {
@@ -865,6 +876,42 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           updatedAt: Timestamp.now(),
         });
         setFeedback({ type: 'success', message: 'Investimento atualizado.' });
+      } else if (existingAsset) {
+        // Papel já existe (ativa ou encerrada): nada de card duplicado —
+        // a compra inicial entra no card atual, reabrindo se encerrada.
+        const existing = existingAsset;
+        const label = assetDisplayLabel(existing);
+        const wasClosed =
+          (metricsByAsset.get(existing.id)?.quantity ?? 0) <= 1e-9 &&
+          (operationsByAsset.get(existing.id) || []).length > 0;
+        if (convertedInitial) {
+          await addDoc(collection(db, 'investmentOperations'), {
+            userId,
+            investmentId: existing.id,
+            type: convertedInitial.type,
+            date: Timestamp.fromDate(convertedInitial.date),
+            quantity: convertedInitial.quantity,
+            unitPrice: convertedInitial.unitPrice,
+            amount: convertedInitial.amount,
+            ...(convertedInitial.quotaDate ? { quotaDate: convertedInitial.quotaDate } : {}),
+            ...(convertedInitial.contractedRate != null
+              ? { contractedRate: convertedInitial.contractedRate }
+              : {}),
+            source: 'manual',
+            createdAt: Timestamp.now(),
+          });
+          setFeedback({
+            type: 'success',
+            message: wasClosed
+              ? `Você já tinha ${label} (posição encerrada) — compra lançada no card existente e posição reaberta.`
+              : `Você já tem ${label} — compra lançada no card existente, sem duplicar.`,
+          });
+        } else {
+          setFeedback({
+            type: 'success',
+            message: `Você já tem ${label} — nenhum card novo criado. Lance a compra dentro do card dele.`,
+          });
+        }
       } else {
         const assetRef = doc(collection(db, 'investments'));
         const batch = writeBatch(db);
