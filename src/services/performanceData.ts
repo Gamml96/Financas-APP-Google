@@ -370,6 +370,7 @@ export function buildPerformanceInputs(
         if (needsQuota) {
           excludedReasons[asset.id] =
             'fundo com mais de uma subclasse de cotas; selecione a subclasse em Editar';
+          input.forceExcluded = true;
         }
       } else {
         // Subclasse escolhida: só os pontos dela (null = série única, quando

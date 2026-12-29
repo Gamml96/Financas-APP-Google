@@ -709,7 +709,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   const sparkByAsset = useMemo(() => {
     const map = new Map<
       string,
-      { points: Array<{ date: string; index: number }>; returnPct: number; excluded: boolean; amountOnly: boolean }
+      { points: Array<{ date: string; index: number }>; returnPct: number; excluded: boolean; amountOnly: boolean; estimated: boolean }
     >();
     if (!performanceState.data) return map;
     for (const assetSeries of performanceState.data.assets) {
@@ -720,6 +720,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         returnPct: spark.returnPct,
         excluded: assetSeries.excluded,
         amountOnly: Boolean(assetSeries.amountOnly),
+        estimated: Boolean(assetSeries.estimated),
       });
     }
     return map;
@@ -1791,6 +1792,7 @@ function AssetCard({
     returnPct: number;
     excluded: boolean;
     amountOnly: boolean;
+    estimated: boolean;
   };
   sparkPeriodLabel: string;
   onClick: () => void;
@@ -2051,7 +2053,7 @@ function AssetCard({
                 </p>
                 <p className="text-[10px] text-slate-400 dark:text-slate-500">
                   em {sparkPeriodLabel}
-                  {spark.amountOnly ? ' · só em R$' : ''}
+                  {spark.amountOnly ? ' · só em R$' : spark.estimated ? ' · estimado' : ''}
                 </p>
               </div>
             </>

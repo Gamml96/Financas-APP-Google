@@ -141,11 +141,11 @@ describe('TWR por ativo', () => {
     expect(asset.daily[2].value - asset.daily[2].netContributed).toBe(110);
   });
 
-  it('ativo sem histórico fica fora da curva, sinalizado', () => {
+  it('ativo sem histórico e sem caixa utilizável fica fora da curva, sinalizado', () => {
     const asset = buildAssetPerformance(
       stock({
         id: 'manual',
-        operations: [{ type: 'buy', date: '2026-01-01', quantity: 1, amount: 5000 }],
+        operations: [{ type: 'income', date: '2026-01-01', quantity: 0, amount: 50 }],
         prices: null,
       }),
       '2026-01-01',
@@ -337,7 +337,7 @@ describe('correções da revisão (mustFix)', () => {
     expect(portfolio.daily.map((d) => d.index)).toEqual([100, 100, 100, 105]);
   });
 
-  it('série só com pontos inválidos vira excluded', () => {
+  it('série só com pontos inválidos cai no estimado pelo caixa', () => {
     const asset = buildAssetPerformance(
       stock({
         operations: [{ type: 'buy', date: '2026-01-01', quantity: 10, amount: 100 }],
@@ -350,8 +350,9 @@ describe('correções da revisão (mustFix)', () => {
       '2026-01-01',
       '2026-01-03'
     );
-    expect(asset.excluded).toBe(true);
-    expect(asset.daily).toEqual([]);
+    expect(asset.excluded).toBe(false);
+    expect(asset.estimated).toBe(true);
+    expect(asset.daily[2].value).toBe(100);
   });
 
   it('dividendo: patrimônio pelo close, retorno pelo adjclose', () => {
@@ -584,5 +585,104 @@ describe('correções da revisão (mustFix)', () => {
     expect(depois.daily.map((d) => d.netContributed)).toEqual([11005, 11005]);
     expect(depois.daily[0].value - depois.daily[0].netContributed).toBeCloseTo(105.28, 2);
     expect(depois.daily.map((d) => d.index)).toEqual([100, 100.5]);
+  });
+});
+
+
+describe('estimado pelo fluxo de caixa (sem cotação)', () => {
+  it('posição fechada com ganho: retorno exato pelo caixa', () => {
+    // Compra 100 a R$10, vende 100 a R$12: +20%, sem série de preço.
+    const asset = buildAssetPerformance(
+      stock({
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 100, amount: 1000 },
+          { type: 'sell', date: '2026-01-10', quantity: 100, amount: 1200 },
+        ],
+        prices: null,
+      }),
+      '2026-01-01',
+      '2026-01-12'
+    );
+    expect(asset.excluded).toBe(false);
+    expect(asset.estimated).toBe(true);
+    expect(asset.daily[asset.daily.length - 1].index).toBe(120);
+    expect(asset.daily[asset.daily.length - 1].value).toBe(0);
+    expect(asset.daily[asset.daily.length - 1].netContributed).toBe(-200);
+  });
+
+  it('posição fechada com perda e provento no meio', () => {
+    // Compra 1000, provento 50 (+5%), vende 900: 1,05 x 0,90 = -5,5%.
+    const asset = buildAssetPerformance(
+      stock({
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 100, amount: 1000 },
+          { type: 'income', date: '2026-01-05', quantity: 0, amount: 50 },
+          { type: 'sell', date: '2026-01-10', quantity: 100, amount: 900 },
+        ],
+        prices: [],
+      }),
+      '2026-01-01',
+      '2026-01-12'
+    );
+    expect(asset.daily[asset.daily.length - 1].index).toBeCloseTo(94.5, 4);
+    expect(asset.daily[asset.daily.length - 1].netContributed).toBe(-(-50));
+  });
+
+  it('reabertura encadeia as rodadas sem inventar retorno no aporte', () => {
+    // Rodada 1: 1000 -> 1200 (+20%). Rodada 2: compra 600, vende 660 (+10%).
+    // Índice final = 100 x 1,20 x 1,10 = 132.
+    const asset = buildAssetPerformance(
+      stock({
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 100, amount: 1000 },
+          { type: 'sell', date: '2026-01-10', quantity: 100, amount: 1200 },
+          { type: 'buy', date: '2026-02-01', quantity: 50, amount: 600 },
+          { type: 'sell', date: '2026-02-10', quantity: 50, amount: 660 },
+        ],
+        prices: null,
+      }),
+      '2026-01-01',
+      '2026-02-12'
+    );
+    expect(asset.daily[asset.daily.length - 1].index).toBeCloseTo(132, 4);
+  });
+
+  it('bonificação não inventa ganho no modo estimado', () => {
+    // Compra 100 a R$10, bonificação +10, vende 110 a R$10 = 1100: +10% total.
+    const asset = buildAssetPerformance(
+      stock({
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 100, amount: 1000 },
+          { type: 'corporate', corporateKind: 'bonus', date: '2026-01-05', quantity: 10, amount: 0 },
+          { type: 'sell', date: '2026-01-10', quantity: 110, amount: 1100 },
+        ],
+        prices: null,
+      }),
+      '2026-01-01',
+      '2026-01-12'
+    );
+    const bonusDay = asset.daily.find((d) => d.date === '2026-01-05');
+    expect(bonusDay?.dailyReturn).toBe(0);
+    expect(asset.daily[asset.daily.length - 1].index).toBeCloseTo(110, 4);
+  });
+
+  it('agregação inclui estimado e lista estimatedAssetIds', () => {
+    const estimated = buildAssetPerformance(
+      stock({
+        id: 'fechada',
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 100, amount: 1000 },
+          { type: 'sell', date: '2026-01-03', quantity: 100, amount: 1200 },
+        ],
+        prices: null,
+      }),
+      '2026-01-01',
+      '2026-01-03'
+    );
+    const portfolio = aggregatePerformance([estimated]);
+    expect(portfolio.excludedAssetIds).toEqual([]);
+    expect(portfolio.estimatedAssetIds).toEqual(['fechada']);
+    expect(portfolio.returnPct).toBeCloseTo(20, 4);
+    expect(portfolio.gain).toBe(200);
   });
 });

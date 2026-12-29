@@ -216,6 +216,14 @@ export default function PerformanceCard({
     for (const id of summary.portfolio.excludedAssetIds) {
       excluded.push(`${nameOf(id)} fora do gráfico: ${data.excludedReasons[id] || 'sem histórico'}.`);
     }
+    const estimated = data.assets.filter(
+      (a) => a.estimated && (classFilter === 'all' || a.type === classFilter)
+    );
+    if (estimated.length > 0) {
+      excluded.push(
+        `${estimated.length} ${estimated.length === 1 ? 'ativo com curva estimada' : 'ativos com curva estimada'} pelo fluxo de caixa (sem cotação histórica): ${estimated.map((a) => nameOf(a.id)).join(', ')}. O retorno do período é exato pelo caixa; o caminho entre operações é estimado.`
+      );
+    }
     const amountOnly = data.assets.filter(
       (a) => a.amountOnly && (classFilter === 'all' || a.type === classFilter)
     );
