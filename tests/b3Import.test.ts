@@ -325,6 +325,122 @@ describe('fila de propostas', () => {
     expect(byRow.get(8)?.reason).toMatch(/sem valor nem preço/);
   });
 
+  it('empréstimo de ativos: liquidação casada não vira compra/venda', () => {
+    // Casos sintéticos anonimizados: contrato "Empréstimo" Credito num dia
+    // e liquidação Debito das mesmas ações no dia útil seguinte é entrega
+    // ao tomador (BTC), não venda; devolução é o espelho.
+    const lendingRow = (
+      data: string,
+      direcao: string,
+      movimentacao: string,
+      quantidade: number,
+      preco: number | string = '-',
+      valor: number | string = '-'
+    ): Record<string, unknown> => ({
+      Data: data,
+      'Entrada/Saída': direcao,
+      Movimentação: movimentacao,
+      Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.',
+      Instituição: 'CORRETORA X',
+      Quantidade: quantidade,
+      'Preço unitário': preco,
+      'Valor da Operação': valor,
+    });
+    const liquidacao = 'Transferência - Liquidação';
+
+    // Saída casada (terça -> quarta) e devolução casada: tudo ignorado.
+    const emprestimo = buildB3Proposals(
+      [
+        lendingRow('15/12/2026', 'Credito', 'Empréstimo', 1000),
+        lendingRow('16/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
+        lendingRow('15/01/2027', 'Debito', 'Fim de Empréstimo', 1000),
+        lendingRow('15/01/2027', 'Credito', liquidacao, 1000, 22, 22000),
+      ],
+      [],
+      []
+    );
+    expect(emprestimo.map((p) => p.status)).toEqual([
+      'ignored',
+      'ignored',
+      'ignored',
+      'ignored',
+    ]);
+    expect(emprestimo[1].kind).toBe('other');
+    expect(emprestimo[1].reason).toMatch(/empréstimo de ativos \(BTC\): propriedade mantida/);
+    expect(emprestimo[3].reason).toMatch(/empréstimo de ativos \(BTC\)/);
+
+    // Saída casada cruzando o fim de semana (sexta -> segunda).
+    const fimDeSemana = buildB3Proposals(
+      [
+        lendingRow('11/12/2026', 'Credito', 'Empréstimo', 500),
+        lendingRow('14/12/2026', 'Debito', liquidacao, 500, 20, 10000),
+      ],
+      [],
+      []
+    );
+    expect(fimDeSemana[1].status).toBe('ignored');
+
+    // Venda e compra reais sem empréstimo continuam venda/compra.
+    const reais = buildB3Proposals(
+      [
+        lendingRow('16/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
+        lendingRow('17/12/2026', 'Credito', liquidacao, 1000, 21, 21000),
+      ],
+      [],
+      []
+    );
+    expect(reais[0]).toMatchObject({ status: 'new', kind: 'sell' });
+    expect(reais[1]).toMatchObject({ status: 'new', kind: 'buy' });
+
+    // Quantidade diferente não casa: liquidação segue sendo venda.
+    const qtdDiferente = buildB3Proposals(
+      [
+        lendingRow('15/12/2026', 'Credito', 'Empréstimo', 1000),
+        lendingRow('16/12/2026', 'Debito', liquidacao, 500, 20, 10000),
+      ],
+      [],
+      []
+    );
+    expect(qtdDiferente[1]).toMatchObject({ status: 'new', kind: 'sell' });
+
+    // Fora da janela (contrato 3 dias úteis antes) também não casa.
+    const foraDaJanela = buildB3Proposals(
+      [
+        lendingRow('11/12/2026', 'Credito', 'Empréstimo', 1000),
+        lendingRow('16/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
+      ],
+      [],
+      []
+    );
+    expect(foraDaJanela[1]).toMatchObject({ status: 'new', kind: 'sell' });
+
+    // Multiplicidade: um contrato casa uma liquidação; a segunda igual
+    // no dia seguinte é venda de verdade.
+    const multiplicidade = buildB3Proposals(
+      [
+        lendingRow('15/12/2026', 'Credito', 'Empréstimo', 1000),
+        lendingRow('16/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
+        lendingRow('17/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
+      ],
+      [],
+      []
+    );
+    expect(multiplicidade[1].status).toBe('ignored');
+    expect(multiplicidade[2]).toMatchObject({ status: 'new', kind: 'sell' });
+
+    // Renovação mensal não gera operação nem casa liquidação vizinha.
+    const renovacao = buildB3Proposals(
+      [
+        lendingRow('15/12/2026', 'Credito', 'Empréstimo - Renovação', 1000),
+        lendingRow('16/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
+      ],
+      [],
+      []
+    );
+    expect(renovacao[0].status).toBe('ignored');
+    expect(renovacao[1]).toMatchObject({ status: 'new', kind: 'sell' });
+  });
+
   it('cabeçalhos com caixa/acento diferentes também casam', () => {
     const proposals = buildB3Proposals(
       [

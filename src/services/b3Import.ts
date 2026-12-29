@@ -223,6 +223,9 @@ interface Classified {
   ignoredReason?: string;
 }
 
+const LENDING_REASON =
+  'empréstimo de ativos (BTC): propriedade mantida, liquidação não é compra/venda';
+
 /** Movimentação da B3 -> compra/venda/provento/transferência/outros. */
 export function classifyB3Movement(movement: string, direction: string): Classified {
   const mov = normalizeText(movement);
@@ -258,7 +261,17 @@ export function classifyB3Movement(movement: string, direction: string): Classif
       ignoredReason: 'amortização devolve principal: confira manualmente (não é só provento)',
     };
   }
-  if (/bonifica|desdobramento|desdobro|grupamento|atualiza|cessao|direitos|subscri|leilao de fra|emprestimo|garantia|bloqueio|desbloqueio|taxa|imposto|irrf|come.?cotas/.test(mov)) {
+  // Empréstimo de ativos (BTC): a propriedade é mantida, só a custódia
+  // muda. A linha do contrato/renovação/devolução nunca vira operação; a
+  // liquidação casada com ela é tratada em buildB3Proposals. Juros/
+  // rendimento do empréstimo são provento e já foram classificados acima.
+  if (
+    /emprestimo|devolucao de ativos/.test(mov) &&
+    !/juros|rendimento|remuneracao/.test(mov)
+  ) {
+    return { kind: 'other', ignoredReason: LENDING_REASON };
+  }
+  if (/bonifica|desdobramento|desdobro|grupamento|atualiza|cessao|direitos|subscri|leilao de fra|garantia|bloqueio|desbloqueio|taxa|imposto|irrf|come.?cotas/.test(mov)) {
     return {
       kind: 'other',
       ignoredReason: `movimentação "${movement}" não vira operação automaticamente`,
@@ -337,6 +350,128 @@ function isDuplicateOf(
 }
 
 /**
+ * Dias úteis entre duas datas ISO (seg–sex, sem feriados): mesmo dia = 0,
+ * sexta -> segunda = 1. Sinal indica a direção (to antes de from = negativo).
+ */
+function businessDayDiff(from: string, to: string): number {
+  const start = Date.parse(`${from}T00:00:00Z`);
+  const end = Date.parse(`${to}T00:00:00Z`);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return Number.POSITIVE_INFINITY;
+  const step = end >= start ? 1 : -1;
+  let diff = 0;
+  for (let t = start + step * 86_400_000; step > 0 ? t <= end : t >= end; t += step * 86_400_000) {
+    const weekday = new Date(t).getUTCDay();
+    if (weekday >= 1 && weekday <= 5) diff += step;
+  }
+  return diff;
+}
+
+interface LendingMarker {
+  rowIndex: number;
+  /** 'out' = contrato/saída para o tomador; 'return' = fim/devolução */
+  phase: 'out' | 'return';
+  key: string;
+  quantity: number;
+  date: string;
+  consumed: boolean;
+}
+
+/**
+ * Liquidação casada com empréstimo de ativos (BTC) não é compra/venda.
+ *
+ * Saída: contrato "Empréstimo" (Credito) no mesmo dia ou dia útil anterior
+ * e, em seguida, "Transferência - Liquidação" Debito da mesma quantidade
+ * com preço de referência — é a entrega ao tomador, não venda.
+ * Devolução: liquidação Credito casada com fim/devolução do empréstimo
+ * (janela de 1 dia útil para qualquer lado) — não é compra.
+ *
+ * Para não engolir compra/venda real coincidente, o casamento exige
+ * produto + quantidade exatos, janela curta e um marcador de empréstimo
+ * ainda não consumido (multiplicidade: um contrato casa uma liquidação).
+ * Renovação mensal não é marcador: não move custódia.
+ *
+ * Retorna os rowIndex das liquidações que são só empréstimo.
+ */
+function matchLendingLiquidations(
+  rows: Array<Record<string, unknown>>
+): Set<number> {
+  const markers: LendingMarker[] = [];
+  const liquidations: Array<{
+    rowIndex: number;
+    phase: 'out' | 'return';
+    key: string;
+    quantity: number;
+    date: string;
+  }> = [];
+
+  rows.forEach((row, rowIndex) => {
+    const product = String(pickField(row, 'product') ?? '').trim();
+    const movement = String(pickField(row, 'movement') ?? '').trim();
+    if (!product || !movement) return;
+    const date = parseB3Date(pickField(row, 'date'));
+    const quantity = Math.abs(parseB3Number(pickField(row, 'quantity')));
+    if (!date || quantity <= 0) return;
+    const mov = normalizeText(movement);
+    const dir = normalizeText(String(pickField(row, 'direction') ?? ''));
+    const isIn = dir.startsWith('entrada') || dir === 'credito' || dir === 'c';
+    const isOut = dir.startsWith('saida') || dir === 'debito' || dir === 'd';
+    const parsed = parseB3Product(product);
+    const key = parsed.ticker ?? normalizeText(product);
+
+    const isLending =
+      /emprestimo|devolucao de ativos/.test(mov) &&
+      !/juros|rendimento|remuneracao/.test(mov);
+    if (isLending) {
+      if (/renova/.test(mov)) return; // renovação não move custódia
+      const explicitReturn = /devolu|fim|encerr|vencimento|retorno/.test(mov);
+      const phase = explicitReturn || isOut ? 'return' : isIn ? 'out' : null;
+      if (phase) {
+        markers.push({ rowIndex, phase, key, quantity, date, consumed: false });
+      }
+      return;
+    }
+
+    if (/liquidacao/.test(mov) && (isIn || isOut)) {
+      liquidations.push({
+        rowIndex,
+        phase: isOut ? 'out' : 'return',
+        key,
+        quantity,
+        date,
+      });
+    }
+  });
+
+  const matched = new Set<number>();
+  liquidations
+    .sort((a, b) => a.date.localeCompare(b.date) || a.rowIndex - b.rowIndex)
+    .forEach((liquidation) => {
+      let best: LendingMarker | undefined;
+      let bestDiff = Number.POSITIVE_INFINITY;
+      for (const marker of markers) {
+        if (marker.consumed || marker.phase !== liquidation.phase) continue;
+        if (marker.key !== liquidation.key) continue;
+        if (Math.abs(marker.quantity - liquidation.quantity) > 1e-6) continue;
+        const diff = businessDayDiff(marker.date, liquidation.date);
+        // Saída: contrato no mesmo dia ou dia útil anterior à liquidação.
+        // Devolução: fim/devolução a até 1 dia útil da liquidação.
+        const inWindow =
+          liquidation.phase === 'out' ? diff >= 0 && diff <= 1 : Math.abs(diff) <= 1;
+        if (!inWindow) continue;
+        if (Math.abs(diff) < bestDiff) {
+          best = marker;
+          bestDiff = Math.abs(diff);
+        }
+      }
+      if (best) {
+        best.consumed = true;
+        matched.add(liquidation.rowIndex);
+      }
+    });
+  return matched;
+}
+
+/**
  * Linhas do Excel -> fila de propostas classificada e deduplicada.
  * `operations` são todas as operações existentes (de todos os ativos).
  */
@@ -346,6 +481,7 @@ export function buildB3Proposals(
   operations: InvestmentOperation[]
 ): B3Proposal[] {
   const proposals: B3Proposal[] = [];
+  const lendingLiquidations = matchLendingLiquidations(rows);
   const opsByAsset = new Map<string, InvestmentOperation[]>();
   for (const op of operations) {
     const list = opsByAsset.get(op.investmentId) || [];
@@ -383,6 +519,16 @@ export function buildB3Proposals(
 
     if (!date) {
       proposals.push({ ...base, status: 'ignored', reason: 'data não identificada na linha' });
+      return;
+    }
+    if (lendingLiquidations.has(rowIndex)) {
+      // Entrega/devolução de empréstimo (BTC): custódia muda, posição não.
+      proposals.push({
+        ...base,
+        kind: 'other',
+        status: 'ignored',
+        reason: LENDING_REASON,
+      });
       return;
     }
     if (classified.kind === 'other') {
