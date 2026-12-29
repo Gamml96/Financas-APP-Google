@@ -1,0 +1,462 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import {
+  brokerIdFromName,
+  classicBovespaExerciseFee,
+  formatBrokerFeeInput,
+  lastUsedBrokerId,
+  normalizeBrokerFees,
+  parseBrokerFeeInput,
+  suggestedBtgNectonBroker,
+  validateBrokerFees,
+  type BrokerFeeConfig,
+} from '../src/services/brokerFees';
+import { computeTaxMonths } from '../src/services/taxDarf';
+import type { Investment, InvestmentOperation } from '../src/services/investments';
+import { buildOperationDocData } from '../src/services/operationSave';
+import { isValidCachedOperation } from '../src/services/investmentCache';
+import { buildOperationUpdates, parseOperationDraft } from '../api/v1';
+
+const broker: BrokerFeeConfig = {
+  id: 'btg-necton',
+  name: 'BTG/Necton',
+  equityFee: 10,
+  optionFee: 4,
+  exerciseFee: 6,
+  exerciseFeeMode: 'fixed',
+  dayTradeFee: 3,
+};
+const classicBroker: BrokerFeeConfig = {
+  ...broker,
+  id: 'classica',
+  name: 'Clássica',
+  exerciseFeeMode: 'bovespa_classic',
+};
+
+const asset = (id: string, ticker: string, type: Investment['type'] = 'stock'): Investment => ({
+  id,
+  userId: 'u',
+  name: ticker,
+  ticker,
+  type,
+});
+let seq = 0;
+const op = (
+  investmentId: string,
+  type: InvestmentOperation['type'],
+  date: string,
+  quantity: number,
+  amount: number,
+  extra: Partial<InvestmentOperation> = {}
+): InvestmentOperation => ({
+  id: `op${seq++}`,
+  userId: 'u',
+  investmentId,
+  type,
+  date: new Date(`${date}T12:00:00Z`),
+  quantity,
+  unitPrice: quantity ? amount / quantity : 0,
+  amount,
+  brokerId: broker.id,
+  ...extra,
+});
+const optionOp = (
+  investmentId: string,
+  code: string,
+  side: 'buy' | 'sell',
+  date: string,
+  quantity: number,
+  amount: number,
+  extra: Partial<InvestmentOperation> = {}
+): InvestmentOperation =>
+  op(investmentId, 'derivative', date, quantity, amount, {
+    derivativeKind: 'option',
+    derivativeCode: code,
+    derivativeSide: side,
+    optionType: code[4] <= 'L' ? 'call' : 'put',
+    derivativeUnderlying: code.slice(0, 4),
+    ...extra,
+  });
+
+describe('tabela clássica Bovespa (exercício)', () => {
+  it('faixas e fronteiras exatas', () => {
+    expect(classicBovespaExerciseFee(0)).toBe(0);
+    expect(classicBovespaExerciseFee(100)).toBe(2.7);
+    expect(classicBovespaExerciseFee(135.07)).toBe(2.7);
+    expect(classicBovespaExerciseFee(135.08)).toBe(2.7); // 2% = 2,7016
+    expect(classicBovespaExerciseFee(498.62)).toBe(9.97);
+    expect(classicBovespaExerciseFee(498.63)).toBe(9.97); // 1,5% + 2,49
+    expect(classicBovespaExerciseFee(1000)).toBe(17.49);
+    expect(classicBovespaExerciseFee(1514.69)).toBe(25.21);
+    expect(classicBovespaExerciseFee(1514.7)).toBe(25.21); // 1% + 10,06
+    expect(classicBovespaExerciseFee(2190)).toBe(31.96);
+    expect(classicBovespaExerciseFee(3029.38)).toBe(40.35);
+    expect(classicBovespaExerciseFee(3029.39)).toBe(40.36); // 0,5% + 25,21
+    expect(classicBovespaExerciseFee(10000)).toBe(75.21);
+  });
+});
+
+describe('configuração de corretoras (lógica da tela de Ajustes)', () => {
+  it('sugestão BTG/Necton é só rascunho pré-preenchido de R$ 1,50', () => {
+    const suggestion = suggestedBtgNectonBroker();
+    expect(suggestion).toMatchObject({
+      name: 'BTG/Necton',
+      equityFee: 1.5,
+      optionFee: 1.5,
+      exerciseFee: 1.5,
+      exerciseFeeMode: 'fixed',
+    });
+    expect(suggestedBtgNectonBroker([suggestion.id]).id).not.toBe(suggestion.id);
+  });
+
+  it('normalize descarta inválido/duplicado e validate aponta duplicado', () => {
+    expect(
+      normalizeBrokerFees([
+        broker,
+        { ...broker, name: 'Outra' },
+        { id: 'x', name: 'X' },
+        'lixo',
+        null,
+      ])
+    ).toEqual([broker]);
+    expect(normalizeBrokerFees(undefined)).toEqual([]);
+    expect(validateBrokerFees([broker, { ...broker, id: 'outra' }])).toMatch(/Já existe/);
+    expect(validateBrokerFees([{ ...broker, equityFee: -1 }])).toMatch(/Confira/);
+    expect(validateBrokerFees([broker])).toBeNull();
+  });
+
+  it('slug, parse/format de taxa e última corretora usada', () => {
+    expect(brokerIdFromName('BTG/Necton')).toBe('btg-necton');
+    expect(brokerIdFromName('XP Investimentos', ['xp-investimentos'])).toBe('xp-investimentos-2');
+    expect(parseBrokerFeeInput('1,50')).toBe(1.5);
+    expect(parseBrokerFeeInput('1.50')).toBe(1.5);
+    expect(parseBrokerFeeInput('')).toBeNull();
+    expect(parseBrokerFeeInput('-1')).toBeNull();
+    expect(formatBrokerFeeInput(1.5)).toBe('1,50');
+    const other = { ...broker, id: 'xp', name: 'XP' };
+    expect(
+      lastUsedBrokerId(
+        [
+          { brokerId: 'xp', createdAt: new Date('2026-01-10T12:00:00Z') },
+          { brokerId: 'btg-necton', createdAt: new Date('2026-02-10T12:00:00Z') },
+          { brokerId: 'sumiu', createdAt: new Date('2026-03-10T12:00:00Z') },
+        ],
+        [broker, other]
+      )
+    ).toBe('btg-necton');
+  });
+});
+
+describe('DARF com taxas por corretora', () => {
+  it('compra capitaliza no custo e venda deduz; parcial reconhece proporcional', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'PETR4')],
+      [
+        op('a', 'buy', '2026-01-12', 100, 1000),
+        op('a', 'sell', '2026-02-12', 50, 750),
+        op('a', 'sell', '2026-03-12', 50, 750),
+      ],
+      undefined,
+      [broker]
+    );
+    const feb = months.find((m) => m.month === '2026-02')!;
+    // custo 50 x (1010/100) = 505; resultado 750 - 505 - taxa venda 10
+    expect(feb.sales[0].result).toBe(235);
+    expect(feb.sales[0].fees).toBe(15); // metade da compra (5) + venda (10)
+    expect(feb.brokerFees).toEqual([{ brokerId: 'btg-necton', brokerName: 'BTG/Necton', amount: 15 }]);
+    expect(feb.totalFees).toBe(15);
+    const mar = months.find((m) => m.month === '2026-03')!;
+    expect(mar.sales[0].result).toBe(235);
+    expect(mar.totalFees).toBe(15);
+  });
+
+  it('sem corretora: taxa zero com aviso; corretora fora da configuração idem', () => {
+    const semBroker = computeTaxMonths(
+      [asset('a', 'PETR4')],
+      [
+        op('a', 'buy', '2026-01-12', 100, 1000, { brokerId: null }),
+        op('a', 'sell', '2026-02-12', 100, 1500, { brokerId: null }),
+      ],
+      undefined,
+      [broker]
+    );
+    const feb = semBroker.find((m) => m.month === '2026-02')!;
+    expect(feb.sales[0].result).toBe(500);
+    expect(feb.sales[0].fees).toBe(0);
+    expect(feb.brokerFees).toEqual([{ brokerId: null, brokerName: 'Sem corretora', amount: 0 }]);
+    expect(feb.warnings.join(' ')).toMatch(/2 perna\(s\).*sem corretora.*taxa estimada zero/);
+
+    const desconhecida = computeTaxMonths(
+      [asset('a', 'PETR4')],
+      [
+        op('a', 'buy', '2026-01-12', 100, 1000, { brokerId: 'sumiu' }),
+        op('a', 'sell', '2026-02-12', 100, 1500, { brokerId: 'sumiu' }),
+      ],
+      undefined,
+      [broker]
+    );
+    const feb2 = desconhecida.find((m) => m.month === '2026-02')!;
+    expect(feb2.sales[0].fees).toBe(0);
+    expect(feb2.warnings.join(' ')).toMatch(/"sumiu" fora da configuração/);
+  });
+
+  it('day trade deduz as duas pernas na caixa day; resto swing rateia a taxa', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'PETR4')],
+      [
+        op('a', 'buy', '2026-01-12', 100, 1000),
+        op('a', 'buy', '2026-02-12', 100, 1200),
+        op('a', 'sell', '2026-02-12', 150, 2100),
+      ],
+      undefined,
+      [broker]
+    );
+    const feb = months.find((m) => m.month === '2026-02')!;
+    const day = feb.sales.find((s) => s.category === 'day_trade')!;
+    // day 100: 1400 - 1200 - (3 da compra + 3x100/150 da venda)
+    expect(day.result).toBe(195);
+    expect(day.fees).toBe(5);
+    const swing = feb.sales.find((s) => s.category === 'stock_swing')!;
+    // swing 50: 700 - 505 - 10x50/150
+    expect(swing.result).toBeCloseTo(191.67, 2);
+    expect(swing.fees).toBeCloseTo(8.33, 2);
+    expect(feb.totalFees).toBeCloseTo(13.33, 2);
+    expect(feb.categories.find((c) => c.category === 'day_trade')!.result).toBe(195);
+  });
+
+  it('FII usa a mesma taxa fixa de ação/ETF/FII', () => {
+    const months = computeTaxMonths(
+      [asset('f', 'MXRF11', 'fii')],
+      [op('f', 'buy', '2026-01-12', 100, 1000), op('f', 'sell', '2026-02-12', 100, 1100)],
+      undefined,
+      [broker]
+    );
+    const feb = months.find((m) => m.month === '2026-02')!;
+    expect(feb.sales[0].result).toBe(80); // 1100 - 1010 - 10
+    expect(feb.totalFees).toBe(20);
+  });
+
+  it('opção: duas pernas deduzem no mês do encerramento, não no da abertura', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'BBAS3')],
+      [
+        optionOp('a', 'BBASK219', 'sell', '2025-10-20', 100, 1000),
+        optionOp('a', 'BBASK219', 'buy', '2025-11-10', 100, 400),
+      ],
+      '2025-12-15',
+      [broker]
+    );
+    const oct = months.find((m) => m.month === '2025-10')!;
+    expect(oct.totalFees).toBe(0);
+    const nov = months.find((m) => m.month === '2025-11')!;
+    expect(nov.sales[0].result).toBe(592); // 1000 - 400 - 4 - 4
+    expect(nov.sales[0].fees).toBe(8);
+    expect(nov.brokerFees).toEqual([{ brokerId: 'btg-necton', brokerName: 'BTG/Necton', amount: 8 }]);
+  });
+
+  it('pó deduz só a perna de abertura no mês do vencimento', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'BBAS3')],
+      [optionOp('a', 'BBASK219', 'sell', '2025-10-20', 100, 1000)],
+      '2025-12-15',
+      [broker]
+    );
+    const nov = months.find((m) => m.month === '2025-11')!;
+    expect(nov.sales[0].result).toBe(996);
+    expect(nov.totalFees).toBe(4);
+  });
+
+  it('day trade de opção deduz as duas pernas na caixa day', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'BBAS3')],
+      [
+        optionOp('a', 'BBASK219', 'buy', '2025-11-10', 100, 50),
+        optionOp('a', 'BBASK219', 'sell', '2025-11-10', 100, 250),
+      ],
+      '2025-12-15',
+      [broker]
+    );
+    const nov = months.find((m) => m.month === '2025-11')!;
+    expect(nov.categories.find((c) => c.category === 'day_trade')!.result).toBe(194);
+    expect(nov.totalFees).toBe(6);
+  });
+
+  it('exercício (venda) deduz abertura + taxa de exercício no mês do exercício', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'BBAS3')],
+      [
+        op('a', 'buy', '2025-01-13', 1000, 20000),
+        optionOp('a', 'BBASK219', 'sell', '2025-10-20', 100, 300),
+        op('a', 'sell', '2025-11-25', 100, 2190),
+      ],
+      '2025-12-15',
+      [broker]
+    );
+    const nov = months.find((m) => m.month === '2025-11')!;
+    const sale = nov.sales.find((s) => s.category === 'exercise')!;
+    // venda 2190 + prêmio 300 - custo 100x20,01 - exercício 6 - abertura 4
+    expect(sale.result).toBe(479);
+    expect(sale.fees).toBe(11); // + 1 da taxa de compra capitalizada
+    expect(nov.totalFees).toBe(11);
+  });
+
+  it('exercício pela tabela clássica usa o volume financeiro exercido', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'BBAS3')],
+      [
+        op('a', 'buy', '2025-01-13', 1000, 20000, { brokerId: classicBroker.id }),
+        optionOp('a', 'BBASK219', 'sell', '2025-10-20', 100, 300, { brokerId: classicBroker.id }),
+        op('a', 'sell', '2025-11-25', 100, 2190, { brokerId: classicBroker.id }),
+      ],
+      '2025-12-15',
+      [classicBroker]
+    );
+    const nov = months.find((m) => m.month === '2025-11')!;
+    const sale = nov.sales.find((s) => s.category === 'exercise')!;
+    // exercício clássico sobre 2190: 1% + 10,06 = 31,96; abertura 4
+    expect(sale.result).toBeCloseTo(453.04, 2);
+    expect(nov.totalFees).toBeCloseTo(36.96, 2);
+  });
+
+  it('compra por exercício capitaliza taxas, exibe no mês do exercício e não duplica na venda', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'RADL3')],
+      [
+        optionOp('a', 'RADLQ202', 'sell', '2025-04-15', 400, 552),
+        op('a', 'buy', '2025-05-20', 400, 8064),
+        op('a', 'sell', '2025-08-11', 400, 22000),
+      ],
+      '2025-09-15',
+      [broker]
+    );
+    const may = months.find((m) => m.month === '2025-05')!;
+    expect(may.sales).toHaveLength(0);
+    expect(may.totalFees).toBe(10); // exercício 6 + abertura 4
+    const aug = months.find((m) => m.month === '2025-08')!;
+    // custo 8064 - prêmio 552 + taxas 10 = 7522; resultado 22000 - 7522 - venda 10
+    expect(aug.sales[0].result).toBe(14468);
+    expect(aug.sales[0].fees).toBe(20);
+    expect(aug.totalFees).toBe(10); // exercício já exibido em maio
+  });
+  it('zeragem parcial rateia a taxa de abertura entre os fechamentos', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'BBAS3')],
+      [
+        optionOp('a', 'BBASK219', 'sell', '2025-10-20', 100, 1000),
+        optionOp('a', 'BBASK219', 'buy', '2025-11-10', 40, 200),
+        optionOp('a', 'BBASK219', 'buy', '2025-11-12', 60, 300),
+      ],
+      '2025-12-15',
+      [broker]
+    );
+    const nov = months.find((m) => m.month === '2025-11')!;
+    expect(nov.sales[0].result).toBeCloseTo(194.4, 2); // 200 - 1,60 - 4
+    expect(nov.sales[1].result).toBeCloseTo(293.6, 2); // 300 - 2,40 - 4
+    expect(nov.totalFees).toBe(12);
+  });
+
+  it('split preserva a taxa capitalizada e o resumo separa corretoras', () => {
+    const other: BrokerFeeConfig = { ...broker, id: 'xp', name: 'XP', equityFee: 20 };
+    const months = computeTaxMonths(
+      [asset('a', 'PETR4')],
+      [
+        op('a', 'buy', '2026-01-12', 100, 1000),
+        op('a', 'corporate', '2026-02-12', 100, 0, { corporateKind: 'split', brokerId: null }),
+        op('a', 'sell', '2026-03-12', 100, 750, { brokerId: 'xp' }),
+      ],
+      undefined,
+      [broker, other]
+    );
+    const mar = months.find((m) => m.month === '2026-03')!;
+    expect(mar.sales[0].result).toBe(225); // 750 - 505 - 20
+    expect(mar.brokerFees).toEqual([
+      { brokerId: 'xp', brokerName: 'XP', amount: 20 },
+      { brokerId: 'btg-necton', brokerName: 'BTG/Necton', amount: 5 },
+    ]);
+  });
+
+  it('day trade em corretoras diferentes avisa (tratado como day trade)', () => {
+    const other: BrokerFeeConfig = { ...broker, id: 'xp', name: 'XP' };
+    const months = computeTaxMonths(
+      [asset('a', 'PETR4')],
+      [
+        op('a', 'buy', '2026-02-12', 100, 1000),
+        op('a', 'sell', '2026-02-12', 100, 1200, { brokerId: 'xp' }),
+      ],
+      undefined,
+      [broker, other]
+    );
+    const feb = months.find((m) => m.month === '2026-02')!;
+    expect(feb.warnings.join(' ')).toMatch(/corretoras diferentes.*day trade/);
+    expect(feb.totalFees).toBe(6);
+  });
+
+});
+
+describe('persistência e API do brokerId', () => {
+  it('buildOperationDocData grava/limpa/preserva corretora', () => {
+    expect(
+      buildOperationDocData({
+        type: 'buy', quantity: 1, unitPrice: 10, amount: 10, quotaDate: null,
+        brokerId: 'btg-necton', editing: false,
+      }).brokerId
+    ).toBe('btg-necton');
+    expect(
+      buildOperationDocData({
+        type: 'income', quantity: 0, unitPrice: 0, amount: 10, quotaDate: null,
+        brokerId: 'btg-necton', editing: true,
+      }).brokerId
+    ).toBeNull();
+    expect(
+      buildOperationDocData({
+        type: 'buy', quantity: 1, unitPrice: 10, amount: 10, quotaDate: null, editing: true,
+      })
+    ).not.toHaveProperty('brokerId');
+  });
+
+  it('cache local valida brokerId só em compra/venda/opção', () => {
+    const base = {
+      id: 'op1', userId: 'u', investmentId: 'a', quantity: 1, unitPrice: 10, amount: 10,
+      date: new Date('2026-01-12T12:00:00Z'),
+    };
+    expect(isValidCachedOperation({ ...base, type: 'buy', brokerId: 'btg-necton' }, 'u')).toBe(true);
+    expect(isValidCachedOperation({ ...base, type: 'income', brokerId: 'btg-necton' }, 'u')).toBe(false);
+    expect(isValidCachedOperation({ ...base, type: 'buy', brokerId: 'id com espaço' }, 'u')).toBe(false);
+  });
+
+  it('rules validam brokerId e a lista de corretoras', () => {
+    const rules = readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8');
+    expect(rules).toContain("data.type in ['buy', 'sell', 'derivative']");
+    expect(rules).toContain('function isValidBrokerFee(broker)');
+    expect(rules).toContain("broker.exerciseFeeMode in ['fixed', 'bovespa_classic']");
+    expect(rules).toContain('isValidUserSettings(request.resource.data)');
+  });
+
+  it('API: brokerId cria/preserva/limpa e rejeita tipo sem taxa ou id inválido', async () => {
+    const stock = asset('a', 'PETR4') as never;
+    const created = await parseOperationDraft(stock, null, {
+      type: 'buy', date: '2026-01-12', quantity: 100, unitPrice: 10, brokerId: 'btg-necton',
+    });
+    expect(created.brokerId).toBe('btg-necton');
+    expect(buildOperationUpdates(created).brokerId).toBe('btg-necton');
+
+    const editing = {
+      id: 'op1', userId: 'u', investmentId: 'a', type: 'buy',
+      date: new Date('2026-01-12T12:00:00Z'), quantity: 100, unitPrice: 10, amount: 1000,
+      brokerId: 'btg-necton',
+    } as never;
+    const preserved = await parseOperationDraft(stock, editing, { quantity: 100 });
+    expect(preserved.brokerId).toBe('btg-necton');
+    const cleared = await parseOperationDraft(stock, editing, { brokerId: null });
+    expect(cleared.brokerId).toBeNull();
+
+    await expect(
+      parseOperationDraft(stock, null, { type: 'income', amount: 10, brokerId: 'btg-necton' })
+    ).rejects.toThrow(/brokerId/);
+    await expect(
+      parseOperationDraft(stock, null, {
+        type: 'buy', quantity: 1, unitPrice: 10, brokerId: 'id com espaço',
+      })
+    ).rejects.toThrow(/brokerId/);
+  });
+});

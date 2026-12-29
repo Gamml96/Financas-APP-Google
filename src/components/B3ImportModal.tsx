@@ -26,17 +26,23 @@ import {
 } from '../services/b3Import';
 import { CORPORATE_KIND_LABEL, INCOME_KIND_LABEL, formatQuantity, type Investment, type InvestmentOperation } from '../services/investments';
 import { parseSpreadsheet } from '../services/spreadsheet';
+import type { BrokerFeeConfig } from '../services/brokerFees';
 
 interface B3ImportModalProps {
   assets: Investment[];
   operations: InvestmentOperation[];
   formatCurrency: (value: number) => string;
   onClose: () => void;
+  /** Corretoras configuradas em Ajustes (taxa estimada no DARF). */
+  brokers?: BrokerFeeConfig[];
+  /** Última corretora usada: sugestão inicial, confirmada por arquivo. */
+  defaultBrokerId?: string | null;
   /** Grava as propostas aprovadas (cria ativo quando necessário). */
   onApprove: (
     proposals: B3Proposal[],
     onProgress?: (written: number, total: number) => void,
-    initialPositions?: Record<string, B3InitialPosition>
+    initialPositions?: Record<string, B3InitialPosition>,
+    brokerId?: string | null
   ) => Promise<void>;
 }
 
@@ -150,6 +156,8 @@ export function B3ImportModal({
   operations,
   formatCurrency,
   onClose,
+  brokers = [],
+  defaultBrokerId = null,
   onApprove,
 }: B3ImportModalProps) {
   const [proposals, setProposals] = useState<B3Proposal[] | null>(null);
@@ -162,6 +170,8 @@ export function B3ImportModal({
   const [savingProgress, setSavingProgress] = useState<string | null>(null);
   const [filters, setFilters] = useState<B3ProposalFilters>(B3_ALL_FILTERS);
   const [reconstruction, setReconstruction] = useState(false);
+  // Corretora deste arquivo: perguntada a cada arquivo carregado.
+  const [brokerId, setBrokerId] = useState(defaultBrokerId ?? '');
   const [initialPositions, setInitialPositions] = useState<Record<string, B3InitialPosition>>({});
 
   const filtered = useMemo(
@@ -194,6 +204,8 @@ export function B3ImportModal({
         return;
       }
       setFileName(file.name);
+      // Novo arquivo, nova pergunta: volta à sugestão (última usada).
+      setBrokerId(defaultBrokerId ?? '');
       setFilters(B3_ALL_FILTERS);
       setProposals(built);
       // Novos vêm pré-selecionados; revisão manual, não.
@@ -226,7 +238,8 @@ export function B3ImportModal({
       await onApprove(
         items,
         (written, total) => setSavingProgress(`Gravando ${written} de ${total}…`),
-        reconstruction ? initialPositions : undefined
+        reconstruction ? initialPositions : undefined,
+        brokerId || null
       );
       setDoneCount((count) => count + items.length);
       const approvedRows = new Set(items.map((p) => p.rowIndex));
@@ -259,6 +272,9 @@ export function B3ImportModal({
   const reconstructionSim = reconstruction
     ? simulateB3Reconstruction(selectedProposals, initialPositions)
     : null;
+  const institutions = [
+    ...new Set((proposals || []).map((proposal) => proposal.institution).filter(Boolean)),
+  ] as string[];
 
   return (
     <div className="modal-root fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -340,6 +356,39 @@ export function B3ImportModal({
 
           {proposals && (
             <>
+              <div className="rounded-xl border border-indigo-100 dark:border-indigo-900/50 bg-indigo-50/50 dark:bg-indigo-900/10 p-3 space-y-1.5">
+                <label
+                  htmlFor="b3-broker"
+                  className="block text-xs font-bold text-slate-800 dark:text-slate-100"
+                >
+                  Corretora deste arquivo
+                </label>
+                <select
+                  id="b3-broker"
+                  value={brokerId}
+                  onChange={(e) => setBrokerId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-800 dark:text-slate-100 focus:outline-none focus:border-indigo-400"
+                >
+                  <option value="">Sem corretora (taxa estimada zero no DARF)</option>
+                  {brokers.map((broker) => (
+                    <option key={broker.id} value={broker.id}>
+                      {broker.name}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Vale para as compras/vendas/opções aprovadas deste arquivo e define a taxa
+                  estimada no IR/DARF.
+                  {institutions.length > 0
+                    ? ` Instituição no extrato: ${institutions.join(', ')}.`
+                    : ''}
+                  {brokers.length === 0
+                    ? ' Nenhuma corretora cadastrada: cadastre as taxas em Ajustes → Corretoras e taxas.'
+                    : defaultBrokerId && brokerId === defaultBrokerId
+                      ? ' Sugestão: última corretora usada — confira antes de aprovar.'
+                      : ''}
+                </p>
+              </div>
               <div className="flex items-center gap-2 text-xs">
                 <button type="button" aria-pressed={!reconstruction} onClick={() => setReconstruction(false)}
                   className={cn('px-2.5 py-1.5 rounded-full font-semibold border', !reconstruction ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300')}>

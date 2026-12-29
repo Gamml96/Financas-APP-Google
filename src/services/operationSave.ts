@@ -30,6 +30,8 @@ export interface OperationDocInput {
   derivativeUnderlying?: string | null;
   /** Liquidação da ação: flag manual da série exercida */
   derivativeExerciseCode?: string | null;
+  /** Corretora (id de Ajustes); null limpa. Só compra/venda/opção. */
+  brokerId?: string | null;
   /** Origem do lançamento; padrão 'manual' ao criar, preservada ao editar */
   source?: OperationSource;
   /** true ao editar: campos anuláveis são gravados como null para limpar */
@@ -71,6 +73,13 @@ export function buildOperationDocData(input: OperationDocInput): Record<string, 
     if (input.derivativeExerciseCode !== undefined) {
       data.derivativeExerciseCode = input.derivativeExerciseCode;
     }
+    // Corretora: undefined preserva; null limpa; tipo sem taxa
+    // (provento/ajuste/corporativo) sempre limpa.
+    if (input.type === 'buy' || input.type === 'sell' || input.type === 'derivative') {
+      if (input.brokerId !== undefined) data.brokerId = input.brokerId;
+    } else {
+      data.brokerId = null;
+    }
   } else {
     if (input.quotaDate) data.quotaDate = input.quotaDate;
     if (input.contractedRate != null) data.contractedRate = input.contractedRate;
@@ -87,6 +96,12 @@ export function buildOperationDocData(input: OperationDocInput): Record<string, 
     }
     if (input.derivativeExerciseCode) {
       data.derivativeExerciseCode = input.derivativeExerciseCode;
+    }
+    if (
+      input.brokerId &&
+      (input.type === 'buy' || input.type === 'sell' || input.type === 'derivative')
+    ) {
+      data.brokerId = input.brokerId;
     }
   }
   return data;

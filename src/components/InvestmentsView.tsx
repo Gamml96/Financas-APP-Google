@@ -31,6 +31,7 @@ import {
   collection,
   addDoc,
   doc,
+  setDoc,
   updateDoc,
   writeBatch,
   onSnapshot,
@@ -144,6 +145,11 @@ import {
   type B3Proposal,
 } from '../services/b3Import';
 import IrDarfCard from './IrDarfCard';
+import {
+  lastUsedBrokerId,
+  normalizeBrokerFees,
+  type BrokerFeeConfig,
+} from '../services/brokerFees';
 import PerformanceCard, {
   AssetSparkline,
   periodLabel,
@@ -426,6 +432,40 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
 
   const [showAssetModal, setShowAssetModal] = useState(false);
   const [showB3Import, setShowB3Import] = useState(false);
+  // Corretoras/taxas (Ajustes) + última usada, de userSettings.
+  const [brokers, setBrokers] = useState<BrokerFeeConfig[]>([]);
+  const [storedLastBrokerId, setStoredLastBrokerId] = useState<string | null>(null);
+  useEffect(() => {
+    return onSnapshot(
+      doc(db, 'userSettings', userId),
+      (snap) => {
+        const data = snap.exists()
+          ? (snap.data() as { brokerFees?: unknown; lastBrokerId?: unknown })
+          : undefined;
+        setBrokers(normalizeBrokerFees(data?.brokerFees));
+        setStoredLastBrokerId(
+          typeof data?.lastBrokerId === 'string' ? data.lastBrokerId : null
+        );
+      },
+      () => {
+        setBrokers([]);
+        setStoredLastBrokerId(null);
+      }
+    );
+  }, [userId]);
+  const defaultBrokerId =
+    storedLastBrokerId && brokers.some((broker) => broker.id === storedLastBrokerId)
+      ? storedLastBrokerId
+      : lastUsedBrokerId(operations, brokers);
+  const rememberBroker = async (brokerId: string | null | undefined) => {
+    if (!brokerId) return;
+    setStoredLastBrokerId(brokerId);
+    try {
+      await setDoc(doc(db, 'userSettings', userId), { lastBrokerId: brokerId }, { merge: true });
+    } catch {
+      // Última corretora é conveniência: falhar aqui não desfaz a operação.
+    }
+  };
   const [editingAsset, setEditingAsset] = useState<Investment | null>(null);
   const [detailAssetId, setDetailAssetId] = useState<string | null>(null);
   const [operationModal, setOperationModal] = useState<{
@@ -1650,6 +1690,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           payload.derivativeExerciseCode !== undefined
             ? payload.derivativeExerciseCode
             : editingOperation?.derivativeExerciseCode ?? null,
+        brokerId: payload.brokerId,
         editing: Boolean(editingOperation),
       });
       if (editingOperation) {
@@ -1669,6 +1710,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         });
       }
 
+      await rememberBroker(payload.brokerId);
       const info = INVESTMENT_TYPE_INFO[asset.type];
       if (editingOperation) {
         setFeedback({
@@ -1735,7 +1777,8 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   const handleApproveB3Proposals = async (
     proposals: B3Proposal[],
     onProgress?: (written: number, total: number) => void,
-    initialPositions?: Record<string, B3InitialPosition>
+    initialPositions?: Record<string, B3InitialPosition>,
+    brokerId?: string | null
   ) => {
     if (!confirmIfNotSynced('Importar o extrato da B3')) {
       throw new Error(
@@ -1785,6 +1828,20 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         createdAt: Timestamp.now(),
         updatedAt: serverTimestamp(),
       };
+      // Corretora do arquivo: só operação com taxa (ação/ETF/FII/opção).
+      const proposalAssetType =
+        proposal.newAsset?.type ||
+        assets.find((asset) => asset.id === assetId)?.type;
+      if (
+        brokerId &&
+        (proposal.kind === 'derivative' ||
+          ((proposal.kind === 'buy' || proposal.kind === 'sell') &&
+            (proposalAssetType === 'stock' ||
+              proposalAssetType === 'fii' ||
+              proposalAssetType === 'etf')))
+      ) {
+        opData.brokerId = brokerId;
+      }
       if (proposal.kind === 'income') opData.incomeKind = proposal.incomeKind ?? 'other';
       if (proposal.kind === 'derivative') {
         opData.derivativeKind = 'option';
@@ -1859,6 +1916,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           : 'Não foi possível gravar as propostas aprovadas. Tente novamente.'
       );
     }
+    await rememberBroker(brokerId);
     setFeedback({
       type: 'success',
       message: `Importação B3: ${proposals.length} ${
@@ -2227,7 +2285,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           />
 
           {/* IR / DARF mensal */}
-          <IrDarfCard userId={userId} assets={assets} operations={operations} formatCurrency={formatCurrency} isDataSynced={bothCollectionsSynced} />
+          <IrDarfCard userId={userId} assets={assets} operations={operations} brokers={brokers} formatCurrency={formatCurrency} isDataSynced={bothCollectionsSynced} />
 
           {/* Distribuição por classe */}
           {summary.byType.length > 0 && (
@@ -2424,6 +2482,8 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           <B3ImportModal
             assets={assets}
             operations={operations}
+            brokers={brokers}
+            defaultBrokerId={defaultBrokerId}
             formatCurrency={formatCurrency}
             onClose={() => setShowB3Import(false)}
             onApprove={handleApproveB3Proposals}
@@ -2451,6 +2511,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
               setOperationModal({ asset: detailAsset, type: operation.type, operation })
             }
             onDeleteOperation={handleDeleteOperation}
+            brokers={brokers}
             onUpdateManualValue={(value) => handleUpdateManualValue(detailAsset, value)}
           />
         )}
@@ -2482,6 +2543,8 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
                     )
                 : undefined
             }
+            brokers={brokers}
+            defaultBrokerId={defaultBrokerId}
             onClose={() => setOperationModal(null)}
             onSubmit={(payload) =>
               handleSaveOperation(operationModal.asset, operationModal.operation || null, payload)
@@ -2848,9 +2911,11 @@ function InvestmentDetailModal({
   onNewOperation,
   onEditOperation,
   onDeleteOperation,
+  brokers = [],
   onUpdateManualValue,
 }: {
   asset: Investment;
+  brokers?: BrokerFeeConfig[];
   metrics: AssetMetrics;
   quote?: Quote;
   fundQuote?: FundQuote;
@@ -3557,6 +3622,15 @@ function InvestmentDetailModal({
                               className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-slate-200 text-slate-400 dark:border-slate-700 dark:text-slate-500"
                             >
                               B3
+                            </span>
+                          )}
+                          {operation.brokerId && (
+                            <span
+                              title="Corretora da operação (taxa estimada no DARF)"
+                              className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-indigo-200 text-indigo-500 dark:border-indigo-800 dark:text-indigo-300"
+                            >
+                              {brokers.find((broker) => broker.id === operation.brokerId)?.name ||
+                                operation.brokerId}
                             </span>
                           )}
                           <span className="text-xs text-slate-500 dark:text-slate-400">

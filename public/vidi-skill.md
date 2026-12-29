@@ -248,6 +248,17 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   `"manual"` (lançada à mão/pela API; padrão ao criar). Aceita `source`
   no POST/PATCH para marcar a origem; operação antiga sem o campo é
   inferida (reconstrução/importação B3 = `"b3"`, resto = `"manual"`).
+  A operação também devolve `brokerId`: id da corretora configurada em
+  **Ajustes → Corretoras e taxas** (ou `null` = sem corretora). Aceita
+  `brokerId` no POST/PATCH só em compra/venda/opção (`buy`/`sell`/
+  `derivative`); ausente preserva o gravado editando, `null` limpa, e id
+  fora da configuração retorna `400` listando as configuradas — nunca
+  chute um id: se o usuário não nomear a corretora, envie `null` ou
+  pergunte. As taxas configuradas (ação/ETF/FII, opção, exercício fixo
+  ou tabela clássica Bovespa, day trade; sem vigência) estimam a
+  corretagem no IR/DARF do app: compra capitaliza no custo, venda/opção/
+  exercício/day trade deduzem no mês certo; sem corretora a taxa
+  estimada é zero, com aviso no DARF.
 - **Ajuste de posição** (`type: "adjust"`, com `adjustMode`):
   - `reconcile` ("Corrigir quantidade"): corrige só a quantidade para bater com
     o extrato, mantém o preço médio. Para divergência pequena com histórico certo.
@@ -307,7 +318,9 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   caixa comum (15%, sem isenção de R$ 20 mil) no mês do
   encerramento/vencimento; day trade de opção na caixa day trade;
   venda por exercício tributa 15% no mês do exercício, fora da isenção
-  de R$ 20 mil. A posição devolve `position.derivatives` com as séries
+  de R$ 20 mil. Com `brokerId` nas pernas, a taxa da opção deduz no mês
+  do encerramento/vencimento e a do exercício no mês do exercício.
+  A posição devolve `position.derivatives` com as séries
   (código, call/put, vencimento, prêmio lançado/comprado, status —
   inclusive `provisional_expiry` —, exercícios e avisos) e
   `totalRealized` do papel. Série sem ativo-base cadastrado pode viver
