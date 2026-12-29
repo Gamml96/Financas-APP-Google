@@ -78,11 +78,23 @@ describe('computeTaxMonths', () => {
     const feb = months.find((m) => m.month === '2026-02')!;
     expect(jan.status).toBe('below_minimum');
     expect(jan.darfAmount).toBe(0);
-    expect(feb.darfAmount).toBeCloseTo(25.89, 2);
+    expect(feb.darfAmount).toBeCloseTo(26, 2); // IRRF dispensado (≤R$1/mês)
+  });
+
+  it('day trade de FII casa pelo custo do dia, caixa FII', () => {
+    const months = computeTaxMonths([asset('f', 'MXRF11', 'fii')], [
+      op('f', 'buy', '2026-01-05', 100, 1000),
+      op('f', 'buy', '2026-02-10', 100, 2000),
+      op('f', 'sell', '2026-02-10', 100, 3000),
+    ]);
+    const feb = months.find((m) => m.month === '2026-02')!;
+    expect(feb.sales[0].result).toBe(1000);
+    expect(feb.taxDue).toBeCloseTo(190, 2); // 20% - IRRF day 1%
   });
 
   it('vencimento último dia útil do mês seguinte', () => {
     expect(darfDueDate('2026-06')).toBe('2026-07-31');
     expect(darfDueDate('2026-01')).toBe('2026-02-27'); // 28/02/2026 sábado
+    expect(darfDueDate('2026-11')).toBe('2026-12-30'); // 31/12 sem expediente
   });
 });

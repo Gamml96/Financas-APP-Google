@@ -33,6 +33,7 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
   const [year, setYear] = useState<string>('');
   const [openMonth, setOpenMonth] = useState<string | null>(null);
   const [paid, setPaid] = useState<Record<string, boolean>>({});
+  const [paidError, setPaidError] = useState<string | null>(null);
   const activeYear = year || years[0] || '';
 
   useEffect(() => {
@@ -40,7 +41,7 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
     return onSnapshot(ref, (snap) => {
       const data = snap.exists() ? (snap.data() as { taxDarfPaid?: Record<string, boolean> }) : undefined;
       setPaid(data?.taxDarfPaid || {});
-    }, () => setPaid({}));
+    }, () => setPaidError('Não consegui carregar os DARFs pagos — confira antes de pagar.'));
   }, [userId]);
 
   const togglePaid = async (month: string) => {
@@ -50,6 +51,7 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
       await setDoc(doc(db, 'userSettings', userId), { taxDarfPaid: next }, { merge: true });
     } catch {
       setPaid(paid);
+      setPaidError('Não consegui salvar a marcação de pago.');
     }
   };
 
@@ -90,6 +92,7 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
         Atraso: multa/Selic pelo Sicalc da Receita.
       </p>
       <div className="divide-y divide-slate-100 dark:divide-slate-800">
+        {paidError && <p className="text-xs text-rose-600 dark:text-rose-400 mb-2">{paidError}</p>}
         {yearMonths.map((m) => {
           const open = openMonth === m.month;
           const lossTotal = m.categories.reduce((s, c) => s + c.lossCarryOut, 0);
@@ -97,6 +100,7 @@ export default function IrDarfCard({ userId, assets, operations, formatCurrency 
             <div key={m.month} className="py-2">
               <button
                 type="button"
+                aria-expanded={open}
                 onClick={() => setOpenMonth(open ? null : m.month)}
                 className="w-full flex items-center justify-between gap-3 text-left"
               >

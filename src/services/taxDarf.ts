@@ -6,8 +6,7 @@
  * Prejuízo acumulado compensa só dentro da mesma categoria. DARF < R$ 10
  * acumula para o mês seguinte. Cripto/exterior/renda fixa/fundos fora.
  *
- * Limitação: operações não guardam taxas/corretagem nem IRRF dedo-duro;
- * o resultado é sem taxas e sem IRRF — conferir com a nota de corretagem.
+ * Limitação: sem taxas; IRRF dedo-duro estimado — conferir com a nota.
  */
 import {
   adjustModeOf,
@@ -44,6 +43,8 @@ export interface TaxSale {
   proceeds: number;
   cost: number;
   result: number;
+  dayTrade?: boolean;
+  warning?: string;
 }
 
 export interface TaxMonthCategory {
@@ -69,7 +70,7 @@ export interface TaxMonth {
   dueDate: string; // último dia útil (seg-sex) do mês seguinte, YYYY-MM-DD
 }
 
-const FIXED_INCOME_ETF = new Set(['LFTB11', 'LFTS11', 'IMAB11']);
+const FIXED_INCOME_ETF = new Set(['LFTB11','LFTS11','IMAB11','B5P211','IB5M11','IDKA11','IRFM11','DEBB11','FIXA11','BLFT11','NTNS11','LFTB11']);
 function assetClass(asset: Investment): 'stock' | 'fii' | 'etf_bdr' | null {
   // ETF de renda fixa: IR retido na fonte, fora do DARF 6015.
   if (FIXED_INCOME_ETF.has((asset.ticker || '').toUpperCase())) return null;
@@ -77,7 +78,8 @@ function assetClass(asset: Investment): 'stock' | 'fii' | 'etf_bdr' | null {
   if (asset.type === 'etf') return 'etf_bdr';
   if (asset.type === 'stock') {
     const ticker = (asset.ticker || '').toUpperCase();
-    if (/(34|35|36|39)$/.test(ticker)) return 'etf_bdr'; // BDR
+    if (/(32|33|34|35|36|39)$/.test(ticker)) return 'etf_bdr'; // BDR
+    if (/(11|12|13)$/.test(ticker)) return 'etf_bdr'; // unit/direito: sem isenção
     return 'stock';
   }
   return null;
@@ -94,7 +96,9 @@ const NATIONAL_HOLIDAYS = new Set([
 export function darfDueDate(month: string): string {
   const [y, m] = month.split('-').map(Number);
   const last = new Date(Date.UTC(y, m + 1, 0)); // último dia do mês seguinte
-  while (last.getUTCDay() === 0 || last.getUTCDay() === 6 ||
+  const fixedHoliday = (d: Date) => ['01-01','04-21','05-01','09-07','10-12','11-02','11-15','11-20','12-25','12-31']
+    .includes(d.toISOString().slice(5, 10));
+  while (last.getUTCDay() === 0 || last.getUTCDay() === 6 || fixedHoliday(last) ||
     NATIONAL_HOLIDAYS.has(last.toISOString().slice(0, 10))) {
     last.setUTCDate(last.getUTCDate() - 1);
   }
@@ -166,20 +170,20 @@ export function computeTaxMonths(
       }
       const month = date.slice(0, 7);
       const dayQty = Math.min(buyQty, sellQty);
-      if (dayQty > 1e-9 && cls !== 'fii') {
+      if (dayQty > 1e-9) {
         const proceeds = sellQty > 0 ? (sellAmt * dayQty) / sellQty : 0;
         const cost = buyQty > 0 ? (buyAmt * dayQty) / buyQty : 0;
-        sales.push({ date, month, ticker, category: 'day_trade', quantity: dayQty, proceeds: round2(proceeds), cost: round2(cost), result: round2(proceeds - cost) });
+        sales.push({ date, month, ticker, category: cls === 'fii' ? 'fii' : 'day_trade', dayTrade: true, quantity: dayQty, proceeds: round2(proceeds), cost: round2(cost), result: round2(proceeds - cost) });
       }
-      const swingSellQty = cls === 'fii' ? sellQty : sellQty - dayQty;
-      const swingBuyQty = cls === 'fii' ? buyQty : buyQty - dayQty;
+      const swingSellQty = sellQty - dayQty;
+      const swingBuyQty = buyQty - dayQty;
       const swingBuyAmt = buyQty > 0 ? (buyAmt * swingBuyQty) / buyQty : 0;
       const swingSellAmt = sellQty > 0 ? (sellAmt * swingSellQty) / sellQty : 0;
       if (swingSellQty > 1e-9) {
         const category: TaxCategory = cls === 'fii' ? 'fii' : cls === 'etf_bdr' ? 'etf_bdr_swing' : 'stock_swing';
-        const pm = /(12|13)$/.test(ticker) ? 0 : avg(); // direito de subscrição: custo zero
+        const pm = avg();
         const cost = swingSellQty * pm;
-        sales.push({ date, month, ticker, category, quantity: swingSellQty, proceeds: round2(swingSellAmt), cost: round2(cost), result: round2(swingSellAmt - cost) });
+        sales.push({ date, month, ticker, category, warning: swingSellQty > quantity + 1e-9 ? 'venda maior que a posição registrada (custo pode estar incompleto)' : undefined, quantity: swingSellQty, proceeds: round2(swingSellAmt), cost: round2(cost), result: round2(swingSellAmt - cost) });
         quantity = Math.max(0, quantity - swingSellQty);
         totalCost = quantity * pm;
         if (quantity <= 1e-9) { quantity = 0; totalCost = 0; }
@@ -218,13 +222,26 @@ export function computeTaxMonths(
       .reduce((sum, s) => sum + s.proceeds, 0);
     const categories: TaxMonthCategory[] = [];
     let taxDue = 0;
-    // IRRF dedo-duro estimado (sem nota): comum/FII 0,005% da venda,
-    // day trade 1% do resultado positivo do mês. Saldo por caixa.
+    // IRRF dedo-duro estimado (sem nota): comum/FII 0,005% da venda com
+    // dispensa se soma do mês ≤ R$ 1; day 1% do resultado líquido do dia.
+    const irrfMonth: Record<string, number> = { common: 0, fii: 0 };
+    const dayNet = new Map<string, number>();
     for (const sale of monthSales) {
-      const pool = poolOf(sale.category);
-      irrfPool[pool] = round2(irrfPool[pool] + (sale.category === 'day_trade'
-        ? Math.max(0, sale.result) * 0.01
-        : sale.proceeds * 0.00005));
+      if (sale.dayTrade) {
+        dayNet.set(sale.date, (dayNet.get(sale.date) || 0) + sale.result);
+      } else {
+        const pool = poolOf(sale.category);
+        irrfMonth[pool] = (irrfMonth[pool] || 0) + sale.proceeds * 0.00005;
+      }
+    }
+    for (const pool of ['common', 'fii'] as const) {
+      if (irrfMonth[pool] > 1) irrfPool[pool] = round2(irrfPool[pool] + irrfMonth[pool]);
+    }
+    for (const [date, net] of dayNet) {
+      if (net <= 0) continue;
+      const fiiDay = monthSales.some((s) => s.date === date && s.dayTrade && s.category === 'fii');
+      const pool = fiiDay ? 'fii' : 'day';
+      irrfPool[pool] = round2(irrfPool[pool] + net * 0.01);
     }
     const poolResult: Record<string, number> = { common: 0, day: 0, fii: 0 };
     const poolTaxable: Record<string, number> = { common: 0, day: 0, fii: 0 };
