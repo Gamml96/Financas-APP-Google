@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  B3_ALL_FILTERS,
   b3AssetDocId,
   b3ProposalDocId,
   buildB3Proposals,
   chunkB3Writes,
   classifyB3Movement,
+  filterB3Proposals,
   parseB3Date,
   parseB3Number,
   parseB3Product,
+  setB3FilteredSelection,
+  summarizeB3Proposals,
+  type B3Proposal,
 } from '../src/services/b3Import';
 import { isApprovable } from '../src/components/B3ImportModal';
 import {
@@ -565,5 +570,106 @@ describe('mustFix da revisão PR #29', () => {
     expect(b3ProposalDocId('u1', proposals[1])).not.toBe(id0);
     expect(b3ProposalDocId('u2', proposals[0])).not.toBe(id0);
     expect(b3AssetDocId('u1', 'PETR4')).toBe(b3AssetDocId('u1', 'PETR4'));
+  });
+});
+
+describe('filtros da fila de propostas', () => {
+  const proposal = (partial: Partial<B3Proposal>): B3Proposal => ({
+    rowIndex: 0,
+    status: 'new',
+    kind: 'buy',
+    date: '2026-01-05',
+    product: 'PETR4 - PETROBRAS PN',
+    movement: 'Transferência - Liquidação',
+    institution: 'Corretora X',
+    quantity: 100,
+    unitPrice: 35.5,
+    amount: 3550,
+    assetId: 'petr1',
+    assetLabel: 'PETR4',
+    ...partial,
+  });
+  const queue: B3Proposal[] = [
+    proposal({ rowIndex: 0 }),
+    proposal({ rowIndex: 1, kind: 'sell', amount: 1000 }),
+    proposal({ rowIndex: 2, kind: 'income', incomeKind: 'dividend', amount: 120.5 }),
+    proposal({ rowIndex: 3, kind: 'income', incomeKind: 'jcp', amount: 80 }),
+    proposal({
+      rowIndex: 4,
+      kind: 'income',
+      incomeKind: 'fund_income',
+      amount: 200,
+      product: 'HGLG11 - CSHG LOGISTICA FII',
+      assetLabel: 'HGLG11',
+    }),
+    proposal({ rowIndex: 5, kind: 'income', incomeKind: 'interest', amount: 50 }),
+    proposal({
+      rowIndex: 6,
+      kind: 'transfer',
+      status: 'ignored',
+      amount: 3550,
+      movement: 'Transferência',
+    }),
+    proposal({
+      rowIndex: 7,
+      kind: 'other',
+      status: 'ignored',
+      amount: 120.5,
+      movement: 'Dividendo - Transferido',
+    }),
+    proposal({ rowIndex: 8, kind: 'income', incomeKind: 'dividend', status: 'duplicate', amount: 120.5 }),
+    proposal({
+      rowIndex: 9,
+      status: 'review',
+      assetId: undefined,
+      newAsset: { name: 'Fundo Y', type: 'fund' },
+      product: 'Fundo Y',
+      assetLabel: 'Fundo Y',
+      reason: 'fundo sem CNPJ identificado no produto: confira antes de aprovar',
+    }),
+  ];
+  const rowsOf = (list: B3Proposal[]) => list.map((p) => p.rowIndex);
+
+  it('filtra por tipo e subtipo de provento', () => {
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'income' }))).toEqual([2, 3, 4, 5, 8]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'dividend' }))).toEqual([2, 8]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'jcp' }))).toEqual([3]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'fund_income' }))).toEqual([4]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'interest' }))).toEqual([5]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'buy' }))).toEqual([0, 9]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'sell' }))).toEqual([1]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'transfer_ignored' }))).toEqual([6, 7]);
+  });
+
+  it('combina status e busca sem acento por ticker/produto', () => {
+    expect(
+      rowsOf(filterB3Proposals(queue, { type: 'income', status: 'new', search: '' }))
+    ).toEqual([2, 3, 4, 5]);
+    expect(
+      rowsOf(filterB3Proposals(queue, { type: 'all', status: 'ignored', search: '' }))
+    ).toEqual([6, 7]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, search: 'hglg11' }))).toEqual([4]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, search: 'petrobras' }))).toContain(0);
+    expect(filterB3Proposals(queue, { ...B3_ALL_FILTERS, search: 'vale3' })).toEqual([]);
+  });
+
+  it('resume o recorte: itens, soma e selecionados no filtro', () => {
+    const filtered = filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'income' });
+    const summary = summarizeB3Proposals(filtered, new Set([2, 8, 0]));
+    expect(summary.count).toBe(5);
+    expect(summary.totalAmount).toBe(571);
+    expect(summary.approvableCount).toBe(4); // duplicado fora
+    expect(summary.selectedCount).toBe(1); // só o dividendo novo; 8 duplicado, 0 fora do filtro
+    expect(summary.selectedAmount).toBe(120.5);
+  });
+
+  it('selecionar filtro só pega aprovaveis e preserva seleção de outros filtros', () => {
+    const income = filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'income' });
+    const selected = setB3FilteredSelection(new Set([0]), income, true);
+    expect([...selected].sort((a, b) => a - b)).toEqual([0, 2, 3, 4, 5]);
+    const cleared = setB3FilteredSelection(selected, income, false);
+    expect([...cleared]).toEqual([0]);
+    const ignored = filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'transfer_ignored' });
+    expect([...setB3FilteredSelection(new Set(), ignored, true)]).toEqual([]);
   });
 });

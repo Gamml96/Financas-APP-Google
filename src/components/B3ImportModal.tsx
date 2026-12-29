@@ -8,9 +8,20 @@
 
 import { useMemo, useState } from 'react';
 import { motion } from 'motion/react';
-import { AlertCircle, CheckCircle2, FileUp, Loader2, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, FileUp, Loader2, Search, X } from 'lucide-react';
 import { cn } from '../utils/cn';
-import { buildB3Proposals, type B3Proposal } from '../services/b3Import';
+import {
+  B3_ALL_FILTERS,
+  buildB3Proposals,
+  filterB3Proposals,
+  isB3ProposalApprovable,
+  setB3FilteredSelection,
+  summarizeB3Proposals,
+  type B3Proposal,
+  type B3ProposalFilters,
+  type B3ProposalStatusFilter,
+  type B3ProposalTypeFilter,
+} from '../services/b3Import';
 import { INCOME_KIND_LABEL, formatQuantity, type Investment, type InvestmentOperation } from '../services/investments';
 import { parseSpreadsheet } from '../services/spreadsheet';
 
@@ -54,12 +65,65 @@ function kindLabel(proposal: B3Proposal): string {
 }
 
 /** Revisão só aprova quando dá para gravar sem inventar dado (ex.: Tesouro sem vencimento, não). */
-export function isApprovable(proposal: B3Proposal): boolean {
-  if (proposal.status === 'new') return Boolean(proposal.assetId || proposal.newAsset);
-  if (proposal.status !== 'review') return false;
-  if (!proposal.assetId && !proposal.newAsset) return false;
-  if (/tesouro/i.test(proposal.reason || '')) return false;
-  return true;
+export const isApprovable = isB3ProposalApprovable;
+
+const TYPE_FILTERS: Array<{ value: B3ProposalTypeFilter; label: string }> = [
+  { value: 'all', label: 'Todos' },
+  { value: 'income', label: 'Proventos' },
+  { value: 'dividend', label: 'Dividendos' },
+  { value: 'jcp', label: 'JCP' },
+  { value: 'fund_income', label: 'Rendimentos' },
+  { value: 'interest', label: 'Juros' },
+  { value: 'buy', label: 'Compras' },
+  { value: 'sell', label: 'Vendas' },
+  { value: 'transfer_ignored', label: 'Transferências/ignorados' },
+];
+
+const STATUS_FILTERS: Array<{ value: B3ProposalStatusFilter; label: string }> = [
+  { value: 'all', label: 'Todos os status' },
+  { value: 'new', label: 'Novos' },
+  { value: 'duplicate', label: 'Duplicados' },
+  { value: 'review', label: 'Revisão' },
+  { value: 'ignored', label: 'Ignorados' },
+];
+
+function FilterChips<T extends string>({
+  options,
+  value,
+  countFor,
+  onChange,
+}: {
+  options: Array<{ value: T; label: string }>;
+  value: T;
+  countFor: (value: T) => number;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div className="flex gap-1.5 overflow-x-auto pb-1 -mx-1 px-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      {options.map((option) => {
+        const active = option.value === value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            onClick={() => onChange(option.value)}
+            aria-pressed={active}
+            className={cn(
+              'shrink-0 px-2.5 py-1.5 rounded-full text-xs font-semibold border transition-colors',
+              active
+                ? 'bg-indigo-600 border-indigo-600 text-white'
+                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-indigo-300'
+            )}
+          >
+            {option.label}
+            <span className={cn('ml-1.5', active ? 'text-indigo-200' : 'text-slate-400')}>
+              {countFor(option.value)}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 function formatDateBR(iso: string): string {
@@ -83,12 +147,21 @@ export function B3ImportModal({
   const [saving, setSaving] = useState(false);
   const [doneCount, setDoneCount] = useState(0);
   const [savingProgress, setSavingProgress] = useState<string | null>(null);
+  const [filters, setFilters] = useState<B3ProposalFilters>(B3_ALL_FILTERS);
 
-  const counts = useMemo(() => {
-    const result = { new: 0, duplicate: 0, review: 0, ignored: 0 };
-    for (const proposal of proposals || []) result[proposal.status]++;
-    return result;
-  }, [proposals]);
+  const filtered = useMemo(
+    () => filterB3Proposals(proposals || [], filters),
+    [proposals, filters]
+  );
+  const summary = useMemo(
+    () => summarizeB3Proposals(filtered, selected),
+    [filtered, selected]
+  );
+  // Contador de cada chip respeita os outros filtros ativos.
+  const typeCount = (type: B3ProposalTypeFilter) =>
+    filterB3Proposals(proposals || [], { ...filters, type }).length;
+  const statusCount = (status: B3ProposalStatusFilter) =>
+    filterB3Proposals(proposals || [], { ...filters, status }).length;
 
   const handleFile = async (file: File) => {
     setError(null);
@@ -106,6 +179,7 @@ export function B3ImportModal({
         return;
       }
       setFileName(file.name);
+      setFilters(B3_ALL_FILTERS);
       setProposals(built);
       // Novos vêm pré-selecionados; revisão manual, não.
       setSelected(
@@ -246,23 +320,76 @@ export function B3ImportModal({
 
           {proposals && (
             <>
-              <div className="flex flex-wrap gap-2 text-xs font-semibold">
-                <span className={cn('px-2.5 py-1 rounded-full', STATUS_INFO.new.chip)}>
-                  {counts.new} novos
-                </span>
-                <span className={cn('px-2.5 py-1 rounded-full', STATUS_INFO.duplicate.chip)}>
-                  {counts.duplicate} duplicados
-                </span>
-                <span className={cn('px-2.5 py-1 rounded-full', STATUS_INFO.review.chip)}>
-                  {counts.review} para revisão
-                </span>
-                <span className={cn('px-2.5 py-1 rounded-full', STATUS_INFO.ignored.chip)}>
-                  {counts.ignored} ignorados
-                </span>
+              <div className="space-y-2">
+                <div className="relative">
+                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="search"
+                    value={filters.search}
+                    onChange={(e) =>
+                      setFilters((prev) => ({ ...prev, search: e.target.value }))
+                    }
+                    placeholder="Buscar por ticker ou produto (ex.: PETR4)"
+                    className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-indigo-400"
+                    aria-label="Buscar na fila de propostas"
+                  />
+                </div>
+                <FilterChips
+                  options={TYPE_FILTERS}
+                  value={filters.type}
+                  countFor={typeCount}
+                  onChange={(type) => setFilters((prev) => ({ ...prev, type }))}
+                />
+                <FilterChips
+                  options={STATUS_FILTERS}
+                  value={filters.status}
+                  countFor={statusCount}
+                  onChange={(status) => setFilters((prev) => ({ ...prev, status }))}
+                />
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                  <span>
+                    <strong className="text-slate-800 dark:text-slate-100">
+                      {summary.count}
+                    </strong>{' '}
+                    {summary.count === 1 ? 'item' : 'itens'} · soma{' '}
+                    <strong className="text-slate-800 dark:text-slate-100">
+                      {formatCurrency(summary.totalAmount)}
+                    </strong>{' '}
+                    · {summary.selectedCount} selecionados neste filtro (
+                    {formatCurrency(summary.selectedAmount)})
+                  </span>
+                  <span className="flex gap-2 ml-auto">
+                    <button
+                      type="button"
+                      disabled={saving || summary.approvableCount === 0}
+                      onClick={() =>
+                        setSelected((prev) => setB3FilteredSelection(prev, filtered, true))
+                      }
+                      className="font-bold text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-40"
+                    >
+                      Selecionar filtro
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving || summary.selectedCount === 0}
+                      onClick={() =>
+                        setSelected((prev) => setB3FilteredSelection(prev, filtered, false))
+                      }
+                      className="font-bold text-slate-500 dark:text-slate-400 hover:underline disabled:opacity-40"
+                    >
+                      Desmarcar filtro
+                    </button>
+                  </span>
+                </div>
               </div>
 
               <div className="space-y-2 max-h-[45vh] overflow-y-auto pr-1">
-                {proposals.map((proposal) => {
+                {filtered.length === 0 && (
+                  <p className="text-sm text-slate-400 dark:text-slate-500 text-center py-6">
+                    Nenhum item neste filtro.
+                  </p>
+                )}
+                {filtered.map((proposal) => {
                   const approvable = isApprovable(proposal);
                   const checked = selected.has(proposal.rowIndex);
                   return (

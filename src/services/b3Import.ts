@@ -472,6 +472,148 @@ export function buildB3Proposals(
   return proposals;
 }
 
+/**
+ * Revisão só aprova quando dá para gravar sem inventar dado
+ * (ex.: Tesouro sem vencimento exato, não). Duplicado/ignorado, nunca.
+ */
+export function isB3ProposalApprovable(proposal: B3Proposal): boolean {
+  if (proposal.status === 'new') return Boolean(proposal.assetId || proposal.newAsset);
+  if (proposal.status !== 'review') return false;
+  if (!proposal.assetId && !proposal.newAsset) return false;
+  if (/tesouro/i.test(proposal.reason || '')) return false;
+  return true;
+}
+
+/** Filtro por tipo da fila: proventos têm subtipos próprios. */
+export type B3ProposalTypeFilter =
+  | 'all'
+  | 'income'
+  | 'dividend'
+  | 'jcp'
+  | 'fund_income'
+  | 'interest'
+  | 'buy'
+  | 'sell'
+  | 'transfer_ignored';
+
+export type B3ProposalStatusFilter = 'all' | B3ProposalStatus;
+
+export interface B3ProposalFilters {
+  type: B3ProposalTypeFilter;
+  status: B3ProposalStatusFilter;
+  /** Busca livre por ticker/produto/movimentação/instituição (sem acento). */
+  search: string;
+}
+
+export const B3_ALL_FILTERS: B3ProposalFilters = { type: 'all', status: 'all', search: '' };
+
+function matchesType(proposal: B3Proposal, type: B3ProposalTypeFilter): boolean {
+  switch (type) {
+    case 'all':
+      return true;
+    case 'income':
+      return proposal.kind === 'income';
+    case 'dividend':
+    case 'jcp':
+    case 'fund_income':
+    case 'interest':
+      return proposal.kind === 'income' && (proposal.incomeKind ?? 'other') === type;
+    case 'buy':
+      return proposal.kind === 'buy';
+    case 'sell':
+      return proposal.kind === 'sell';
+    case 'transfer_ignored':
+      // Transferências de custódia e demais movimentações que não viram
+      // operação (inclui provento "transferido" entre instituições).
+      return proposal.kind === 'transfer' || proposal.kind === 'other';
+  }
+}
+
+function matchesSearch(proposal: B3Proposal, search: string): boolean {
+  const query = normalizeText(search);
+  if (!query) return true;
+  const haystack = normalizeText(
+    [
+      proposal.product,
+      proposal.assetLabel || '',
+      proposal.newAsset?.ticker || '',
+      proposal.newAsset?.name || '',
+      proposal.movement,
+      proposal.institution,
+    ].join(' ')
+  );
+  return query.split(' ').every((term) => haystack.includes(term));
+}
+
+/** Aplica tipo + status + busca na fila, preservando a ordem do arquivo. */
+export function filterB3Proposals(
+  proposals: B3Proposal[],
+  filters: B3ProposalFilters
+): B3Proposal[] {
+  return proposals.filter(
+    (proposal) =>
+      matchesType(proposal, filters.type) &&
+      (filters.status === 'all' || proposal.status === filters.status) &&
+      matchesSearch(proposal, filters.search)
+  );
+}
+
+export interface B3ProposalSummary {
+  count: number;
+  /** Soma bruta dos valores exibidos (compra/venda/provento, sem sinal). */
+  totalAmount: number;
+  approvableCount: number;
+  selectedCount: number;
+  selectedAmount: number;
+}
+
+/** Resumo do recorte atual para analisar antes de aprovar. */
+export function summarizeB3Proposals(
+  filtered: B3Proposal[],
+  selected: ReadonlySet<number>
+): B3ProposalSummary {
+  const summary: B3ProposalSummary = {
+    count: filtered.length,
+    totalAmount: 0,
+    approvableCount: 0,
+    selectedCount: 0,
+    selectedAmount: 0,
+  };
+  for (const proposal of filtered) {
+    summary.totalAmount += proposal.amount;
+    if (isB3ProposalApprovable(proposal)) {
+      summary.approvableCount++;
+      if (selected.has(proposal.rowIndex)) {
+        summary.selectedCount++;
+        summary.selectedAmount += proposal.amount;
+      }
+    }
+  }
+  summary.totalAmount = Math.round(summary.totalAmount * 100) / 100;
+  summary.selectedAmount = Math.round(summary.selectedAmount * 100) / 100;
+  return summary;
+}
+
+/**
+ * Seleciona/desmarca os aprovaveis do recorte atual, mantendo intacta a
+ * seleção feita em outros filtros. Duplicado/ignorado nunca entra.
+ */
+export function setB3FilteredSelection(
+  selected: ReadonlySet<number>,
+  filtered: B3Proposal[],
+  select: boolean
+): Set<number> {
+  const next = new Set(selected);
+  for (const proposal of filtered) {
+    if (select) {
+      if (isB3ProposalApprovable(proposal)) next.add(proposal.rowIndex);
+    } else {
+      next.delete(proposal.rowIndex);
+    }
+  }
+  return next;
+}
+
 /** Teto de escritas por writeBatch na aprovação (limite Firestore: 500). */
 export const B3_MAX_WRITES_PER_BATCH = 400;
 
