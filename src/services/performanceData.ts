@@ -305,7 +305,6 @@ export function buildPerformanceInputs(
         amount: Math.abs(Number(op.amount) || 0),
         unitPrice: Number(op.unitPrice) || null,
         adjustMode: op.type === 'adjust' ? adjustModeOf(op) : null,
-        corporateKind: op.type === 'corporate' ? op.corporateKind ?? null : null,
       }))
       .filter((op) => op.date && op.date <= to);
 
@@ -440,7 +439,7 @@ export function performanceSignature(
     .map(
       (op) =>
         `${op.investmentId}:${op.type}:${toIsoDate(op.date)}:${num(op.quantity)}:${num(op.unitPrice)}:${num(op.amount)}:${
-          op.type === 'adjust' ? adjustModeOf(op) : op.type === 'corporate' ? op.corporateKind ?? '' : ''
+          op.type === 'adjust' ? adjustModeOf(op) : ''
         }`
     )
     .sort()

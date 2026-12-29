@@ -48,7 +48,6 @@ import {
   isValidFixedIncomeConfig,
   isValidTesouroBondRef,
   INCOME_KINDS,
-  CORPORATE_KINDS,
   normalizeFixedIncomeConfig,
   normalizeTicker,
   round2,
@@ -64,7 +63,6 @@ import {
   type InvestmentAdjustMode,
   type InvestmentOperation,
   type IncomeKind,
-  type CorporateKind,
   type InvestmentOperationType,
   type InvestmentType,
   type PortfolioSummary,
@@ -1971,7 +1969,6 @@ interface OperationDraft {
   correctionValue?: number | null;
   correctionQuantity?: number | null;
   incomeKind?: IncomeKind | null;
-  corporateKind?: CorporateKind | null;
   /** Quando type === 'adjust', o valor manual do investimento é desativado */
   clearManualValue?: boolean;
 }
@@ -2019,11 +2016,11 @@ function parseInvestmentTypeField(raw: unknown): InvestmentType {
 }
 
 function parseOperationTypeField(raw: unknown): InvestmentOperationType {
-  if (raw === 'buy' || raw === 'sell' || raw === 'adjust' || raw === 'income' || raw === 'corporate') return raw;
+  if (raw === 'buy' || raw === 'sell' || raw === 'adjust' || raw === 'income') return raw;
   throw new ApiError(
     400,
     'invalid-request',
-    '"type" deve ser "buy", "sell", "adjust", "income" (provento) ou "corporate" (evento corporativo).'
+    '"type" deve ser "buy", "sell", "adjust" ou "income" (provento).'
   );
 }
 
@@ -2046,17 +2043,6 @@ function parseIncomeKindField(
     'invalid-request',
     `"incomeKind" deve ser um de: ${INCOME_KINDS.join(', ')}.`
   );
-}
-
-function parseCorporateKindField(body: Record<string, unknown>, editing: OperationRecord | null): CorporateKind {
-  if (!hasOwnField(body, 'corporateKind') || body.corporateKind === undefined) {
-    if (editing?.corporateKind) return editing.corporateKind;
-    throw new ApiError(400, 'invalid-request', '"corporateKind" é obrigatório em evento corporativo: "bonus", "split" ou "reverse_split".');
-  }
-  if (typeof body.corporateKind === 'string' && (CORPORATE_KINDS as readonly string[]).includes(body.corporateKind)) {
-    return body.corporateKind as CorporateKind;
-  }
-  throw new ApiError(400, 'invalid-request', `"corporateKind" deve ser um de: ${CORPORATE_KINDS.join(', ')}.`);
 }
 
 function parseAdjustModeField(raw: unknown): InvestmentAdjustMode {
@@ -2221,7 +2207,7 @@ function hydrateInvestment(id: string, data: DocumentData): InvestmentRecord {
 function hydrateOperation(id: string, data: DocumentData): OperationRecord {
   const rawType = data.type;
   const type =
-    rawType === 'sell' ? 'sell' : rawType === 'adjust' ? 'adjust' : rawType === 'income' ? 'income' : rawType === 'corporate' ? 'corporate' : 'buy';
+    rawType === 'sell' ? 'sell' : rawType === 'adjust' ? 'adjust' : rawType === 'income' ? 'income' : 'buy';
   return {
     id,
     userId: String(data.userId || ''),
@@ -2243,11 +2229,6 @@ function hydrateOperation(id: string, data: DocumentData): OperationRecord {
       typeof data.incomeKind === 'string' &&
       (INCOME_KINDS as readonly string[]).includes(data.incomeKind)
         ? (data.incomeKind as IncomeKind)
-        : null,
-    corporateKind:
-      typeof data.corporateKind === 'string' &&
-      (CORPORATE_KINDS as readonly string[]).includes(data.corporateKind)
-        ? (data.corporateKind as CorporateKind)
         : null,
     externalId: typeof data.externalId === 'string' ? data.externalId : null,
     createdAt: data.createdAt ?? null,
@@ -2271,7 +2252,6 @@ function serializeOperation(op: OperationRecord) {
     correctionValue: op.correctionValue ?? null,
     correctionQuantity: op.correctionQuantity ?? null,
     incomeKind: op.incomeKind ?? null,
-    corporateKind: op.corporateKind ?? null,
     externalId: op.externalId ?? null,
     createdAt: tsToIso(op.createdAt),
     updatedAt: tsToIso(op.updatedAt),
@@ -2713,19 +2693,6 @@ export async function parseOperationDraft(
   const contractedRate: number | null = contractedRateParsed.value.provided
     ? contractedRateParsed.value.value
     : editing?.contractedRate ?? null;
-
-  if (type === 'corporate') {
-    // Evento corporativo: quantity é o delta de quantidade (bônus/split
-    // somam, grupamento subtrai), amount/unitPrice zerados, custo preservado.
-    const qtyRaw = hasOwnField(body, 'quantity') && hasValue(body.quantity) ? body.quantity : editing ? editing.quantity : undefined;
-    if (qtyRaw === undefined) throw new ApiError(400, 'invalid-request', 'O campo "quantity" (delta de quantidade do evento) é obrigatório.');
-    return {
-      type, date, dateProvided,
-      quantity: readPositiveNumber(qtyRaw, 'quantity'),
-      unitPrice: 0, amount: 0, quotaDate: null, contractedRate: null,
-      corporateKind: parseCorporateKindField(body, editing),
-    };
-  }
 
   if (type === 'income') {
     // Provento recebido: só valor (+ tipo). Não mexe em posição/custo,
@@ -3684,7 +3651,6 @@ async function handleCreateInvestmentOperation(
     if (externalId) opData.externalId = externalId;
     if (draft.adjustMode) opData.adjustMode = draft.adjustMode;
     if (draft.type === 'income') opData.incomeKind = draft.incomeKind ?? 'other';
-    if (draft.type === 'corporate') opData.corporateKind = draft.corporateKind ?? 'bonus';
     if (draft.correctionValue !== null && draft.correctionValue !== undefined) {
       opData.correctionValue = draft.correctionValue;
     }
@@ -3736,7 +3702,6 @@ export function buildOperationUpdates(
     // Converter de/para provento limpa/preenche o tipo; sem isto o PATCH
     // mantinha o incomeKind antigo (ou nenhum) no documento.
     incomeKind: draft.type === 'income' ? draft.incomeKind ?? 'other' : null,
-    corporateKind: draft.type === 'corporate' ? draft.corporateKind ?? 'bonus' : null,
     correctionValue: draft.correctionValue ?? null,
     correctionQuantity: draft.correctionQuantity ?? null,
     updatedAt: now,

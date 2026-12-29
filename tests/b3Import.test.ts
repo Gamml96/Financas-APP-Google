@@ -11,7 +11,6 @@ import {
   parseB3Number,
   parseB3Product,
   setB3FilteredSelection,
-  simulateB3Reconstruction,
   summarizeB3Proposals,
   type B3Proposal,
 } from '../src/services/b3Import';
@@ -192,7 +191,7 @@ describe('parse B3', () => {
     });
     expect(classifyB3Movement('Transferência - Liquidação', 'Saída').kind).toBe('sell');
     expect(classifyB3Movement('Transferência', 'Entrada').kind).toBe('transfer');
-    expect(classifyB3Movement('Desdobramento', 'Entrada')).toMatchObject({ kind: 'corporate', corporateKind: 'split' });
+    expect(classifyB3Movement('Desdobramento', 'Entrada').kind).toBe('other');
   });
 });
 
@@ -219,9 +218,9 @@ describe('fila de propostas', () => {
     expect(byRow.get(3)?.newAsset?.type).toBe('fii');
     // Venda por liquidação
     expect(byRow.get(4)).toMatchObject({ status: 'new', kind: 'sell', assetId: 'petr1' });
-    // Transferência ignorada; bonificação vira evento corporativo em revisão
+    // Transferência e bonificação ignoradas com motivo
     expect(byRow.get(5)?.status).toBe('ignored');
-    expect(byRow.get(6)).toMatchObject({ status: 'review', kind: 'corporate', corporateKind: 'bonus' });
+    expect(byRow.get(6)?.status).toBe('ignored');
     // Tesouro existente casa por família/ano
     expect(byRow.get(7)).toMatchObject({ status: 'new', assetId: 'tes1' });
     // Tesouro sem cadastro: revisão (vencimento exato não vem no arquivo)
@@ -319,127 +318,11 @@ describe('fila de propostas', () => {
     expect(byRow.get(4)).toMatchObject({ status: 'new', kind: 'buy' });
     expect(byRow.get(4)?.newAsset).toMatchObject({ ticker: 'LFTS11', type: 'etf' });
     expect(byRow.get(5)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'interest' });
-    expect(byRow.get(6)).toMatchObject({ status: 'review', kind: 'corporate', corporateKind: 'split' });
-    // Reembolso de provento do empréstimo (BTC) é receita, tipo próprio
-    expect(byRow.get(7)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'reimbursement' });
+    expect(byRow.get(6)?.status).toBe('ignored');
+    expect(byRow.get(7)?.status).toBe('ignored');
+    expect(byRow.get(7)?.reason).toMatch(/reembolso/);
     expect(byRow.get(8)?.status).toBe('ignored');
     expect(byRow.get(8)?.reason).toMatch(/sem valor nem preço/);
-  });
-
-  it('empréstimo de ativos: liquidação casada não vira compra/venda', () => {
-    // Casos sintéticos anonimizados: contrato "Empréstimo" Credito num dia
-    // e liquidação Debito das mesmas ações no dia útil seguinte é entrega
-    // ao tomador (BTC), não venda; devolução é o espelho.
-    const lendingRow = (
-      data: string,
-      direcao: string,
-      movimentacao: string,
-      quantidade: number,
-      preco: number | string = '-',
-      valor: number | string = '-'
-    ): Record<string, unknown> => ({
-      Data: data,
-      'Entrada/Saída': direcao,
-      Movimentação: movimentacao,
-      Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.',
-      Instituição: 'CORRETORA X',
-      Quantidade: quantidade,
-      'Preço unitário': preco,
-      'Valor da Operação': valor,
-    });
-    const liquidacao = 'Transferência - Liquidação';
-
-    // Saída casada (terça -> quarta) e devolução casada: tudo ignorado.
-    const emprestimo = buildB3Proposals(
-      [
-        lendingRow('15/12/2026', 'Credito', 'Empréstimo', 1000),
-        lendingRow('16/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
-        lendingRow('15/01/2027', 'Debito', 'Fim de Empréstimo', 1000),
-        lendingRow('15/01/2027', 'Credito', liquidacao, 1000, 22, 22000),
-      ],
-      [],
-      []
-    );
-    expect(emprestimo.map((p) => p.status)).toEqual([
-      'ignored',
-      'ignored',
-      'ignored',
-      'ignored',
-    ]);
-    expect(emprestimo[1].kind).toBe('other');
-    expect(emprestimo[1].reason).toMatch(/empréstimo de ativos \(BTC\): propriedade mantida/);
-    expect(emprestimo[3].reason).toMatch(/empréstimo de ativos \(BTC\)/);
-
-    // Saída casada cruzando o fim de semana (sexta -> segunda).
-    const fimDeSemana = buildB3Proposals(
-      [
-        lendingRow('11/12/2026', 'Credito', 'Empréstimo', 500),
-        lendingRow('14/12/2026', 'Debito', liquidacao, 500, 20, 10000),
-      ],
-      [],
-      []
-    );
-    expect(fimDeSemana[1].status).toBe('ignored');
-
-    // Venda e compra reais sem empréstimo continuam venda/compra.
-    const reais = buildB3Proposals(
-      [
-        lendingRow('16/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
-        lendingRow('17/12/2026', 'Credito', liquidacao, 1000, 21, 21000),
-      ],
-      [],
-      []
-    );
-    expect(reais[0]).toMatchObject({ status: 'new', kind: 'sell' });
-    expect(reais[1]).toMatchObject({ status: 'new', kind: 'buy' });
-
-    // Quantidade diferente não casa: liquidação segue sendo venda.
-    const qtdDiferente = buildB3Proposals(
-      [
-        lendingRow('15/12/2026', 'Credito', 'Empréstimo', 1000),
-        lendingRow('16/12/2026', 'Debito', liquidacao, 500, 20, 10000),
-      ],
-      [],
-      []
-    );
-    expect(qtdDiferente[1]).toMatchObject({ status: 'new', kind: 'sell' });
-
-    // Fora da janela (contrato 3 dias úteis antes) também não casa.
-    const foraDaJanela = buildB3Proposals(
-      [
-        lendingRow('11/12/2026', 'Credito', 'Empréstimo', 1000),
-        lendingRow('16/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
-      ],
-      [],
-      []
-    );
-    expect(foraDaJanela[1]).toMatchObject({ status: 'new', kind: 'sell' });
-
-    // Multiplicidade: um contrato casa uma liquidação; a segunda igual
-    // no dia seguinte é venda de verdade.
-    const multiplicidade = buildB3Proposals(
-      [
-        lendingRow('15/12/2026', 'Credito', 'Empréstimo', 1000),
-        lendingRow('16/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
-        lendingRow('17/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
-      ],
-      [],
-      []
-    );
-    expect(multiplicidade[1].status).toBe('ignored');
-    expect(multiplicidade[2]).toMatchObject({ status: 'new', kind: 'sell' });
-
-    // Renovação mensal não gera operação nem casa liquidação vizinha.
-    const renovacao = buildB3Proposals(
-      [
-        lendingRow('15/12/2026', 'Credito', 'Empréstimo - Renovação', 1000),
-        lendingRow('16/12/2026', 'Debito', liquidacao, 1000, 20, 20000),
-      ],
-      [],
-      []
-    );
-    expect(renovacao[0].status).toBe('ignored');
-    expect(renovacao[1]).toMatchObject({ status: 'new', kind: 'sell' });
   });
 
   it('cabeçalhos com caixa/acento diferentes também casam', () => {
@@ -788,77 +671,5 @@ describe('filtros da fila de propostas', () => {
     expect([...cleared]).toEqual([0]);
     const ignored = filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'transfer_ignored' });
     expect([...setB3FilteredSelection(new Set(), ignored, true)]).toEqual([]);
-  });
-  it('auditoria de tipos: empréstimo/reembolso, renda fixa, futuros e eventos', () => {
-    const row = (mov: string, dir: string, produto: string, qtd: unknown, preco: unknown, valor: unknown) => ({
-      Data: '10/03/2026', 'Entrada/Saída': dir, Movimentação: mov, Produto: produto,
-      Instituição: 'CORRETORA X', Quantidade: qtd, 'Preço unitário': preco, 'Valor da Operação': valor,
-    });
-    const rows = [
-      row('Empréstimo', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 100, '-', 4.2), // taxa BTC
-      row('Empréstimo', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 100, '-', '-'), // contrato
-      row('Empréstimo', 'Debito', 'ABCD3 - EMPRESA EXEMPLO', 100, '-', 1.1), // taxa paga
-      row('Reembolso', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 0, '-', 55),
-      row('COMPRA / VENDA', 'Credito', 'CDB - CDBEXEMPLO1 - BANCO X', 10, 100, 1000),
-      row('COMPRA / VENDA', 'Debito', 'CDB - CDBEXEMPLO1 - BANCO X', 10, 110, 1100),
-      row('APLICAÇÃO', 'Credito', 'CDB - CDBEXEMPLO2', 5, 100, 500),
-      row('RESGATE ANTECIPADO', 'Debito', 'CDB - CDBEXEMPLO2', 5, 105, 525),
-      row('VENCIMENTO', 'Debito', 'CDB - CDBEXEMPLO3 - BANCO X', 1, '-', '-'),
-      row('Compra', 'Credito', 'Futuro - WINM99', '-', 130000, '-'),
-      row('Leilão de Fração', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 0.5, 20, 10),
-      row('Bonificação em Ativos', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 10, '-', '-'),
-      row('Atualização', 'Credito', 'ABCD11 - FUNDO EXEMPLO', 20, '-', '-'),
-      row('Cessão de Direitos', 'Credito', 'ABCD12 - EMPRESA EXEMPLO', 20, '-', '-'),
-    ];
-    const proposals = buildB3Proposals(rows, [], []);
-    const byRow = new Map(proposals.map((p) => [p.rowIndex, p]));
-    expect(byRow.get(0)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'lending', amount: 4.2 });
-    expect(byRow.get(1)?.status).toBe('ignored');
-    expect(byRow.get(2)?.status).toBe('ignored');
-    expect(byRow.get(2)?.reason).toMatch(/não é receita/);
-    expect(byRow.get(3)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'reimbursement' });
-    expect(byRow.get(4)).toMatchObject({ kind: 'buy' });
-    expect(byRow.get(5)).toMatchObject({ kind: 'sell' });
-    expect(byRow.get(6)).toMatchObject({ kind: 'buy' });
-    expect(byRow.get(7)).toMatchObject({ kind: 'sell' });
-    expect(byRow.get(8)?.reason).toMatch(/vencimento sem valor/);
-    expect(byRow.get(9)?.reason).toMatch(/futuros não são suportados/);
-    expect(byRow.get(10)).toMatchObject({ kind: 'sell', amount: 10 });
-    expect(byRow.get(11)).toMatchObject({ status: 'review', kind: 'corporate', corporateKind: 'bonus', quantity: 10 });
-    expect(byRow.get(12)?.reason).toMatch(/atualização/);
-    expect(byRow.get(13)?.reason).toMatch(/cessão de direitos/);
-    // Filtros novos da fila
-    expect(filterB3Proposals(proposals, { ...B3_ALL_FILTERS, type: 'lending' }).map((p) => p.rowIndex)).toEqual([0]);
-    expect(filterB3Proposals(proposals, { ...B3_ALL_FILTERS, type: 'reimbursement' }).map((p) => p.rowIndex)).toEqual([3]);
-  });
-
-
-  it('reconstrução cronológica fecha quantidade com evento corporativo e pede posição inicial', () => {
-    const row = (mov: string, dir: string, produto: string, qtd: unknown, preco: unknown, valor: unknown) => ({
-      Data: '10/03/2026', 'Entrada/Saída': dir, Movimentação: mov, Produto: produto,
-      Instituição: 'CORRETORA X', Quantidade: qtd, 'Preço unitário': preco, 'Valor da Operação': valor,
-    });
-    const rows = [
-      row('Transferência - Liquidação', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 100, 10, 1000),
-      row('Bonificação em Ativos', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 10, '-', '-'),
-      row('Desdobro', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 110, '-', '-'),
-      row('Grupamento', 'Debito', 'ABCD3 - EMPRESA EXEMPLO', 198, '-', '-'),
-      row('Dividendo', 'Credito', 'ABCD3 - EMPRESA EXEMPLO', 22, '-', 50),
-      row('Transferência - Liquidação', 'Debito', 'WXYZ3 - OUTRA EXEMPLO', 26, 5, 130),
-    ];
-    // datas crescentes para a ordem cronológica
-    rows.forEach((r, i) => { r.Data = `0${i + 1}/01/2026`; });
-    const proposals = buildB3Proposals(rows, [], []);
-    const sim = simulateB3Reconstruction(proposals);
-    const abcd = sim.assets.find((a) => a.label.includes('ABCD3'))!;
-    expect(abcd.finalQuantity).toBe(22); // 100+10=110, +110 split=220, -198 grupamento=22
-    expect(abcd.finalCost).toBe(1000); // custo preservado nos eventos
-    expect(abcd.incomeTotal).toBe(50);
-    const wxyz = sim.assets.find((a) => a.label.includes('WXYZ3'))!;
-    expect(wxyz.neededInitialQuantity).toBe(26);
-    expect(sim.needsInitial).toBe(true);
-    const withInitial = simulateB3Reconstruction(proposals, { WXYZ3: { quantity: 26, cost: 104 } });
-    expect(withInitial.needsInitial).toBe(false);
-    expect(withInitial.assets.find((a) => a.label.includes('WXYZ3'))!.finalQuantity).toBe(0);
   });
 });

@@ -1,7 +1,7 @@
 ---
 name: vidi-financas
 description: Use o Vidi (Finanças APP) pela API v1 — lançar despesas/receitas, consultar saldos e vencimentos, registrar pagamento de fatura, marcar débitos como pagos/abertos e gerenciar contas, categorias e investimentos, sempre confirmando com o usuário antes de gravar.
-version: 2026-12-29
+version: 2026-12-28
 ---
 
 # Vidi — Finanças APP (skill para assistentes)
@@ -241,7 +241,7 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - Operações: `GET|POST /investments/:id/operations`,
   `GET|PATCH|DELETE /investments/:id/operations/:operationId`.
   Criar: `{ "type": "buy", "date": "2026-12-23", "quantity": 40, "unitPrice": 142.45, "amount": 5698 }`
-  (`type`: `buy`, `sell`, `adjust`, `income` ou `corporate`).
+  (`type`: `buy`, `sell`, `adjust` ou `income`).
 - **Ajuste de posição** (`type: "adjust"`, com `adjustMode`):
   - `reconcile` ("Corrigir quantidade"): corrige só a quantidade para bater com
     o extrato, mantém o preço médio. Para divergência pequena com histórico certo.
@@ -255,23 +255,13 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - **Provento** (`type: "income"`): dividendo/JCP/rendimento recebido.
   Criar: `{ "type": "income", "date": "2026-12-23", "amount": 123.45,
   "incomeKind": "dividend" }` (`incomeKind`: `dividend`, `jcp`,
-  `fund_income`, `interest`, `lending` (taxa de empréstimo de ativos/BTC),
-  `reimbursement` (provento reembolsado pelo tomador no empréstimo) ou
-  `other`; padrão `other`). Provento é retorno:
+  `fund_income`, `interest` ou `other`; padrão `other`). Provento é retorno:
   não é aporte, não mexe em quantidade/preço médio e entra na rentabilidade
   do dia em que cai. A posição devolve `incomeYear` (recebido no ano),
   `incomeTotal` e `yieldOnCostPct`. Ativo com provento registrado usa preço
   de fechamento + provento explícito na rentabilidade (sem dupla contagem
   com o preço ajustado); sem registro, o preço ajustado aproxima o retorno
   total. Ao apresentar desempenho, diga se há proventos registrados.
-- **Evento corporativo** (`type: "corporate"`): bonificação, desdobramento
-  ou grupamento. Criar: `{ "type": "corporate", "date": "2026-12-23",
-  "quantity": 10, "corporateKind": "bonus" }` (`corporateKind`: `bonus`,
-  `split` ou `reverse_split`). `quantity` é o delta de quantidade do evento
-  (bônus/split somam, grupamento subtrai); `amount`/`unitPrice` são
-  zerados e o custo total é preservado — o preço médio recalcula na
-  proporção. Não é aporte nem venda e não entra como fluxo na
-  rentabilidade.
 
 ## Erros comuns
 

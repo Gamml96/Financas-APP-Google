@@ -16,15 +16,13 @@ import {
   filterB3Proposals,
   isB3ProposalApprovable,
   setB3FilteredSelection,
-  simulateB3Reconstruction,
   summarizeB3Proposals,
-  type B3InitialPosition,
   type B3Proposal,
   type B3ProposalFilters,
   type B3ProposalStatusFilter,
   type B3ProposalTypeFilter,
 } from '../services/b3Import';
-import { CORPORATE_KIND_LABEL, INCOME_KIND_LABEL, formatQuantity, type Investment, type InvestmentOperation } from '../services/investments';
+import { INCOME_KIND_LABEL, formatQuantity, type Investment, type InvestmentOperation } from '../services/investments';
 import { parseSpreadsheet } from '../services/spreadsheet';
 
 interface B3ImportModalProps {
@@ -35,8 +33,7 @@ interface B3ImportModalProps {
   /** Grava as propostas aprovadas (cria ativo quando necessário). */
   onApprove: (
     proposals: B3Proposal[],
-    onProgress?: (written: number, total: number) => void,
-    initialPositions?: Record<string, B3InitialPosition>
+    onProgress?: (written: number, total: number) => void
   ) => Promise<void>;
 }
 
@@ -63,7 +60,6 @@ function kindLabel(proposal: B3Proposal): string {
   if (proposal.kind === 'buy') return 'Compra/aporte';
   if (proposal.kind === 'sell') return 'Venda/resgate';
   if (proposal.kind === 'income') return INCOME_KIND_LABEL[proposal.incomeKind ?? 'other'];
-  if (proposal.kind === 'corporate') return CORPORATE_KIND_LABEL[proposal.corporateKind ?? 'bonus'];
   if (proposal.kind === 'transfer') return 'Transferência';
   return proposal.movement || 'Movimentação';
 }
@@ -78,11 +74,8 @@ const TYPE_FILTERS: Array<{ value: B3ProposalTypeFilter; label: string }> = [
   { value: 'jcp', label: 'JCP' },
   { value: 'fund_income', label: 'Rendimentos' },
   { value: 'interest', label: 'Juros' },
-  { value: 'lending', label: 'Empréstimo' },
-  { value: 'reimbursement', label: 'Reembolso' },
   { value: 'buy', label: 'Compras' },
   { value: 'sell', label: 'Vendas' },
-  { value: 'corporate', label: 'Eventos corporativos' },
   { value: 'transfer_ignored', label: 'Transferências/ignorados' },
 ];
 
@@ -155,8 +148,6 @@ export function B3ImportModal({
   const [doneCount, setDoneCount] = useState(0);
   const [savingProgress, setSavingProgress] = useState<string | null>(null);
   const [filters, setFilters] = useState<B3ProposalFilters>(B3_ALL_FILTERS);
-  const [reconstruction, setReconstruction] = useState(false);
-  const [initialPositions, setInitialPositions] = useState<Record<string, B3InitialPosition>>({});
 
   const filtered = useMemo(
     () => filterB3Proposals(proposals || [], filters),
@@ -217,10 +208,8 @@ export function B3ImportModal({
     setSaving(true);
     setError(null);
     try {
-      await onApprove(
-        items,
-        (written, total) => setSavingProgress(`Gravando ${written} de ${total}…`),
-        reconstruction ? initialPositions : undefined
+      await onApprove(items, (written, total) =>
+        setSavingProgress(`Gravando ${written} de ${total}…`)
       );
       setDoneCount((count) => count + items.length);
       const approvedRows = new Set(items.map((p) => p.rowIndex));
@@ -250,9 +239,6 @@ export function B3ImportModal({
   const selectedProposals = (proposals || []).filter(
     (p) => selected.has(p.rowIndex) && isApprovable(p)
   );
-  const reconstructionSim = reconstruction
-    ? simulateB3Reconstruction(selectedProposals, initialPositions)
-    : null;
 
   return (
     <div className="modal-root fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -334,49 +320,6 @@ export function B3ImportModal({
 
           {proposals && (
             <>
-              <div className="flex items-center gap-2 text-xs">
-                <button type="button" aria-pressed={!reconstruction} onClick={() => setReconstruction(false)}
-                  className={cn('px-2.5 py-1.5 rounded-full font-semibold border', !reconstruction ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300')}>
-                  Importação normal
-                </button>
-                <button type="button" aria-pressed={reconstruction} onClick={() => {
-                    setReconstruction(true);
-                    setSelected(new Set((proposals || []).filter((p) => isApprovable(p)).map((p) => p.rowIndex)));
-                  }}
-                  className={cn('px-2.5 py-1.5 rounded-full font-semibold border', reconstruction ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300')}>
-                  Reconstrução completa
-                </button>
-                <span className="text-slate-400 dark:text-slate-500">
-                  {reconstruction
-                    ? 'Simulação cronológica antes de gravar; fundos/CDB ficam manuais, opções/futuros fora.'
-                    : 'Evento corporativo fica em revisão: aplicar sobre snapshot pode duplicar.'}
-                </span>
-              </div>
-              {reconstructionSim && (
-                <div className="rounded-xl border border-indigo-100 dark:border-indigo-900/50 bg-indigo-50/50 dark:bg-indigo-900/10 p-3 space-y-2">
-                  <p className="text-xs font-bold text-slate-800 dark:text-slate-100">Posição final simulada ({reconstructionSim.assets.length} ativos)</p>
-                  {reconstructionSim.assets.map((asset) => (
-                    <div key={asset.key} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
-                      <strong className="text-slate-800 dark:text-slate-100">{asset.label}</strong>
-                      <span>{formatQuantity(asset.finalQuantity)} un.</span>
-                      <span>custo {formatCurrency(asset.finalCost)}</span>
-                      <span>preço médio {formatCurrency(asset.averagePrice)}</span>
-                      <span>proventos {formatCurrency(asset.incomeTotal)}</span>
-                      {asset.neededInitialQuantity > 0 && (
-                        <label className="flex items-center gap-1 text-amber-700 dark:text-amber-300">
-                          saldo negativo: posição inicial pré-extrato (mín. {formatQuantity(asset.neededInitialQuantity)})
-                          <input type="number" min="0" step="any" className="w-24 px-2 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900"
-                            value={initialPositions[asset.key]?.quantity ?? ''}
-                            onChange={(e) => setInitialPositions((prev) => ({ ...prev, [asset.key]: { quantity: Number(e.target.value) || 0, cost: prev[asset.key]?.cost } }))} />
-                        </label>
-                      )}
-                    </div>
-                  ))}
-                  {reconstructionSim.excluded.length > 0 && (
-                    <p className="text-[11px] text-slate-400">{reconstructionSim.excluded.length} itens fora da reconstrução (fundos/CDB/Tesouro manual, opções/futuros, duplicados/ignorados).</p>
-                  )}
-                </div>
-              )}
               <div className="space-y-2">
                 <div className="relative">
                   <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />

@@ -23,34 +23,16 @@ export type { TesouroCurve, TesouroLot };
 export type { TesouroBondRef };
 
 export type InvestmentType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_income';
-export type InvestmentOperationType = 'buy' | 'sell' | 'adjust' | 'income' | 'corporate';
-
-/** Evento corporativo (operação `corporate`): mexe só na quantidade, custo total preservado. */
-export type CorporateKind = 'bonus' | 'split' | 'reverse_split';
-export const CORPORATE_KINDS: CorporateKind[] = ['bonus', 'split', 'reverse_split'];
-export const CORPORATE_KIND_LABEL: Record<CorporateKind, string> = {
-  bonus: 'Bonificação em ativos',
-  split: 'Desdobramento (split)',
-  reverse_split: 'Grupamento (inplit)',
-};
+export type InvestmentOperationType = 'buy' | 'sell' | 'adjust' | 'income';
 
 /** Tipo do provento recebido (operação `income`): não é aporte nem venda. */
-export type IncomeKind =
-  | 'dividend'
-  | 'jcp'
-  | 'fund_income'
-  | 'interest'
-  | 'lending'
-  | 'reimbursement'
-  | 'other';
+export type IncomeKind = 'dividend' | 'jcp' | 'fund_income' | 'interest' | 'other';
 
 export const INCOME_KIND_LABEL: Record<IncomeKind, string> = {
   dividend: 'Dividendo',
   jcp: 'Juros sobre capital próprio',
   fund_income: 'Rendimento',
   interest: 'Juros',
-  lending: 'Empréstimo de ativos',
-  reimbursement: 'Reembolso de proventos',
   other: 'Provento',
 };
 
@@ -111,8 +93,6 @@ export interface InvestmentOperation {
   correctionQuantity?: number;
   /** Provento: tipo do rendimento recebido. Só em type='income' */
   incomeKind?: IncomeKind | null;
-  /** Evento corporativo: tipo. Só em type='corporate'; quantity é o delta (bônus/split somam, grupamento subtrai) */
-  corporateKind?: CorporateKind | null;
   createdAt?: unknown;
 }
 
@@ -289,19 +269,6 @@ export function adjustModeOf(operation: InvestmentOperation): InvestmentAdjustMo
   return operation.adjustMode === 'initial' ? 'initial' : 'reconcile';
 }
 
-/** Delta de quantidade de um evento corporativo (grupamento subtrai). */
-export function corporateQuantityDelta(operation: InvestmentOperation): number {
-  const qty = Math.abs(Number(operation.quantity) || 0);
-  return operation.corporateKind === 'reverse_split' ? -qty : qty;
-}
-
-/** Aplica evento corporativo: quantidade muda, custo total preservado, preço médio recalcula. */
-function applyCorporate(state: { quantity: number; totalCost: number; averagePrice: number }, operation: InvestmentOperation): void {
-  state.quantity = Math.max(0, state.quantity + corporateQuantityDelta(operation));
-  if (state.quantity <= 1e-9) { state.quantity = 0; state.totalCost = 0; state.averagePrice = 0; return; }
-  state.averagePrice = state.totalCost / state.quantity;
-}
-
 /**
  * Ajuste de posição mais recente (até `throughIso`, inclusive). Retorna também o
  * índice da operação para que os fluxos posteriores sejam aplicados normalmente.
@@ -450,12 +417,6 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
       }
 
       if (op.type === 'income') continue; // provento não mexe na posição
-      if (op.type === 'corporate') {
-        const state = { quantity, totalCost, averagePrice: averageCost };
-        applyCorporate(state, op);
-        quantity = state.quantity; totalCost = state.totalCost; averageCost = state.averagePrice;
-        continue;
-      }
 
       if (op.type === 'sell') {
         const quantityBefore = quantity;
@@ -508,7 +469,7 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
         invested = Math.max(0, Number(op.amount) || 0);
         continue;
       }
-      if (op.type === 'income' || op.type === 'corporate') continue; // provento/evento não é aporte
+      if (op.type === 'income') continue; // provento não é aporte
       const amount = Math.abs(Number(op.amount) || 0);
       invested += op.type === 'sell' ? -amount : amount;
     }
@@ -542,12 +503,6 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
     }
 
     if (op.type === 'income') continue; // provento não mexe na posição
-    if (op.type === 'corporate') {
-      const state = { quantity, totalCost, averagePrice };
-      applyCorporate(state, op);
-      quantity = state.quantity; totalCost = state.totalCost; averagePrice = state.averagePrice;
-      continue;
-    }
     const opAmount = opQuantity * opPrice;
 
     if (op.type === 'sell') {

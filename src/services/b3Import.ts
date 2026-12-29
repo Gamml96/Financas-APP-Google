@@ -13,7 +13,6 @@
 
 import {
   toIsoDate,
-  type CorporateKind,
   type IncomeKind,
   type Investment,
   type InvestmentOperation,
@@ -22,7 +21,7 @@ import {
 import { normalizeTicker } from './investmentQuotes';
 import { isValidTesouroBondRef, type TesouroBondRef } from './tesouro';
 
-export type B3ProposalKind = 'buy' | 'sell' | 'income' | 'corporate' | 'transfer' | 'other';
+export type B3ProposalKind = 'buy' | 'sell' | 'income' | 'transfer' | 'other';
 export type B3ProposalStatus = 'new' | 'duplicate' | 'review' | 'ignored';
 
 export interface B3NewAssetDraft {
@@ -47,11 +46,9 @@ export interface B3Proposal {
   unitPrice: number;
   amount: number;
   incomeKind?: IncomeKind;
-  corporateKind?: CorporateKind;
   /** Ativo existente casado (ticker/Tesouro/nome), quando houver */
   assetId?: string;
   assetLabel?: string;
-  assetType?: InvestmentType;
   /** Rascunho de ativo a criar ao aprovar, quando não existe */
   newAsset?: B3NewAssetDraft;
   /** Motivo legível para duplicate/review/ignored */
@@ -147,10 +144,6 @@ export function parseB3Product(product: string): ParsedProduct {
   if (/^opcao de (compra|venda)\b/.test(norm)) {
     return { name: raw, unsupported: 'opções não são suportadas no Vidi: confira manualmente' };
   }
-  // Futuros (WIN/WDO etc.): ajuste diário, sem posição no papel.
-  if (/^futuro\b/.test(norm)) {
-    return { name: raw, unsupported: 'futuros não são suportados no Vidi: confira manualmente' };
-  }
 
   // Ticker antes de Tesouro: ETF de Tesouro Selic ("LFTS11 - ... TESOURO
   // SELIC ETF") é ETF cotado, não título do Tesouro Direto.
@@ -227,19 +220,11 @@ export function parseB3Product(product: string): ParsedProduct {
 interface Classified {
   kind: B3ProposalKind;
   incomeKind?: IncomeKind;
-  corporateKind?: CorporateKind;
   ignoredReason?: string;
 }
 
-const LENDING_REASON =
-  'empréstimo de ativos (BTC): propriedade mantida, liquidação não é compra/venda';
-
 /** Movimentação da B3 -> compra/venda/provento/transferência/outros. */
-export function classifyB3Movement(
-  movement: string,
-  direction: string,
-  amount = 0
-): Classified {
+export function classifyB3Movement(movement: string, direction: string): Classified {
   const mov = normalizeText(movement);
   const dir = normalizeText(direction);
   const isIn = dir.startsWith('entrada') || dir === 'credito' || dir === 'c';
@@ -261,68 +246,22 @@ export function classifyB3Movement(
   if (/pagamento de juros|^juros|juros$|cupom/.test(mov)) {
     return { kind: 'income', incomeKind: 'interest' };
   }
-  // Reembolso: provento pago enquanto o papel estava emprestado (BTC),
-  // repassado pelo tomador ao doador. É receita, com tipo próprio porque
-  // o tratamento fiscal pode diferir do dividendo direto.
-  if (/reembolso/.test(mov)) return { kind: 'income', incomeKind: 'reimbursement' };
-  // Leilão de fração: frações de bonificação/grupamento vendidas em leilão
-  // e creditadas em dinheiro — é venda da fração, com valor e quantidade.
-  if (/leilao de fra/.test(mov)) return { kind: 'sell' };
+  if (/reembolso/.test(mov)) {
+    return {
+      kind: 'other',
+      ignoredReason: 'reembolso (subscrição/amortização): confira manualmente, não é provento comum',
+    };
+  }
   if (/amortiza/.test(mov)) {
     return {
       kind: 'other',
       ignoredReason: 'amortização devolve principal: confira manualmente (não é só provento)',
     };
   }
-  // Empréstimo de ativos (BTC): a propriedade é mantida, só a custódia
-  // muda. Contrato/renovação/devolução sem valor nunca vira operação; a
-  // liquidação casada é tratada em buildB3Proposals. Linha de Empréstimo
-  // Credito COM valor é a taxa recebida pelo doador (renovação/contrato):
-  // provento de empréstimo. Debito com valor (taxa paga/IR) não é receita.
-  if (
-    /emprestimo|devolucao de ativos/.test(mov) &&
-    !/juros|rendimento|remuneracao/.test(mov)
-  ) {
-    if (isIn && amount > 0) return { kind: 'income', incomeKind: 'lending' };
+  if (/bonifica|desdobramento|desdobro|grupamento|atualiza|cessao|direitos|subscri|leilao de fra|emprestimo|garantia|bloqueio|desbloqueio|taxa|imposto|irrf|come.?cotas/.test(mov)) {
     return {
       kind: 'other',
-      ignoredReason:
-        isOut && amount > 0
-          ? 'empréstimo de ativos (BTC) com valor a débito (taxa paga/imposto): confira manualmente, não é receita'
-          : LENDING_REASON,
-    };
-  }
-  // Evento corporativo: delta de quantidade sem dinheiro; custo preservado.
-  if (/bonifica/.test(mov)) return { kind: 'corporate', corporateKind: 'bonus' };
-  if (/desdobramento|desdobro/.test(mov)) return { kind: 'corporate', corporateKind: 'split' };
-  if (/grupamento/.test(mov)) return { kind: 'corporate', corporateKind: 'reverse_split' };
-  // Eventos que mexem só em quantidade/código, sem dinheiro na linha.
-  // Não viram ajuste automático: a quantidade da linha é o delta do evento
-  // (ou o código novo), e a posição cadastrada já reflete o evento —
-  // aplicar de novo duplicaria. Motivo preciso para conferir na fila.
-  const corporate: Array<[RegExp, string]> = [
-    [/fracao em ativos/, 'fração em ativos: sobra de bonificação/grupamento retirada da custódia; o dinheiro vem no leilão de fração'],
-    [/atualiza/, 'atualização: substituição de instrumento (ex.: recibo de subscrição virando ação/cota); a compra já entrou pela liquidação'],
-    [/cessao de direitos/, 'cessão de direitos: direito de subscrição vendido/transferido; o valor, se houve, vem na liquidação'],
-    [/direitos? de subscri|direito de subscri/, 'direito de subscrição recebido: é o direito de comprar, não a compra; expira se não exercer'],
-    [/recibo de subscri/, 'recibo de subscrição: comprovante do exercício, vira ação/cota na atualização'],
-    [/solicitacao de subscri|subscri/, 'subscrição: pedido/exercício sem valor na linha; a compra entra pela liquidação'],
-    [/garantia|bloqueio|desbloqueio/, 'garantia/bloqueio de custódia: não altera a posição'],
-    [/taxa|imposto|irrf|come.?cotas/, 'taxa/imposto retido: confira manualmente, não é operação do ativo'],
-  ];
-  for (const [pattern, reason] of corporate) {
-    if (pattern.test(mov)) return { kind: 'other', ignoredReason: reason };
-  }
-  // "COMPRA / VENDA" de renda fixa (CDB etc.): quem decide é a direção.
-  if (/^compra \/ venda$/.test(mov)) {
-    if (isIn) return { kind: 'buy' };
-    if (isOut) return { kind: 'sell' };
-    return { kind: 'other', ignoredReason: 'compra/venda de renda fixa sem Entrada/Saída identificada' };
-  }
-  if (/^vencimento$/.test(mov)) {
-    return {
-      kind: 'other',
-      ignoredReason: 'vencimento sem valor na linha: o resgate/saldo vem em linha própria, confira manualmente',
+      ignoredReason: `movimentação "${movement}" não vira operação automaticamente`,
     };
   }
   if (/compra|aplicacao|aquisicao/.test(mov)) return { kind: 'buy' };
@@ -374,11 +313,10 @@ function matchExistingAsset(
 const CENT = 0.01;
 
 function isDuplicateOf(
-  proposal: Pick<B3Proposal, 'kind' | 'date' | 'quantity' | 'amount' | 'incomeKind' | 'corporateKind'>,
+  proposal: Pick<B3Proposal, 'kind' | 'date' | 'quantity' | 'amount' | 'incomeKind'>,
   op: InvestmentOperation
 ): boolean {
-  const opKind = op.type;
-  if (proposal.kind === 'corporate' && op.corporateKind !== (proposal as B3Proposal).corporateKind) return false;
+  const opKind = op.type === 'income' ? 'income' : op.type;
   if (opKind !== proposal.kind) return false;
   // Dividendo e JCP de mesmo valor/dia são proventos distintos.
   if (
@@ -399,128 +337,6 @@ function isDuplicateOf(
 }
 
 /**
- * Dias úteis entre duas datas ISO (seg–sex, sem feriados): mesmo dia = 0,
- * sexta -> segunda = 1. Sinal indica a direção (to antes de from = negativo).
- */
-function businessDayDiff(from: string, to: string): number {
-  const start = Date.parse(`${from}T00:00:00Z`);
-  const end = Date.parse(`${to}T00:00:00Z`);
-  if (!Number.isFinite(start) || !Number.isFinite(end)) return Number.POSITIVE_INFINITY;
-  const step = end >= start ? 1 : -1;
-  let diff = 0;
-  for (let t = start + step * 86_400_000; step > 0 ? t <= end : t >= end; t += step * 86_400_000) {
-    const weekday = new Date(t).getUTCDay();
-    if (weekday >= 1 && weekday <= 5) diff += step;
-  }
-  return diff;
-}
-
-interface LendingMarker {
-  rowIndex: number;
-  /** 'out' = contrato/saída para o tomador; 'return' = fim/devolução */
-  phase: 'out' | 'return';
-  key: string;
-  quantity: number;
-  date: string;
-  consumed: boolean;
-}
-
-/**
- * Liquidação casada com empréstimo de ativos (BTC) não é compra/venda.
- *
- * Saída: contrato "Empréstimo" (Credito) no mesmo dia ou dia útil anterior
- * e, em seguida, "Transferência - Liquidação" Debito da mesma quantidade
- * com preço de referência — é a entrega ao tomador, não venda.
- * Devolução: liquidação Credito casada com fim/devolução do empréstimo
- * (janela de 1 dia útil para qualquer lado) — não é compra.
- *
- * Para não engolir compra/venda real coincidente, o casamento exige
- * produto + quantidade exatos, janela curta e um marcador de empréstimo
- * ainda não consumido (multiplicidade: um contrato casa uma liquidação).
- * Renovação mensal não é marcador: não move custódia.
- *
- * Retorna os rowIndex das liquidações que são só empréstimo.
- */
-function matchLendingLiquidations(
-  rows: Array<Record<string, unknown>>
-): Set<number> {
-  const markers: LendingMarker[] = [];
-  const liquidations: Array<{
-    rowIndex: number;
-    phase: 'out' | 'return';
-    key: string;
-    quantity: number;
-    date: string;
-  }> = [];
-
-  rows.forEach((row, rowIndex) => {
-    const product = String(pickField(row, 'product') ?? '').trim();
-    const movement = String(pickField(row, 'movement') ?? '').trim();
-    if (!product || !movement) return;
-    const date = parseB3Date(pickField(row, 'date'));
-    const quantity = Math.abs(parseB3Number(pickField(row, 'quantity')));
-    if (!date || quantity <= 0) return;
-    const mov = normalizeText(movement);
-    const dir = normalizeText(String(pickField(row, 'direction') ?? ''));
-    const isIn = dir.startsWith('entrada') || dir === 'credito' || dir === 'c';
-    const isOut = dir.startsWith('saida') || dir === 'debito' || dir === 'd';
-    const parsed = parseB3Product(product);
-    const key = parsed.ticker ?? normalizeText(product);
-
-    const isLending =
-      /emprestimo|devolucao de ativos/.test(mov) &&
-      !/juros|rendimento|remuneracao/.test(mov);
-    if (isLending) {
-      if (/renova/.test(mov)) return; // renovação não move custódia
-      const explicitReturn = /devolu|fim|encerr|vencimento|retorno/.test(mov);
-      const phase = explicitReturn || isOut ? 'return' : isIn ? 'out' : null;
-      if (phase) {
-        markers.push({ rowIndex, phase, key, quantity, date, consumed: false });
-      }
-      return;
-    }
-
-    if (/liquidacao/.test(mov) && (isIn || isOut)) {
-      liquidations.push({
-        rowIndex,
-        phase: isOut ? 'out' : 'return',
-        key,
-        quantity,
-        date,
-      });
-    }
-  });
-
-  const matched = new Set<number>();
-  liquidations
-    .sort((a, b) => a.date.localeCompare(b.date) || a.rowIndex - b.rowIndex)
-    .forEach((liquidation) => {
-      let best: LendingMarker | undefined;
-      let bestDiff = Number.POSITIVE_INFINITY;
-      for (const marker of markers) {
-        if (marker.consumed || marker.phase !== liquidation.phase) continue;
-        if (marker.key !== liquidation.key) continue;
-        if (Math.abs(marker.quantity - liquidation.quantity) > 1e-6) continue;
-        const diff = businessDayDiff(marker.date, liquidation.date);
-        // Saída: contrato no mesmo dia ou dia útil anterior à liquidação.
-        // Devolução: fim/devolução a até 1 dia útil da liquidação.
-        const inWindow =
-          liquidation.phase === 'out' ? diff >= 0 && diff <= 1 : Math.abs(diff) <= 1;
-        if (!inWindow) continue;
-        if (Math.abs(diff) < bestDiff) {
-          best = marker;
-          bestDiff = Math.abs(diff);
-        }
-      }
-      if (best) {
-        best.consumed = true;
-        matched.add(liquidation.rowIndex);
-      }
-    });
-  return matched;
-}
-
-/**
  * Linhas do Excel -> fila de propostas classificada e deduplicada.
  * `operations` são todas as operações existentes (de todos os ativos).
  */
@@ -530,7 +346,6 @@ export function buildB3Proposals(
   operations: InvestmentOperation[]
 ): B3Proposal[] {
   const proposals: B3Proposal[] = [];
-  const lendingLiquidations = matchLendingLiquidations(rows);
   const opsByAsset = new Map<string, InvestmentOperation[]>();
   for (const op of operations) {
     const list = opsByAsset.get(op.investmentId) || [];
@@ -550,7 +365,7 @@ export function buildB3Proposals(
     let amount = Math.abs(parseB3Number(pickField(row, 'amount')));
     if (amount <= 0 && quantity > 0 && unitPrice > 0) amount = quantity * unitPrice;
 
-    const classified = classifyB3Movement(movement, direction, amount);
+    const classified = classifyB3Movement(movement, direction);
     const parsed = parseB3Product(product);
     const base: B3Proposal = {
       rowIndex,
@@ -564,21 +379,10 @@ export function buildB3Proposals(
       unitPrice,
       amount: Math.round(amount * 100) / 100,
       incomeKind: classified.incomeKind,
-      corporateKind: classified.corporateKind,
     };
 
     if (!date) {
       proposals.push({ ...base, status: 'ignored', reason: 'data não identificada na linha' });
-      return;
-    }
-    if (lendingLiquidations.has(rowIndex)) {
-      // Entrega/devolução de empréstimo (BTC): custódia muda, posição não.
-      proposals.push({
-        ...base,
-        kind: 'other',
-        status: 'ignored',
-        reason: LENDING_REASON,
-      });
       return;
     }
     if (classified.kind === 'other') {
@@ -597,11 +401,7 @@ export function buildB3Proposals(
       });
       return;
     }
-    if (classified.kind === 'corporate' && quantity <= 0) {
-      proposals.push({ ...base, status: 'ignored', reason: 'evento corporativo sem quantidade no arquivo: confira manualmente' });
-      return;
-    }
-    if (amount <= 0 && classified.kind !== 'corporate') {
+    if (amount <= 0) {
       proposals.push({
         ...base,
         status: 'ignored',
@@ -617,7 +417,6 @@ export function buildB3Proposals(
     if (existing) {
       base.assetId = existing.id;
       base.assetLabel = assetLabel(existing);
-      base.assetType = existing.type;
     } else if (parsed.type) {
       base.newAsset = {
         name: parsed.ticker || parsed.name,
@@ -667,17 +466,6 @@ export function buildB3Proposals(
       });
       return;
     }
-    if (classified.kind === 'corporate') {
-      // Modo normal: posição cadastrada (snapshot) já pode refletir o
-      // evento; aplicar o delta duplicaria. Revisão, nunca lote automático.
-      // No modo reconstrução completa a fila trata como aprovável normal.
-      proposals.push({
-        ...base,
-        status: 'review',
-        reason: 'evento corporativo: confira se a posição atual já reflete — aplicar sobre snapshot duplica a quantidade. No modo reconstrução completa entra na ordem cronológica.',
-      });
-      return;
-    }
     proposals.push(base);
   });
 
@@ -704,11 +492,8 @@ export type B3ProposalTypeFilter =
   | 'jcp'
   | 'fund_income'
   | 'interest'
-  | 'lending'
-  | 'reimbursement'
   | 'buy'
   | 'sell'
-  | 'corporate'
   | 'transfer_ignored';
 
 export type B3ProposalStatusFilter = 'all' | B3ProposalStatus;
@@ -732,15 +517,11 @@ function matchesType(proposal: B3Proposal, type: B3ProposalTypeFilter): boolean 
     case 'jcp':
     case 'fund_income':
     case 'interest':
-    case 'lending':
-    case 'reimbursement':
       return proposal.kind === 'income' && (proposal.incomeKind ?? 'other') === type;
     case 'buy':
       return proposal.kind === 'buy';
     case 'sell':
       return proposal.kind === 'sell';
-    case 'corporate':
-      return proposal.kind === 'corporate';
     case 'transfer_ignored':
       // Transferências de custódia e demais movimentações que não viram
       // operação (inclui provento "transferido" entre instituições).
@@ -887,138 +668,4 @@ export function b3ProposalDocId(userId: string, proposal: B3Proposal): string {
 /** Id determinístico do ativo criado pela importação (retry não duplica). */
 export function b3AssetDocId(userId: string, key: string): string {
   return `b3-asset-${stableHash(`${userId}|${key}`)}`;
-}
-
-export interface B3InitialPosition {
-  quantity: number;
-  /** Custo total da posição inicial (R$); sem ele, preço médio nasce 0 */
-  cost?: number;
-}
-
-export interface B3ReconstructionAsset {
-  key: string;
-  label: string;
-  finalQuantity: number;
-  finalCost: number;
-  averagePrice: number;
-  incomeTotal: number;
-  realizedGain: number;
-  /** Menor saldo cronológico; negativo = falta posição inicial pré-extrato */
-  minQuantity: number;
-  /** Quantidade inicial mínima para o saldo nunca ficar negativo */
-  neededInitialQuantity: number;
-  operations: number;
-}
-
-export interface B3Reconstruction {
-  assets: B3ReconstructionAsset[];
-  /** Propostas fora da reconstrução (fundos/CDB manual, Tesouro, ignorados) */
-  excluded: B3Proposal[];
-  /** true quando algum ativo precisa de posição inicial informada */
-  needsInitial: boolean;
-}
-
-export function b3ProposalAssetKey(proposal: B3Proposal): string {
-  return (
-    proposal.assetId ||
-    proposal.newAsset?.ticker ||
-    proposal.assetLabel ||
-    normalizeText(proposal.product)
-  );
-}
-
-/**
- * Modo reconstrução completa: simula cronologicamente as propostas
- * selecionadas (compra, venda, provento, empréstimo/reembolso e evento
- * corporativo) e mostra a posição final por ativo ANTES de gravar.
- * Fundos e renda fixa (CDB/Tesouro) ficam fora — cadastro manual.
- * Saldo negativo no caminho indica posição anterior ao extrato:
- * `neededInitialQuantity` é o mínimo a informar como posição inicial.
- */
-export function simulateB3Reconstruction(
-  proposals: B3Proposal[],
-  initial: Record<string, B3InitialPosition> = {}
-): B3Reconstruction {
-  const excluded: B3Proposal[] = [];
-  const byKey = new Map<string, B3ReconstructionAsset & { quantity: number; cost: number }>();
-  const sorted = [...proposals].sort(
-    (a, b) => a.date.localeCompare(b.date) || a.rowIndex - b.rowIndex
-  );
-  for (const proposal of sorted) {
-    const assetType = proposal.assetType ?? proposal.newAsset?.type;
-    const isManualClass =
-      assetType === 'fund' ||
-      assetType === 'fixed_income' ||
-      (!proposal.assetId && !proposal.newAsset);
-    if (
-      isManualClass ||
-      !['buy', 'sell', 'income', 'corporate'].includes(proposal.kind) ||
-      proposal.status === 'ignored' ||
-      proposal.status === 'duplicate'
-    ) {
-      excluded.push(proposal);
-      continue;
-    }
-    const key = b3ProposalAssetKey(proposal);
-    let state = byKey.get(key);
-    if (!state) {
-      const start = initial[key];
-      state = {
-        key,
-        label: proposal.assetLabel || proposal.product,
-        quantity: Math.max(0, Number(start?.quantity) || 0),
-        cost: Math.max(0, Number(start?.cost) || 0),
-        finalQuantity: 0,
-        finalCost: 0,
-        averagePrice: 0,
-        incomeTotal: 0,
-        realizedGain: 0,
-        minQuantity: Number.POSITIVE_INFINITY,
-        neededInitialQuantity: 0,
-        operations: 0,
-      };
-      byKey.set(key, state);
-    }
-    state.operations++;
-    if (proposal.kind === 'buy') {
-      state.quantity += proposal.quantity;
-      state.cost += proposal.amount;
-    } else if (proposal.kind === 'sell') {
-      const avg = state.quantity > 0 ? state.cost / state.quantity : 0;
-      const sold = Math.min(proposal.quantity, Math.max(0, state.quantity));
-      state.realizedGain += proposal.amount - sold * avg;
-      state.quantity -= proposal.quantity;
-      state.cost = state.quantity > 1e-9 ? state.quantity * avg : 0;
-      if (state.quantity <= 1e-9 && state.quantity >= -1e-9) state.quantity = 0;
-    } else if (proposal.kind === 'income') {
-      state.incomeTotal += proposal.amount;
-    } else if (proposal.kind === 'corporate') {
-      const delta =
-        proposal.corporateKind === 'reverse_split' ? -proposal.quantity : proposal.quantity;
-      state.quantity += delta;
-      if (state.quantity <= 1e-9 && state.quantity >= -1e-9) {
-        state.quantity = 0;
-        state.cost = 0;
-      }
-    }
-    state.minQuantity = Math.min(state.minQuantity, state.quantity);
-  }
-  const assets = [...byKey.values()]
-    .map((state) => {
-      const needed = state.minQuantity < -1e-9 ? -state.minQuantity : 0;
-      return {
-        key: state.key,
-        label: state.label,
-        finalQuantity: Math.round(state.quantity * 1e8) / 1e8,
-        finalCost: Math.round(state.cost * 100) / 100,
-        averagePrice: state.quantity > 0 ? state.cost / state.quantity : 0,
-        incomeTotal: Math.round(state.incomeTotal * 100) / 100,
-        realizedGain: Math.round(state.realizedGain * 100) / 100,
-        minQuantity: Number.isFinite(state.minQuantity) ? state.minQuantity : state.quantity,
-        neededInitialQuantity: Math.round(needed * 1e8) / 1e8,
-        operations: state.operations,
-      };
-    })
-    .sort((a, b) => a.label.localeCompare(b.label));
-  return { assets, excluded, needsInitial: assets.some((a) => a.neededInitialQuantity > 0) };
 }

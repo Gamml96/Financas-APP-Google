@@ -1,4 +1,4 @@
-import type { CorporateKind, IncomeKind, InvestmentAdjustMode, InvestmentOperationType } from './investments';
+import type { IncomeKind, InvestmentAdjustMode, InvestmentOperationType } from './investments';
 
 export interface OperationDocInput {
   type: InvestmentOperationType;
@@ -11,7 +11,6 @@ export interface OperationDocInput {
   adjustMode?: InvestmentAdjustMode;
   /** Provento: tipo do rendimento; null limpa */
   incomeKind?: IncomeKind | null;
-  corporateKind?: CorporateKind | null;
   /** true ao editar: campos anuláveis são gravados como null para limpar */
   editing: boolean;
 }
@@ -34,13 +33,11 @@ export function buildOperationDocData(input: OperationDocInput): Record<string, 
     data.contractedRate = input.contractedRate ?? null;
     data.adjustMode = input.type === 'adjust' ? input.adjustMode ?? 'reconcile' : null;
     data.incomeKind = input.type === 'income' ? input.incomeKind ?? 'other' : null;
-    data.corporateKind = input.type === 'corporate' ? input.corporateKind ?? 'bonus' : null;
   } else {
     if (input.quotaDate) data.quotaDate = input.quotaDate;
     if (input.contractedRate != null) data.contractedRate = input.contractedRate;
     if (input.type === 'adjust') data.adjustMode = input.adjustMode ?? 'reconcile';
     if (input.type === 'income') data.incomeKind = input.incomeKind ?? 'other';
-    if (input.type === 'corporate') data.corporateKind = input.corporateKind ?? 'bonus';
   }
   return data;
 }
