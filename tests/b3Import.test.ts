@@ -233,6 +233,80 @@ describe('fila de propostas', () => {
     expect(proposals[1].status).toBe('duplicate');
   });
 
+  it('formato real: Credito/Debito, provento transferido, opção, ETF Tesouro', () => {
+    // Casos sintéticos anonimizados a partir do extrato real validado em
+    // 28/12/2026 (direção vem "Credito"/"Debito", sem acento).
+    const realRows: Array<Record<string, unknown>> = [
+      {
+        Data: '10/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'Dividendo',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA X',
+        Quantidade: 100, 'Preço unitário': '-', 'Valor da Operação': 50,
+      },
+      {
+        Data: '12/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'Dividendo - Transferido',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA Y',
+        Quantidade: 100, 'Preço unitário': '-', 'Valor da Operação': 50,
+      },
+      {
+        Data: '12/02/2026', 'Entrada/Saída': 'Debito', Movimentação: 'Dividendo - Transferido',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA X',
+        Quantidade: 100, 'Preço unitário': '-', 'Valor da Operação': 50,
+      },
+      {
+        Data: '15/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'Compra',
+        Produto: 'Opção de Compra - ABCDA123 - EMPRESA', Instituição: 'CORRETORA X',
+        Quantidade: 100, 'Preço unitário': 1, 'Valor da Operação': 100,
+      },
+      {
+        Data: '16/02/2026', 'Entrada/Saída': 'Credito',
+        Movimentação: 'Transferência - Liquidação',
+        Produto: 'LFTS11 - EXEMPLO TESOURO SELIC ETF – FUNDO DE ÍNDICE',
+        Instituição: 'CORRETORA X', Quantidade: 10,
+        'Preço unitário': 100, 'Valor da Operação': 1000,
+      },
+      {
+        Data: '17/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'PAGAMENTO DE JUROS',
+        Produto: 'CRA - EXEMPLO SECURITIZADORA', Instituição: 'CORRETORA X',
+        Quantidade: 1, 'Preço unitário': '-', 'Valor da Operação': 80,
+      },
+      {
+        Data: '18/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'Desdobro',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA X',
+        Quantidade: 100, 'Preço unitário': '-', 'Valor da Operação': '-',
+      },
+      {
+        Data: '19/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'Reembolso',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA X',
+        Quantidade: 0, 'Preço unitário': '-', 'Valor da Operação': 30,
+      },
+      {
+        Data: '20/02/2026', 'Entrada/Saída': 'Debito',
+        Movimentação: 'Transferência - Liquidação',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA X',
+        Quantidade: 100, 'Preço unitário': '-', 'Valor da Operação': '-',
+      },
+    ];
+    const proposals = buildB3Proposals(realRows, [], []);
+    const byRow = new Map(proposals.map((p) => [p.rowIndex, p]));
+    expect(byRow.get(0)).toMatchObject({ status: 'new', kind: 'income' });
+    // Par transferido ignorado: não conta o provento em dobro
+    expect(byRow.get(1)?.status).toBe('ignored');
+    expect(byRow.get(2)?.status).toBe('ignored');
+    expect(byRow.get(1)?.reason).toMatch(/transferido entre instituições/);
+    // Opção ignorada com motivo, não revisão aprovável
+    expect(byRow.get(3)?.status).toBe('ignored');
+    expect(byRow.get(3)?.reason).toMatch(/opções não são suportadas/);
+    // ETF de Tesouro Selic é ETF, não título do Tesouro
+    expect(byRow.get(4)).toMatchObject({ status: 'new', kind: 'buy' });
+    expect(byRow.get(4)?.newAsset).toMatchObject({ ticker: 'LFTS11', type: 'etf' });
+    expect(byRow.get(5)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'interest' });
+    expect(byRow.get(6)?.status).toBe('ignored');
+    expect(byRow.get(7)?.status).toBe('ignored');
+    expect(byRow.get(7)?.reason).toMatch(/reembolso/);
+    expect(byRow.get(8)?.status).toBe('ignored');
+    expect(byRow.get(8)?.reason).toMatch(/sem valor nem preço/);
+  });
+
   it('cabeçalhos com caixa/acento diferentes também casam', () => {
     const proposals = buildB3Proposals(
       [

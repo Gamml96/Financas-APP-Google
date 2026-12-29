@@ -131,6 +131,8 @@ export interface ParsedProduct {
   name: string;
   /** Identificação fraca: proposta vai para revisão manual */
   uncertain?: string;
+  /** Produto sem modelo no Vidi (ex.: opções): proposta ignorada com motivo */
+  unsupported?: string;
 }
 
 /** Produto da B3 -> ticker/classe/Tesouro/renda fixa/fundo quando dá. */
@@ -138,7 +140,17 @@ export function parseB3Product(product: string): ParsedProduct {
   const raw = String(product || '').trim();
   const norm = normalizeText(raw);
 
-  const tesouro = norm.match(/tesouro\s+(selic|prefixado|ipca\+?|igpm|renda\+?|educa\+?)/);
+  // Opções ("Opção de Compra - XXXXX### - ...") não têm modelo no Vidi.
+  if (/^opcao de (compra|venda)\b/.test(norm)) {
+    return { name: raw, unsupported: 'opções não são suportadas no Vidi: confira manualmente' };
+  }
+
+  // Ticker antes de Tesouro: ETF de Tesouro Selic ("LFTS11 - ... TESOURO
+  // SELIC ETF") é ETF cotado, não título do Tesouro Direto.
+  const tickerFirst = raw.toUpperCase().match(/^([A-Z]{4}\d{1,2})\b/);
+  const tesouro = tickerFirst
+    ? null
+    : norm.match(/tesouro\s+(selic|prefixado|ipca\+?|igpm|renda\+?|educa\+?)/);
   if (tesouro) {
     const yearMatch = raw.match(/(20\d{2})/);
     const year = yearMatch ? Number(yearMatch[1]) : undefined;
@@ -172,11 +184,12 @@ export function parseB3Product(product: string): ParsedProduct {
   if (tickerMatch) {
     const ticker = normalizeTicker(tickerMatch[1]);
     const suffix = ticker.replace(/^[A-Z]{4}/, '');
-    const type: InvestmentType = KNOWN_ETFS.has(ticker)
-      ? 'etf'
-      : suffix === '11'
-        ? 'fii'
-        : 'stock';
+    const type: InvestmentType =
+      KNOWN_ETFS.has(ticker) || /\betf\b/.test(norm)
+        ? 'etf'
+        : suffix === '11'
+          ? 'fii'
+          : 'stock';
     const name = raw.replace(new RegExp(`^${ticker}\\s*[-–—]?\\s*`, 'i'), '').trim() || ticker;
     return { ticker, type, name };
   }
@@ -207,17 +220,35 @@ export function classifyB3Movement(movement: string, direction: string): Classif
   const isIn = dir.startsWith('entrada') || dir === 'credito' || dir === 'c';
   const isOut = dir.startsWith('saida') || dir === 'debito' || dir === 'd';
 
+  // "Dividendo - Transferido" (idem JCP/Rendimento) vem em par
+  // crédito+débito de mesmo valor: é o provento mudando de instituição,
+  // não provento novo. Importar contaria em dobro com a linha original.
+  if (/transferido/.test(mov)) {
+    return {
+      kind: 'other',
+      ignoredReason:
+        'provento transferido entre instituições (par crédito/débito): a linha original do provento é a que conta',
+    };
+  }
   if (/dividendo/.test(mov)) return { kind: 'income', incomeKind: 'dividend' };
   if (/juros sobre capital|jcp/.test(mov)) return { kind: 'income', incomeKind: 'jcp' };
   if (/rendimento/.test(mov)) return { kind: 'income', incomeKind: 'fund_income' };
-  if (/^juros|juros$|cupom/.test(mov)) return { kind: 'income', incomeKind: 'interest' };
+  if (/pagamento de juros|^juros|juros$|cupom/.test(mov)) {
+    return { kind: 'income', incomeKind: 'interest' };
+  }
+  if (/reembolso/.test(mov)) {
+    return {
+      kind: 'other',
+      ignoredReason: 'reembolso (subscrição/amortização): confira manualmente, não é provento comum',
+    };
+  }
   if (/amortiza/.test(mov)) {
     return {
       kind: 'other',
       ignoredReason: 'amortização devolve principal: confira manualmente (não é só provento)',
     };
   }
-  if (/bonifica|desdobramento|grupamento|atualiza|cessao|direitos|subscri|leilao de fra|emprestimo|garantia|bloqueio|desbloqueio|taxa|imposto|irrf|come.?cotas/.test(mov)) {
+  if (/bonifica|desdobramento|desdobro|grupamento|atualiza|cessao|direitos|subscri|leilao de fra|emprestimo|garantia|bloqueio|desbloqueio|taxa|imposto|irrf|come.?cotas/.test(mov)) {
     return {
       kind: 'other',
       ignoredReason: `movimentação "${movement}" não vira operação automaticamente`,
@@ -341,6 +372,10 @@ export function buildB3Proposals(
       proposals.push({ ...base, status: 'ignored', reason: classified.ignoredReason });
       return;
     }
+    if (parsed.unsupported) {
+      proposals.push({ ...base, status: 'ignored', reason: parsed.unsupported });
+      return;
+    }
     if (classified.kind === 'transfer') {
       proposals.push({
         ...base,
@@ -350,7 +385,14 @@ export function buildB3Proposals(
       return;
     }
     if (amount <= 0) {
-      proposals.push({ ...base, status: 'ignored', reason: 'valor da operação zerado/ausente' });
+      proposals.push({
+        ...base,
+        status: 'ignored',
+        reason:
+          quantity > 0
+            ? 'sem valor nem preço unitário no arquivo (só quantidade): confira manualmente'
+            : 'valor da operação zerado/ausente',
+      });
       return;
     }
 
