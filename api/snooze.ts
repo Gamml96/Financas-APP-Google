@@ -4,6 +4,15 @@
  * O service worker chama esta rota (com link assinado) quando o usuário toca
  * na ação. Ela grava `snoozeUntil` no documento do usuário e o cron horário
  * reenvia o lembrete no primeiro ciclo após esse horário.
+ *
+ * Isolamento preview/produção: se o env declara outro projeto que não
+ * o da service account (preview leve), responde 503
+ * cross-project-blocked sem tocar o Firestore — link de snooze
+ * acionado na URL de preview não grava no banco de produção. Em
+ * produção (sem env divergente) o comportamento é o de sempre; com
+ * service account do próprio preview, grava só no banco de preview.
+ * Divergência entre VITE_FIREBASE_PROJECT_ID e FIREBASE_PROJECT_ID é
+ * 500 server-misconfigured (ver api/_lib/sessionAuth.ts).
  */
 
 import process from 'node:process';
@@ -11,6 +20,10 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, Timestamp } from 'firebase-admin/firestore';
+import {
+  SessionAuthError,
+  assertServerFirestoreProject,
+} from './_lib/sessionAuth.js';
 
 export const config = { maxDuration: 30 };
 
@@ -21,6 +34,12 @@ function getDb() {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
   if (!raw) throw new Error('missing-service-account');
   const serviceAccount = JSON.parse(raw);
+  // Antes de inicializar/tocar o Firestore: env de outro projeto
+  // (preview) com service account de produção bloqueia aqui.
+  assertServerFirestoreProject(
+    process.env,
+    String(serviceAccount.project_id || '')
+  );
   if (!getApps().length) {
     initializeApp({
       credential: cert(serviceAccount),
@@ -94,6 +113,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       snoozeUntil: new Date(target).toISOString(),
     });
   } catch (error) {
+    if (error instanceof SessionAuthError) {
+      return res
+        .status(error.status)
+        .json({ error: error.code, message: error.message });
+    }
     console.error('Falha ao reagendar lembrete:', error);
     return res.status(500).json({ error: 'snooze-failed' });
   }

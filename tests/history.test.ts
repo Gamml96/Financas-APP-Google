@@ -65,3 +65,27 @@ describe('auth do /api/history', () => {
     ).rejects.toMatchObject({ status: 401 });
   });
 });
+
+import { resolveSessionDatabaseId, resolveSessionProjectId } from '../api/_lib/sessionAuth';
+
+describe('projeto Firebase da sessão por ambiente', () => {
+  it('preview: token do vidi-preview é o aceito', () => {
+    expect(
+      resolveSessionProjectId({ VITE_FIREBASE_PROJECT_ID: 'vidi-preview' }, 'prod-project')
+    ).toBe('vidi-preview');
+    expect(resolveSessionDatabaseId({ VITE_FIREBASE_FIRESTORE_DATABASE_ID: '(default)' }, true)).toBe('(default)');
+  });
+  it('produção sem variável: vale o projeto da service account', () => {
+    expect(resolveSessionProjectId({}, 'prod-project')).toBe('prod-project');
+  });
+  it('FIREBASE_PROJECT_ID consistente com o cliente é o projeto da sessão', () => {
+    expect(
+      resolveSessionProjectId(
+        { FIREBASE_PROJECT_ID: 'vidi-preview', VITE_FIREBASE_PROJECT_ID: 'vidi-preview' },
+        'prod-project'
+      )
+    ).toBe('vidi-preview');
+    // Divergentes não é precedência: assertProjectIdEnvConsistent
+    // falha fechado (ver tests/crossProject.test.ts).
+  });
+});

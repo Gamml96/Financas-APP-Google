@@ -30,7 +30,6 @@ import {
   type HistoryPayload,
 } from '../src/services/performanceData';
 import { buildOperationUpdates, parseOperationDraft } from '../api/v1';
-import { Timestamp } from 'firebase-admin/firestore';
 
 const petr: Investment = {
   id: 'petr1',
@@ -595,27 +594,26 @@ describe('mustFix da revisão PR #29', () => {
       id: 'inc1', type: 'income', incomeKind: 'dividend',
       date: new Date(2026, 2, 20, 12), quantity: 0, unitPrice: 0, amount: 85,
     });
-    const now = Timestamp.now();
     // Trocar o tipo do provento
     const troca = await parseOperationDraft(asset as never, editingIncome as never, {
       incomeKind: 'jcp',
     });
-    expect(buildOperationUpdates(troca, now).incomeKind).toBe('jcp');
+    expect(buildOperationUpdates(troca).incomeKind).toBe('jcp');
     // Converter provento -> compra limpa o incomeKind
     const viraCompra = await parseOperationDraft(asset as never, editingIncome as never, {
       type: 'buy', quantity: 10, amount: 350,
     });
-    expect(buildOperationUpdates(viraCompra, now).incomeKind).toBeNull();
+    expect(buildOperationUpdates(viraCompra).incomeKind).toBeNull();
     // Converter compra -> provento preenche (default other e explícito)
     const editingBuy = existingOp({});
     const viraIncome = await parseOperationDraft(asset as never, editingBuy as never, {
       type: 'income', amount: 85,
     });
-    expect(buildOperationUpdates(viraIncome, now).incomeKind).toBe('other');
+    expect(buildOperationUpdates(viraIncome).incomeKind).toBe('other');
     const viraJcp = await parseOperationDraft(asset as never, editingBuy as never, {
       type: 'income', amount: 85, incomeKind: 'jcp',
     });
-    expect(buildOperationUpdates(viraJcp, now).incomeKind).toBe('jcp');
+    expect(buildOperationUpdates(viraJcp).incomeKind).toBe('jcp');
   });
 
   it('adjclose segmentado: passado preservado, split não vira prejuízo', () => {

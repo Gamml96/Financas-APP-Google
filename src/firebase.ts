@@ -2,30 +2,87 @@ import { initializeApp } from 'firebase/app';
 import { 
   getAuth, 
   signInWithPopup, 
-  GoogleAuthProvider, 
-  signOut, 
+  GoogleAuthProvider,
   onAuthStateChanged,
   User
 } from 'firebase/auth';
-import { 
-  getFirestore, 
-  collection, 
-  doc, 
-  setDoc, 
-  getDoc, 
+import {
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  getFirestore,
+  collection,
+  doc,
+  setDoc,
+  getDoc,
   getDocs,
-  query, 
-  where, 
-  onSnapshot, 
-  orderBy, 
-  addDoc, 
-  deleteDoc, 
-  updateDoc, 
+  query,
+  where,
+  onSnapshot,
+  orderBy,
+  addDoc,
+  deleteDoc,
+  updateDoc,
   writeBatch,
   Timestamp,
-  enableMultiTabIndexedDbPersistence
+  serverTimestamp
 } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+import defaultFirebaseConfig from '../firebase-applet-config.json';
+
+// Preview pode apontar para um projeto Firebase próprio (cota e dados
+// de teste separados dos de produção) via variáveis VITE_FIREBASE_*
+// definidas só no ambiente Preview da Vercel. Sem nenhuma delas, vale a
+// config versionada (produção).
+//
+// Override é TUDO OU NADA: se qualquer VITE_FIREBASE_* estiver
+// definida, todas têm de estar (inclusive o banco, explícito —
+// '(default)' no projeto de preview). Override parcial é erro de
+// configuração e o app não sobe: misturar, por exemplo, auth do
+// preview com banco de produção (ou o contrário) vazaria dado de teste
+// para produção em silêncio. Falhar alto na abertura é o comportamento
+// certo; a mensagem lista só os nomes faltantes, nunca valores.
+//
+// No servidor, token desse projeto só é aceito pelos endpoints
+// read-only de mercado enquanto a service account for a de produção;
+// api/v1, send-reminders e snooze bloqueiam e o cache CVM fica em
+// memória (api/_lib/sessionAuth.ts). VITE_FIREBASE_PROJECT_ID
+// divergindo de FIREBASE_PROJECT_ID no servidor também falha fechado.
+// Setup completo em docs/firestore-cache.md ("Preview isolado").
+const FIREBASE_ENV_KEYS = [
+  'VITE_FIREBASE_API_KEY',
+  'VITE_FIREBASE_AUTH_DOMAIN',
+  'VITE_FIREBASE_PROJECT_ID',
+  'VITE_FIREBASE_STORAGE_BUCKET',
+  'VITE_FIREBASE_MESSAGING_SENDER_ID',
+  'VITE_FIREBASE_APP_ID',
+  'VITE_FIREBASE_FIRESTORE_DATABASE_ID',
+] as const;
+
+export function resolveFirebaseConfig(env: Record<string, string | undefined>) {
+  const values = Object.fromEntries(
+    FIREBASE_ENV_KEYS.map((key) => [key, env[key]?.trim() || ''])
+  ) as Record<(typeof FIREBASE_ENV_KEYS)[number], string>;
+  const present = FIREBASE_ENV_KEYS.filter((key) => values[key].length > 0);
+  if (present.length === 0) return defaultFirebaseConfig;
+  if (present.length < FIREBASE_ENV_KEYS.length) {
+    const missing = FIREBASE_ENV_KEYS.filter((key) => !values[key]);
+    throw new Error(
+      `Configuração Firebase parcial: defina todas as variáveis VITE_FIREBASE_* ` +
+        `ou nenhuma. Faltando: ${missing.join(', ')}.`
+    );
+  }
+  return {
+    apiKey: values.VITE_FIREBASE_API_KEY,
+    authDomain: values.VITE_FIREBASE_AUTH_DOMAIN,
+    projectId: values.VITE_FIREBASE_PROJECT_ID,
+    storageBucket: values.VITE_FIREBASE_STORAGE_BUCKET,
+    messagingSenderId: values.VITE_FIREBASE_MESSAGING_SENDER_ID,
+    appId: values.VITE_FIREBASE_APP_ID,
+    firestoreDatabaseId: values.VITE_FIREBASE_FIRESTORE_DATABASE_ID,
+  };
+}
+
+const firebaseConfig = resolveFirebaseConfig(import.meta.env ?? {});
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -35,18 +92,44 @@ const databaseId = firebaseConfig.firestoreDatabaseId && !firebaseConfig.firesto
   ? firebaseConfig.firestoreDatabaseId 
   : '(default)';
 
-export const db = getFirestore(app, databaseId);
-
-// Habilitar persistência offline
-if (typeof window !== 'undefined') {
-  enableMultiTabIndexedDbPersistence(db).catch((err) => {
-    if (err.code === 'failed-precondition') {
-      console.warn('A persistência falhou: Múltiplas abas abertas.');
-    } else if (err.code === 'unimplemented') {
-      console.warn('A persistência não é suportada por este navegador.');
-    }
-  });
+// Cache persistente em IndexedDB (API atual do firebase 12; substitui o
+// depreciado enableMultiTabIndexedDbPersistence). Ele dá offline e
+// resume barato em reconexão rápida — mas, pela regra de billing,
+// listener desconectado por mais de 30 minutos é cobrado como query
+// nova sobre todo o conjunto de resultados. A economia real entre
+// aberturas espaçadas vem da query de watermark dos investimentos
+// (updatedAt > cursor, ver src/services/investmentCache.ts), cujo
+// conjunto é só o que mudou. O gerenciador multi-aba sincroniza
+// queries e escritas entre abas abertas.
+//
+// Fallback seguro: fora do navegador ou se o IndexedDB estiver
+// indisponível (modo privado, navegador antigo, HMR com instância já
+// criada), cai para o Firestore sem persistência — o app funciona igual,
+// só volta a ler tudo do servidor a cada abertura.
+function createDb() {
+  if (typeof window === 'undefined') {
+    return getFirestore(app, databaseId);
+  }
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      databaseId
+    );
+  } catch (err) {
+    console.warn(
+      'Cache persistente do Firestore indisponível; seguindo sem persistência offline.',
+      err
+    );
+    return getFirestore(app, databaseId);
+  }
 }
+
+export const db = createDb();
 
 const googleProvider = new GoogleAuthProvider();
 // Sempre mostra o seletor de contas do Google (permite escolher "Usar outra conta"),
@@ -54,7 +137,12 @@ const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const signInWithGoogle = () => signInWithPopup(auth, googleProvider);
-export const logout = () => signOut(auth);
+
+// Logout fica no App (handleLogout + src/services/logoutFlow.ts):
+// limpa caches locais de todos os usuários, garante signOut/feedback
+// mesmo se a espera de escritas ou a limpeza do IndexedDB falharem,
+// e recarrega. Não duplicar aqui — a cópia antiga impedia o signOut
+// quando waitForPendingWrites rejeitava.
 
 export { 
   collection, 
@@ -70,8 +158,9 @@ export {
   deleteDoc, 
   updateDoc, 
   writeBatch,
-  Timestamp, 
-  onAuthStateChanged 
+  Timestamp,
+  serverTimestamp,
+  onAuthStateChanged
 };
 export type { User };
 
