@@ -255,6 +255,39 @@ export function feeAllocationFor(
   };
 }
 
+/**
+ * Taxa de exercício de UMA liquidação da ação, fatiada entre as
+ * alocações (séries) que ela liquidou: a corretora cobra por
+ * liquidação, não por alocação — no modo clássico a tabela incide
+ * sobre o volume financeiro TOTAL exercido na liquidação, e cada
+ * alocação reconhece a fatia proporcional ao seu volume (a última
+ * fica com o resíduo de arredondamento, soma = taxa da liquidação).
+ */
+export function exerciseFeeAllocationsForSettlement(
+  brokers: BrokerFeeConfig[],
+  brokerId: string | null | undefined,
+  volumes: number[],
+  operationId?: string | null
+): BrokerFeeAllocation[] {
+  const weights = volumes.map((volume) => Math.abs(Number(volume) || 0));
+  const totalVolume = weights.reduce((sum, weight) => sum + weight, 0);
+  const full = feeAllocationFor(brokers, brokerId, 'exercise', {
+    financialVolume: totalVolume,
+    operationId: operationId ?? null,
+  });
+  // Volume zerado (liquidação sem valor): fatia igual, taxa fixa uma vez.
+  const denominator = totalVolume > 0 ? totalVolume : weights.length;
+  let allocated = 0;
+  return weights.map((weight, index) => {
+    const isLast = index === weights.length - 1;
+    const amount = isLast
+      ? round2(full.amount - allocated)
+      : round2(full.amount * ((totalVolume > 0 ? weight : 1) / denominator));
+    allocated = round2(allocated + amount);
+    return { ...full, amount };
+  });
+}
+
 /** Última corretora usada (manual): a do lançamento mais recente com broker. */
 export function lastUsedBrokerId(
   operations: Array<{ brokerId?: string | null; createdAt?: unknown; date?: unknown }>,

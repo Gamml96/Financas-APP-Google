@@ -470,8 +470,7 @@ function opAmount(op: DerivativeOperationLike): number {
   return Math.abs(Number(op.quantity) || 0) * Math.abs(Number(op.unitPrice) || 0);
 }
 
-interface OpenFeeLot {
-  quantity: number;
+interface OpenFeeEntry {
   allocation: BrokerFeeAllocation;
 }
 
@@ -487,8 +486,8 @@ interface SeriesState {
   dayTradeResult: number;
   closedAt: string | null;
   events: DerivativeRealizedEvent[];
-  /** Taxas das pernas de abertura ainda não reconhecidas (FIFO). */
-  feePool: OpenFeeLot[];
+  /** Taxas das pernas de abertura ainda não reconhecidas (prêmio médio). */
+  feePool: OpenFeeEntry[];
 }
 
 /**
@@ -549,26 +548,36 @@ export function analyzeDerivatives(
     ratio: number
   ): BrokerFeeAllocation | null =>
     allocation ? { ...allocation, amount: round2(allocation.amount * ratio) } : null;
-  const pushFeePool = (state: SeriesState, quantity: number, allocation: BrokerFeeAllocation | null) => {
-    if (!allocation || quantity <= EPS) return;
-    state.feePool.push({ quantity, allocation });
+  const pushFeePool = (state: SeriesState, allocation: BrokerFeeAllocation | null) => {
+    if (!allocation) return;
+    state.feePool.push({ allocation });
   };
-  const consumeFeePool = (state: SeriesState, quantity: number): BrokerFeeAllocation[] => {
+  // Reconhece a fração da posição (prêmio médio) que está encerrando/
+  // exercendo/vencendo, de TODAS as pernas de abertura ainda no pool
+  // — não FIFO, para a taxa exibida reconciliar com o prêmio médio.
+  const consumeFeePool = (
+    state: SeriesState,
+    quantity: number,
+    positionQuantity: number
+  ): BrokerFeeAllocation[] => {
+    const fraction =
+      positionQuantity > EPS ? Math.min(1, Math.max(0, quantity / positionQuantity)) : 1;
     const allocations: BrokerFeeAllocation[] = [];
-    let remaining = quantity;
-    while (remaining > EPS && state.feePool.length > 0) {
-      const lot = state.feePool[0];
-      const take = Math.min(lot.quantity, remaining);
-      const ratio = lot.quantity > EPS ? take / lot.quantity : 0;
-      allocations.push({ ...lot.allocation, amount: round2(lot.allocation.amount * ratio) });
-      lot.allocation = {
-        ...lot.allocation,
-        amount: round2(lot.allocation.amount * (1 - ratio)),
+    for (const entry of state.feePool) {
+      const amount = round2(entry.allocation.amount * fraction);
+      allocations.push({ ...entry.allocation, amount });
+      entry.allocation = {
+        ...entry.allocation,
+        amount: round2(entry.allocation.amount - amount),
       };
-      lot.quantity -= take;
-      remaining -= take;
-      if (lot.quantity <= EPS) state.feePool.shift();
     }
+    for (let idx = state.feePool.length - 1; idx >= 0; idx--) {
+      const allocation = state.feePool[idx].allocation;
+      if (allocation.amount <= 0 && !allocation.missingBroker && !allocation.unknownBroker) {
+        state.feePool.splice(idx, 1);
+      }
+    }
+    if (fraction >= 1) state.feePool.length = 0;
     return allocations;
   };
   const feesOf = (allocations: BrokerFeeAllocation[]) =>
@@ -756,7 +765,7 @@ export function analyzeDerivatives(
           (state.avgPremium * Math.abs(state.openQuantity) + amount) / Math.abs(newQuantity);
         state.openQuantity = newQuantity;
         state.closedAt = null;
-        pushFeePool(state, quantity, tradeFee);
+        pushFeePool(state, tradeFee);
         return;
       }
       // Zeragem (parcial ou total) contra a posição aberta.
@@ -765,10 +774,10 @@ export function analyzeDerivatives(
       const grossResult = wasLong
         ? (premium - state.avgPremium) * closeQty
         : (state.avgPremium - premium) * closeQty;
-      // Zeragem reconhece as duas pernas: abertura (pool FIFO) + esta.
+      // Zeragem reconhece as duas pernas: abertura (pool, prêmio médio) + esta.
       const closingFee = scaleAllocation(tradeFee, quantity > EPS ? closeQty / quantity : 1);
       const feeAllocations = [
-        ...consumeFeePool(state, closeQty),
+        ...consumeFeePool(state, closeQty, Math.abs(state.openQuantity)),
         ...(closingFee ? [closingFee] : []),
       ];
       const fees = feesOf(feeAllocations);
@@ -802,7 +811,6 @@ export function analyzeDerivatives(
         state.closedAt = null;
         pushFeePool(
           state,
-          remainder,
           scaleAllocation(tradeFee, quantity > EPS ? remainder / quantity : 0)
         );
       }
@@ -955,7 +963,7 @@ export function analyzeDerivatives(
     // Exercício reconhece a taxa da perna de abertura da opção no mês
     // do exercício (a taxa do exercício em si quem calcula é o IR, pelo
     // volume financeiro da liquidação e modo da corretora).
-    const feeAllocations = consumeFeePool(state, quantity);
+    const feeAllocations = consumeFeePool(state, quantity, seriesWork.remaining);
     const exercise: DerivativeExercise = {
       stockOperationId: entry.op.id ?? null,
       date: entry.date,
@@ -1167,7 +1175,7 @@ export function analyzeDerivatives(
         const dustQty = seriesWork.remaining;
         const grossResult = long ? -state.avgPremium * dustQty : state.avgPremium * dustQty;
         // Pó reconhece a taxa da perna de abertura no mês do vencimento.
-        const feeAllocations = consumeFeePool(state, dustQty);
+        const feeAllocations = consumeFeePool(state, dustQty, dustQty);
         const fees = feesOf(feeAllocations);
         const event: DerivativeRealizedEvent = {
           date: expiry,

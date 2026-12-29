@@ -806,6 +806,11 @@ export function isValidCachedOperation(
     isOptionalEnum(op.incomeKind, INCOME_KIND_SET) &&
     isOptionalEnum(op.adjustMode, ADJUST_MODE_SET) &&
     isOptionalEnum(op.source, OPERATION_SOURCE_SET) &&
+    // Corretora: id válido só em compra/venda/opção; resto é dado podre.
+    (isNullOrAbsent(op, 'brokerId') ||
+      ((op.type === 'buy' || op.type === 'sell' || op.type === 'derivative') &&
+        typeof op.brokerId === 'string' &&
+        /^[A-Za-z0-9_-]{1,64}$/.test(op.brokerId))) &&
     isValidCachedDerivativeFields(op) &&
     isOptionalString(op.externalId) &&
     (op.quotaDate === undefined || op.quotaDate === null || isIsoDay(op.quotaDate)) &&

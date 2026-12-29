@@ -148,12 +148,20 @@ export interface InitialOperationPayload {
   amount: number;
   /** Tesouro: taxa contratada da compra em % a.a. */
   contractedRate?: number | null;
+  /** Corretora da primeira compra (ação/ETF/FII); null = sem corretora */
+  brokerId?: string | null;
 }
 
 interface InvestmentAssetModalProps {
   asset?: Investment | null;
   /** Impede trocar o tipo quando já existem operações lançadas */
   lockType?: boolean;
+  /** Corretoras configuradas em Ajustes (taxa estimada no DARF) */
+  brokers?: BrokerFeeConfig[];
+  /** Última corretora usada: pré-selecionada na primeira compra */
+  defaultBrokerId?: string | null;
+  /** Falha ao carregar as corretoras (aviso próprio, ≠ nenhuma cadastrada) */
+  brokersError?: string | null;
   onClose: () => void;
   onSubmit: (payload: AssetFormPayload, initialOperation?: InitialOperationPayload) => Promise<void>;
 }
@@ -161,6 +169,9 @@ interface InvestmentAssetModalProps {
 export function InvestmentAssetModal({
   asset,
   lockType = false,
+  brokers = [],
+  defaultBrokerId = null,
+  brokersError = null,
   onClose,
   onSubmit,
 }: InvestmentAssetModalProps) {
@@ -181,6 +192,8 @@ export function InvestmentAssetModal({
   const [initialPrice, setInitialPrice] = useState('');
   const [initialAmount, setInitialAmount] = useState('');
   const [initialRate, setInitialRate] = useState('');
+  // Primeira compra: última corretora usada pré-selecionada.
+  const [initialBrokerId, setInitialBrokerId] = useState(defaultBrokerId ?? '');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -493,6 +506,7 @@ export function InvestmentAssetModal({
             quantity,
             unitPrice,
             amount: Math.round(quantity * unitPrice * 100) / 100,
+            brokerId: initialBrokerId || null,
           };
         }
       } else if (isTesouro && (initialQuantity.trim() || initialAmount.trim() || initialRate.trim())) {
@@ -1303,6 +1317,41 @@ export function InvestmentAssetModal({
               </div>
             )}
 
+            {info.usesQuotes && (
+              <div>
+                <label htmlFor="investment-initial-broker" className={labelClass}>
+                  Corretora
+                </label>
+                <select
+                  id="investment-initial-broker"
+                  value={initialBrokerId}
+                  onChange={(e) => setInitialBrokerId(e.target.value)}
+                  className={inputClass}
+                >
+                  <option value="">Sem corretora (taxa estimada zero no DARF)</option>
+                  {initialBrokerId && !brokers.some((broker) => broker.id === initialBrokerId) && (
+                    <option value={initialBrokerId}>
+                      {initialBrokerId} (fora da configuração de Ajustes)
+                    </option>
+                  )}
+                  {brokers.map((broker) => (
+                    <option key={broker.id} value={broker.id}>
+                      {broker.name}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
+                  {brokersError
+                    ? brokersError
+                    : brokers.length === 0
+                      ? 'Nenhuma corretora cadastrada: cadastre as taxas em Ajustes → Corretoras e taxas. Sem corretora, o DARF estima taxa zero e avisa.'
+                      : defaultBrokerId && initialBrokerId === defaultBrokerId
+                        ? 'Pré-selecionada a última corretora usada. A taxa configurada entra na estimativa do IR/DARF.'
+                        : 'A taxa configurada em Ajustes entra na estimativa do IR/DARF.'}
+                </p>
+              </div>
+            )}
+
             {initialTotal > 0 && (
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Total da compra:{' '}
@@ -1391,6 +1440,8 @@ interface InvestmentOperationModalProps {
   brokers?: BrokerFeeConfig[];
   /** Última corretora usada: pré-selecionada em lançamento manual novo */
   defaultBrokerId?: string | null;
+  /** Falha ao carregar as corretoras (aviso próprio, ≠ nenhuma cadastrada) */
+  brokersError?: string | null;
   onClose: () => void;
   onSubmit: (payload: OperationFormPayload) => Promise<void>;
 }
@@ -1406,6 +1457,7 @@ export function InvestmentOperationModal({
   fixedIncomeQuotaPreview,
   brokers = [],
   defaultBrokerId = null,
+  brokersError = null,
   onClose,
   onSubmit,
 }: InvestmentOperationModalProps) {
@@ -2141,11 +2193,13 @@ export function InvestmentOperationModal({
               ))}
             </select>
             <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
-              {brokers.length === 0
-                ? 'Nenhuma corretora cadastrada: cadastre as taxas em Ajustes → Corretoras e taxas. Sem corretora, o DARF estima taxa zero e avisa.'
-                : !operation && defaultBrokerId && brokerId === defaultBrokerId
-                  ? 'Pré-selecionada a última corretora usada. A taxa configurada entra na estimativa do IR/DARF.'
-                  : 'A taxa configurada em Ajustes entra na estimativa do IR/DARF.'}
+              {brokersError
+                ? brokersError
+                : brokers.length === 0
+                  ? 'Nenhuma corretora cadastrada: cadastre as taxas em Ajustes → Corretoras e taxas. Sem corretora, o DARF estima taxa zero e avisa.'
+                  : !operation && defaultBrokerId && brokerId === defaultBrokerId
+                    ? 'Pré-selecionada a última corretora usada. A taxa configurada entra na estimativa do IR/DARF.'
+                    : 'A taxa configurada em Ajustes entra na estimativa do IR/DARF.'}
             </p>
           </div>
         )}

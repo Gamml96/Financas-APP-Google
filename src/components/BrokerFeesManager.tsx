@@ -65,6 +65,9 @@ export function BrokerFeesManager() {
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Falha de CARREGAMENTO é aviso próprio (≠ nenhuma cadastrada) e
+  // trava o salvar: gravar por cima apagaria as corretoras salvas.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const dirtyRef = useRef(false);
   const lastBrokerIdRef = useRef<string | null>(null);
@@ -88,11 +91,14 @@ export function BrokerFeesManager() {
         if (!dirtyRef.current) {
           setDrafts(normalizeBrokerFees(data?.brokerFees).map(draftFromConfig));
         }
+        setLoadError(null);
         setLoading(false);
       },
       () => {
         setLoading(false);
-        setError('Não consegui carregar as corretoras salvas.');
+        setLoadError(
+          'Não consegui carregar as corretoras salvas — isto não quer dizer que não há nenhuma cadastrada. Confira a conexão e recarregue a tela; salvar está travado para não apagar a configuração existente.'
+        );
       }
     );
   }, []);
@@ -143,7 +149,7 @@ export function BrokerFeesManager() {
 
   const handleSave = async () => {
     const uid = auth.currentUser?.uid;
-    if (!uid || saving) return;
+    if (!uid || saving || loadError) return;
     const usedIds = new Set(drafts.map((draft) => draft.id).filter(Boolean));
     const configs: BrokerFeeConfig[] = [];
     for (const draft of drafts) {
@@ -211,7 +217,12 @@ export function BrokerFeesManager() {
         confira com a nota de corretagem. Operação sem corretora entra com taxa zero e aviso no DARF.
       </p>
 
-      {drafts.length === 0 && (
+      {loadError && (
+        <p className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-900/20 border border-amber-100 dark:border-amber-900/40 rounded-xl p-2.5">
+          {loadError}
+        </p>
+      )}
+      {!loadError && drafts.length === 0 && (
         <p className="text-xs text-slate-400 dark:text-slate-500">
           Nenhuma corretora cadastrada. Adicione uma ou use a sugestão abaixo.
         </p>
@@ -361,7 +372,7 @@ export function BrokerFeesManager() {
       <button
         type="button"
         onClick={() => void handleSave()}
-        disabled={saving || !dirty}
+        disabled={saving || !dirty || Boolean(loadError)}
         className="w-full bg-indigo-600 text-white py-3 rounded-xl text-sm font-bold hover:bg-indigo-700 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
       >
         {saving && <Loader2 className="w-4 h-4 animate-spin" />}

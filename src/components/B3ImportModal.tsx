@@ -37,6 +37,8 @@ interface B3ImportModalProps {
   brokers?: BrokerFeeConfig[];
   /** Última corretora usada: sugestão inicial, confirmada por arquivo. */
   defaultBrokerId?: string | null;
+  /** Falha ao carregar as corretoras (aviso próprio, ≠ nenhuma cadastrada) */
+  brokersError?: string | null;
   /** Grava as propostas aprovadas (cria ativo quando necessário). */
   onApprove: (
     proposals: B3Proposal[],
@@ -158,6 +160,7 @@ export function B3ImportModal({
   onClose,
   brokers = [],
   defaultBrokerId = null,
+  brokersError = null,
   onApprove,
 }: B3ImportModalProps) {
   const [proposals, setProposals] = useState<B3Proposal[] | null>(null);
@@ -382,11 +385,13 @@ export function B3ImportModal({
                   {institutions.length > 0
                     ? ` Instituição no extrato: ${institutions.join(', ')}.`
                     : ''}
-                  {brokers.length === 0
-                    ? ' Nenhuma corretora cadastrada: cadastre as taxas em Ajustes → Corretoras e taxas.'
-                    : defaultBrokerId && brokerId === defaultBrokerId
-                      ? ' Sugestão: última corretora usada — confira antes de aprovar.'
-                      : ''}
+                  {brokersError
+                    ? ` ${brokersError}`
+                    : brokers.length === 0
+                      ? ' Nenhuma corretora cadastrada: cadastre as taxas em Ajustes → Corretoras e taxas.'
+                      : defaultBrokerId && brokerId === defaultBrokerId
+                        ? ' Sugestão: última corretora usada — confira antes de aprovar.'
+                        : ''}
                 </p>
               </div>
               <div className="flex items-center gap-2 text-xs">

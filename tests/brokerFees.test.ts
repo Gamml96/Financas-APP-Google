@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   brokerIdFromName,
   classicBovespaExerciseFee,
+  exerciseFeeAllocationsForSettlement,
   formatBrokerFeeInput,
   lastUsedBrokerId,
   normalizeBrokerFees,
@@ -375,6 +376,106 @@ describe('DARF com taxas por corretora', () => {
     ]);
   });
 
+
+  it('exercício de duas séries numa liquidação só: taxa uma vez, fatiada', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'BBAS3')],
+      [
+        op('a', 'buy', '2025-01-13', 1000, 20000),
+        optionOp('a', 'BBASK219', 'sell', '2025-10-20', 100, 300),
+        optionOp('a', 'BBASK220', 'sell', '2025-10-20', 100, 300),
+        op('a', 'sell', '2025-11-25', 200, 4390),
+      ],
+      '2025-12-15',
+      [broker]
+    );
+    const nov = months.find((m) => m.month === '2025-11')!;
+    const sales = nov.sales.filter((sale) => sale.category === 'exercise');
+    expect(sales).toHaveLength(2);
+    // Taxa fixa de exercício R$ 6 uma vez por liquidação (3 + 3),
+    // não R$ 6 por série alocada.
+    for (const sale of sales) expect(sale.result).toBe(487);
+    // 6 exercício + 4 + 4 aberturas + 2 da taxa de compra no custo médio
+    expect(nov.totalFees).toBe(16);
+  });
+
+  it('exercício clássico: tabela sobre o volume total da liquidação', () => {
+    const slices = exerciseFeeAllocationsForSettlement(
+      [classicBroker],
+      classicBroker.id,
+      [2190, 2190],
+      'op-x'
+    );
+    // Tabela sobre 4.380 = 0,5% + 25,21 = 47,11 (não 2x sobre 2.190);
+    // fatias somam exatamente a taxa da liquidação.
+    expect(slices.map((slice) => slice.amount)).toEqual([23.56, 23.55]);
+
+    const months = computeTaxMonths(
+      [asset('a', 'BBAS3')],
+      [
+        op('a', 'buy', '2025-01-13', 1000, 20000, { brokerId: classicBroker.id }),
+        optionOp('a', 'BBASK219', 'sell', '2025-10-20', 100, 300, { brokerId: classicBroker.id }),
+        optionOp('a', 'BBASK220', 'sell', '2025-10-20', 100, 300, { brokerId: classicBroker.id }),
+        op('a', 'sell', '2025-11-25', 200, 4390, { brokerId: classicBroker.id }),
+      ],
+      '2025-12-15',
+      [classicBroker]
+    );
+    const nov = months.find((m) => m.month === '2025-11')!;
+    // Tabela sobre 4.390 = 47,16 + aberturas 8 + compra no custo 2
+    expect(nov.totalFees).toBeCloseTo(57.16, 2);
+  });
+
+  it('taxa capitalizada exibida segue o custo médio, não FIFO', () => {
+    const other: BrokerFeeConfig = { ...broker, id: 'xp', name: 'XP', equityFee: 20 };
+    const months = computeTaxMonths(
+      [asset('a', 'PETR4')],
+      [
+        op('a', 'buy', '2026-01-12', 100, 1000),
+        op('a', 'buy', '2026-01-13', 100, 1000, { brokerId: 'xp' }),
+        op('a', 'sell', '2026-02-12', 100, 1500),
+        op('a', 'sell', '2026-03-12', 100, 1500),
+      ],
+      undefined,
+      [broker, other]
+    );
+    const feb = months.find((m) => m.month === '2026-02')!;
+    // Custo médio 2.030/200: venda de metade reconhece metade das
+    // taxas de compra (5 BTG + 10 XP), não os 10 do lote mais antigo.
+    expect(feb.sales[0].cost).toBe(1015);
+    expect(feb.sales[0].result).toBe(475);
+    expect(feb.sales[0].fees).toBe(25);
+    expect(feb.brokerFees).toEqual([
+      { brokerId: 'btg-necton', brokerName: 'BTG/Necton', amount: 15 },
+      { brokerId: 'xp', brokerName: 'XP', amount: 10 },
+    ]);
+    const mar = months.find((m) => m.month === '2026-03')!;
+    expect(mar.sales[0].fees).toBe(25);
+    expect(mar.totalFees).toBe(25);
+  });
+
+  it('taxa de abertura de opção segue o prêmio médio, não FIFO', () => {
+    const other: BrokerFeeConfig = { ...broker, id: 'xp', name: 'XP', optionFee: 10 };
+    const months = computeTaxMonths(
+      [asset('a', 'BBAS3')],
+      [
+        optionOp('a', 'BBASK219', 'sell', '2025-10-20', 100, 1000),
+        optionOp('a', 'BBASK219', 'sell', '2025-10-21', 100, 1000, { brokerId: 'xp' }),
+        optionOp('a', 'BBASK219', 'buy', '2025-11-10', 100, 400),
+      ],
+      '2025-11-15',
+      [broker, other]
+    );
+    const nov = months.find((m) => m.month === '2025-11')!;
+    // Fecha metade da posição: metade das aberturas (2 + 5) + zeragem 4
+    expect(nov.sales[0].result).toBe(589);
+    expect(nov.sales[0].fees).toBe(11);
+    expect(nov.brokerFees).toEqual([
+      { brokerId: 'btg-necton', brokerName: 'BTG/Necton', amount: 6 },
+      { brokerId: 'xp', brokerName: 'XP', amount: 5 },
+    ]);
+  });
+
   it('day trade em corretoras diferentes avisa (tratado como day trade)', () => {
     const other: BrokerFeeConfig = { ...broker, id: 'xp', name: 'XP' };
     const months = computeTaxMonths(
@@ -430,6 +531,31 @@ describe('persistência e API do brokerId', () => {
     expect(rules).toContain('function isValidBrokerFee(broker)');
     expect(rules).toContain("broker.exerciseFeeMode in ['fixed', 'bovespa_classic']");
     expect(rules).toContain('isValidUserSettings(request.resource.data)');
+    // Update valida só o campo alterado (brokerFees legado não trava
+    // outras escritas) e o dono pode deletar o próprio userSettings.
+    expect(rules).toContain('function isValidUserSettingsUpdate()');
+    expect(rules).toContain('affectedKeys()');
+    expect(rules).toContain('allow delete: if isOwner(userId) && isAuthorized();');
+    expect(rules).not.toContain('allow write: if isOwner(userId)');
+  });
+
+  it('primeira compra na criação do ativo tem seletor de corretora (última usada)', () => {
+    const modals = readFileSync(
+      new URL('../src/components/InvestmentModals.tsx', import.meta.url),
+      'utf8'
+    );
+    expect(modals).toContain('id="investment-initial-broker"');
+    expect(modals).toContain('useState(defaultBrokerId');
+    expect(modals).toContain('brokerId: initialBrokerId || null');
+    const view = readFileSync(
+      new URL('../src/components/InvestmentsView.tsx', import.meta.url),
+      'utf8'
+    );
+    expect(view).toContain('convertedInitial.brokerId');
+    expect(view).toContain('brokersError={brokersLoadError}');
+    // Falha ao carregar corretoras: aviso próprio, sem zerar a lista.
+    expect(view).toContain('Não consegui carregar as corretoras de Ajustes');
+    expect(view).not.toContain('setBrokers([]);\n        setStoredLastBrokerId(null);');
   });
 
   it('API: brokerId cria/preserva/limpa e rejeita tipo sem taxa ou id inválido', async () => {
