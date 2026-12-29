@@ -367,7 +367,7 @@ export function estimateFixedIncome(
   }
 
   for (const op of flows) {
-    if (op.type === 'adjust') continue;
+    if (op.type === 'adjust' || op.type === 'income') continue;
     const amount = Math.abs(Number(op.amount) || 0);
     if (!Number.isFinite(amount) || amount <= 0) continue;
     const rawStart = toIsoDate(op.date);
@@ -428,7 +428,7 @@ export function estimateFixedIncomeQuotas(
 
   const entries: Array<{ type: 'buy' | 'sell'; amount: number; effectiveDate: string }> = [];
   for (const op of anchorInfo ? sorted.slice(anchorInfo.index + 1) : sorted) {
-    if (op.type === 'adjust') continue;
+    if (op.type === 'adjust' || op.type === 'income') continue;
     const amount = Math.abs(Number(op.amount) || 0);
     if (!Number.isFinite(amount) || amount <= 0) continue;
     const rawDate = toIsoDate(op.date);

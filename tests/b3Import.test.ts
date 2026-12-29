@@ -1,0 +1,372 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildB3Proposals,
+  classifyB3Movement,
+  parseB3Date,
+  parseB3Number,
+  parseB3Product,
+} from '../src/services/b3Import';
+import { isApprovable } from '../src/components/B3ImportModal';
+import {
+  computeAssetMetrics,
+  computePosition,
+  type Investment,
+  type InvestmentOperation,
+} from '../src/services/investments';
+import { buildAssetPerformance } from '../api/_lib/performance';
+import { buildPerformanceInputs, type HistoryPayload } from '../src/services/performanceData';
+import { parseOperationDraft } from '../api/v1';
+
+const petr: Investment = {
+  id: 'petr1',
+  userId: 'u1',
+  name: 'PETR4',
+  ticker: 'PETR4',
+  type: 'stock',
+};
+const tesouro: Investment = {
+  id: 'tes1',
+  userId: 'u1',
+  name: 'Tesouro Selic 2029',
+  type: 'fixed_income',
+  tesouro: { family: 'selic', maturity: '2029-03-01' },
+};
+
+function existingOp(partial: Partial<InvestmentOperation>): InvestmentOperation {
+  return {
+    id: 'op1',
+    userId: 'u1',
+    investmentId: 'petr1',
+    type: 'buy',
+    date: new Date(2026, 0, 5, 12),
+    quantity: 100,
+    unitPrice: 35.5,
+    amount: 3550,
+    ...partial,
+  };
+}
+
+/** Fixture sintética no formato conhecido do extrato de movimentações B3. */
+const rows: Array<Record<string, unknown>> = [
+  {
+    Data: '05/01/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Transferência - Liquidação',
+    Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 100,
+    'Preço unitário': '35,50',
+    'Valor da Operação': '3.550,00',
+  },
+  {
+    Data: '20/03/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Dividendo',
+    Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 100,
+    'Preço unitário': '0,85',
+    'Valor da Operação': '85,00',
+  },
+  {
+    Data: '15/04/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Juros Sobre Capital Próprio',
+    Produto: 'BBAS3 - BANCO DO BRASIL S.A.',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 50,
+    'Preço unitário': '0,40',
+    'Valor da Operação': '20,00',
+  },
+  {
+    Data: '10/05/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Rendimento',
+    Produto: 'HGLG11 - CSHG LOGISTICA FII',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 10,
+    'Preço unitário': '1,10',
+    'Valor da Operação': '11,00',
+  },
+  {
+    Data: '02/06/2026',
+    'Entrada/Saída': 'Saída',
+    Movimentação: 'Transferência - Liquidação',
+    Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 40,
+    'Preço unitário': '38,00',
+    'Valor da Operação': '1.520,00',
+  },
+  {
+    Data: '03/06/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Transferência',
+    Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+    Instituição: 'BTG PACTUAL',
+    Quantidade: 60,
+    'Preço unitário': '-',
+    'Valor da Operação': '-',
+  },
+  {
+    Data: '04/06/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Bonificação em Ativos',
+    Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 5,
+    'Preço unitário': '-',
+    'Valor da Operação': '-',
+  },
+  {
+    Data: '05/06/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Compra',
+    Produto: 'Tesouro Selic 2029',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: '0,35',
+    'Preço unitário': '15.000,00',
+    'Valor da Operação': '5.250,00',
+  },
+  {
+    Data: '06/06/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Compra',
+    Produto: 'Tesouro IPCA+ 2032',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: '1,00',
+    'Preço unitário': '3.000,00',
+    'Valor da Operação': '3.000,00',
+  },
+  {
+    Data: '07/06/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Aplicação',
+    Produto: 'CDB - BANCO EXEMPLO S.A.',
+    Instituição: 'BANCO EXEMPLO',
+    Quantidade: 1,
+    'Preço unitário': '10.000,00',
+    'Valor da Operação': '10.000,00',
+  },
+];
+
+describe('parse B3', () => {
+  it('número e data em padrão BR', () => {
+    expect(parseB3Number('1.234,56')).toBe(1234.56);
+    expect(parseB3Number('-')).toBe(0);
+    expect(parseB3Number(42.5)).toBe(42.5);
+    expect(parseB3Date('05/01/2026')).toBe('2026-01-05');
+    expect(parseB3Date(new Date(2026, 0, 5, 12))).toBe('2026-01-05');
+  });
+
+  it('produto -> ticker/classe/Tesouro/renda fixa', () => {
+    expect(parseB3Product('PETR4 - PETROBRAS')).toMatchObject({ ticker: 'PETR4', type: 'stock' });
+    expect(parseB3Product('HGLG11 - CSHG LOG')).toMatchObject({ ticker: 'HGLG11', type: 'fii' });
+    expect(parseB3Product('BOVA11 - ISHARES')).toMatchObject({ ticker: 'BOVA11', type: 'etf' });
+    expect(parseB3Product('Tesouro Selic 2029')).toMatchObject({
+      tesouroFamily: 'selic',
+      tesouroYear: 2029,
+    });
+    expect(parseB3Product('CDB - BANCO X').type).toBe('fixed_income');
+    expect(parseB3Product('COISA ESTRANHA').uncertain).toBeTruthy();
+  });
+
+  it('classificação de movimentações', () => {
+    expect(classifyB3Movement('Dividendo', 'Entrada')).toEqual({
+      kind: 'income',
+      incomeKind: 'dividend',
+    });
+    expect(classifyB3Movement('Transferência - Liquidação', 'Saída').kind).toBe('sell');
+    expect(classifyB3Movement('Transferência', 'Entrada').kind).toBe('transfer');
+    expect(classifyB3Movement('Desdobramento', 'Entrada').kind).toBe('other');
+  });
+});
+
+describe('fila de propostas', () => {
+  it('classifica, casa ativo existente, cria novo e ignora com motivo', () => {
+    const proposals = buildB3Proposals(rows, [petr, tesouro], [existingOp({})]);
+    const byRow = new Map(proposals.map((p) => [p.rowIndex, p]));
+
+    // Compra já cadastrada = duplicado provável
+    expect(byRow.get(0)?.status).toBe('duplicate');
+    // Dividendo novo no ativo existente
+    expect(byRow.get(1)).toMatchObject({
+      status: 'new',
+      kind: 'income',
+      incomeKind: 'dividend',
+      assetId: 'petr1',
+      amount: 85,
+    });
+    // JCP de ativo inexistente cria o ativo ao aprovar
+    expect(byRow.get(2)?.status).toBe('new');
+    expect(byRow.get(2)?.newAsset).toMatchObject({ ticker: 'BBAS3', type: 'stock' });
+    // Rendimento de FII novo
+    expect(byRow.get(3)).toMatchObject({ status: 'new', incomeKind: 'fund_income' });
+    expect(byRow.get(3)?.newAsset?.type).toBe('fii');
+    // Venda por liquidação
+    expect(byRow.get(4)).toMatchObject({ status: 'new', kind: 'sell', assetId: 'petr1' });
+    // Transferência e bonificação ignoradas com motivo
+    expect(byRow.get(5)?.status).toBe('ignored');
+    expect(byRow.get(6)?.status).toBe('ignored');
+    // Tesouro existente casa por família/ano
+    expect(byRow.get(7)).toMatchObject({ status: 'new', assetId: 'tes1' });
+    // Tesouro sem cadastro: revisão (vencimento exato não vem no arquivo)
+    expect(byRow.get(8)?.status).toBe('review');
+    expect(isApprovable(byRow.get(8)!)).toBe(false);
+    // CDB cria renda fixa nova
+    expect(byRow.get(9)?.status).toBe('new');
+    expect(byRow.get(9)?.newAsset?.type).toBe('fixed_income');
+  });
+
+  it('deduplica provento existente e linha repetida no arquivo', () => {
+    const income = existingOp({
+      id: 'op-inc',
+      type: 'income',
+      incomeKind: 'dividend',
+      date: new Date(2026, 2, 20, 12),
+      quantity: 100,
+      unitPrice: 0.85,
+      amount: 85,
+    });
+    const proposals = buildB3Proposals([rows[1], rows[1]], [petr], [income]);
+    expect(proposals[0].status).toBe('duplicate');
+    expect(proposals[1].status).toBe('duplicate');
+  });
+
+  it('cabeçalhos com caixa/acento diferentes também casam', () => {
+    const proposals = buildB3Proposals(
+      [
+        {
+          DATA: '20/03/2026',
+          'ENTRADA/SAIDA': 'Entrada',
+          MOVIMENTACAO: 'Dividendo',
+          PRODUTO: 'PETR4 - PETROBRAS',
+          INSTITUICAO: 'XP',
+          QUANTIDADE: 100,
+          'PRECO UNITARIO': '0,85',
+          'VALOR DA OPERACAO': '85,00',
+        },
+      ],
+      [petr],
+      []
+    );
+    expect(proposals[0]).toMatchObject({ status: 'new', kind: 'income', amount: 85 });
+  });
+});
+
+describe('provento no modelo', () => {
+  const ops: InvestmentOperation[] = [
+    existingOp({}),
+    existingOp({
+      id: 'inc1',
+      type: 'income',
+      incomeKind: 'dividend',
+      date: new Date(2026, 2, 20, 12),
+      quantity: 0,
+      unitPrice: 0,
+      amount: 85,
+    }),
+    existingOp({
+      id: 'inc2',
+      type: 'income',
+      incomeKind: 'jcp',
+      date: new Date(2025, 11, 20, 12),
+      quantity: 0,
+      unitPrice: 0,
+      amount: 40,
+    }),
+  ];
+
+  it('não mexe em quantidade, custo nem preço médio', () => {
+    const position = computePosition(petr, ops);
+    expect(position.quantity).toBe(100);
+    expect(position.invested).toBe(3550);
+    expect(position.averagePrice).toBe(35.5);
+  });
+
+  it('métricas: recebido no ano, total e yield on cost', () => {
+    const metrics = computeAssetMetrics(petr, ops, 38, { todayIso: '2026-12-28' });
+    expect(metrics.incomeYear).toBe(85);
+    expect(metrics.incomeTotal).toBe(125);
+    expect(metrics.yieldOnCostPct).toBeCloseTo((85 / 3550) * 100, 6);
+  });
+
+  it('rentabilidade: provento é retorno do dia, sem dupla contagem', () => {
+    // Compra 100 x R$ 10; preço cai de 10 para 9 no dia do dividendo de
+    // R$ 100 (R$ 1/ação): retorno total do dia = 0, não -10% nem +10%.
+    const perf = buildAssetPerformance(
+      {
+        id: 'a1',
+        type: 'stock',
+        operations: [
+          { type: 'buy', date: '2026-01-05', quantity: 100, amount: 1000, unitPrice: 10 },
+          { type: 'income', date: '2026-01-07', quantity: 0, amount: 100 },
+        ],
+        prices: [
+          { date: '2026-01-05', price: 10 },
+          { date: '2026-01-06', price: 10 },
+          { date: '2026-01-07', price: 9 },
+        ],
+      },
+      '2026-01-05',
+      '2026-01-07'
+    );
+    const last = perf.daily[perf.daily.length - 1];
+    expect(last.dailyReturn).toBeCloseTo(0, 6);
+    expect(last.value).toBe(900);
+    // Aportado líquido cai pelo provento: ganho = valor - aportado = 0.
+    expect(last.netContributed).toBe(900);
+    expect(last.index).toBeCloseTo(100, 4);
+  });
+
+  it('com provento registrado, performanceData não passa adjclose', () => {
+    const history: HistoryPayload = {
+      series: {
+        PETR4: {
+          points: [['2026-01-05', 35.5]],
+          returnPoints: [['2026-01-05', 30]],
+          adjusted: true,
+        },
+      },
+      funds: {},
+      tesouro: {},
+      errors: [],
+    };
+    const withIncome = buildPerformanceInputs(
+      [petr],
+      new Map([['petr1', ops]]),
+      history,
+      null,
+      '2026-01-01',
+      '2026-12-28'
+    );
+    expect(withIncome.inputs[0].returnPrices).toEqual([]);
+    const withoutIncome = buildPerformanceInputs(
+      [petr],
+      new Map([['petr1', [existingOp({})]]]),
+      history,
+      null,
+      '2026-01-01',
+      '2026-12-28'
+    );
+    expect(withoutIncome.inputs[0].returnPrices).toHaveLength(1);
+  });
+
+  it('API: draft de provento só com valor + incomeKind', async () => {
+    const asset = { ...petr, nickname: null, ticker: 'PETR4' };
+    const draft = await parseOperationDraft(asset as never, null, {
+      type: 'income',
+      date: '2026-03-20',
+      amount: 85,
+      incomeKind: 'dividend',
+    });
+    expect(draft).toMatchObject({ type: 'income', amount: 85, incomeKind: 'dividend' });
+    await expect(
+      parseOperationDraft(asset as never, null, {
+        type: 'income',
+        amount: 85,
+        incomeKind: 'errado',
+      })
+    ).rejects.toThrow(/incomeKind/);
+  });
+});

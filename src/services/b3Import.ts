@@ -1,0 +1,422 @@
+/**
+ * Importação do extrato de movimentações da Área do Investidor B3.
+ *
+ * Parser puro (linhas já lidas do Excel pelo SheetJS) + classificação +
+ * deduplicação contra o que já existe, gerando uma FILA DE PROPOSTAS.
+ * Nada aqui grava: a tela mostra cada item (novo, duplicado provável,
+ * revisão manual, ignorado) e só grava o que Gabriel aprovar.
+ *
+ * Formato conhecido do arquivo (cabeçalhos podem variar de caixa/acento):
+ * Data | Entrada/Saída | Movimentação | Produto | Instituição |
+ * Quantidade | Preço unitário | Valor da Operação
+ */
+
+import {
+  toIsoDate,
+  type IncomeKind,
+  type Investment,
+  type InvestmentOperation,
+  type InvestmentType,
+} from './investments';
+import { normalizeTicker } from './investmentQuotes';
+import { isValidTesouroBondRef, type TesouroBondRef } from './tesouro';
+
+export type B3ProposalKind = 'buy' | 'sell' | 'income' | 'transfer' | 'other';
+export type B3ProposalStatus = 'new' | 'duplicate' | 'review' | 'ignored';
+
+export interface B3NewAssetDraft {
+  name: string;
+  ticker?: string;
+  type: InvestmentType;
+  tesouro?: TesouroBondRef | null;
+  notes?: string;
+}
+
+export interface B3Proposal {
+  /** Índice da linha no arquivo (estável dentro da importação) */
+  rowIndex: number;
+  status: B3ProposalStatus;
+  kind: B3ProposalKind;
+  /** YYYY-MM-DD */
+  date: string;
+  product: string;
+  movement: string;
+  institution: string;
+  quantity: number;
+  unitPrice: number;
+  amount: number;
+  incomeKind?: IncomeKind;
+  /** Ativo existente casado (ticker/Tesouro/nome), quando houver */
+  assetId?: string;
+  assetLabel?: string;
+  /** Rascunho de ativo a criar ao aprovar, quando não existe */
+  newAsset?: B3NewAssetDraft;
+  /** Motivo legível para duplicate/review/ignored */
+  reason?: string;
+}
+
+function normalizeText(value: unknown): string {
+  return String(value ?? '')
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function headerKey(value: string): string {
+  return normalizeText(value).replace(/[^a-z0-9]/g, '');
+}
+
+const HEADER_ALIASES: Record<string, string[]> = {
+  date: ['data', 'datamovimentacao', 'dataliquidacao', 'dataoperacao'],
+  direction: ['entradasaida', 'entradaousaida', 'tipo'],
+  movement: ['movimentacao', 'tipomovimentacao', 'historico', 'descricao'],
+  product: ['produto', 'ativo', 'papel', 'titulo'],
+  institution: ['instituicao', 'corretora', 'banco', 'custodiante'],
+  quantity: ['quantidade', 'qtd', 'quantidadeativos'],
+  unitPrice: ['precounitario', 'preco', 'valorunitario', 'pu'],
+  amount: ['valordaoperacao', 'valoroperacao', 'valortotal', 'valor'],
+};
+
+function pickField(row: Record<string, unknown>, field: string): unknown {
+  const aliases = HEADER_ALIASES[field];
+  for (const key of Object.keys(row)) {
+    if (aliases.includes(headerKey(key))) return row[key];
+  }
+  return undefined;
+}
+
+/** Número em padrão BR ("1.234,56"), simples ou já numérico da planilha. */
+export function parseB3Number(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  const cleaned = String(value ?? '')
+    .replace(/[R$\s]/g, '')
+    .trim();
+  if (!cleaned || cleaned === '-') return 0;
+  const negative = cleaned.startsWith('-') || /^\(.*\)$/.test(cleaned);
+  const digits = cleaned.replace(/[()\-]/g, '');
+  const parsed = digits.includes(',')
+    ? Number(digits.replace(/\./g, '').replace(',', '.'))
+    : Number(digits);
+  if (!Number.isFinite(parsed)) return 0;
+  return negative ? -parsed : parsed;
+}
+
+/** Data da planilha (Date, dd/mm/aaaa ou aaaa-mm-dd) -> YYYY-MM-DD. */
+export function parseB3Date(value: unknown): string {
+  if (value instanceof Date && !isNaN(value.getTime())) return toIsoDate(value);
+  const text = String(value ?? '').trim();
+  const br = text.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+  if (br) {
+    return `${br[3]}-${br[2].padStart(2, '0')}-${br[1].padStart(2, '0')}`;
+  }
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  return '';
+}
+
+const KNOWN_ETFS = new Set([
+  'BOVA11', 'IVVB11', 'SMAL11', 'HASH11', 'BOVV11', 'XBOV11', 'PIBB11',
+  'ECOO11', 'GOVE11', 'MATB11', 'FIND11', 'ISUS11', 'DIVO11', 'SPXI11',
+  'NASD11', 'EURP11', 'ASIA11', 'USTK11', 'TECK11', 'QBTC11', 'ETHE11',
+]);
+
+export interface ParsedProduct {
+  ticker?: string;
+  type?: InvestmentType;
+  tesouroFamily?: TesouroBondRef['family'];
+  tesouroYear?: number;
+  /** Nome limpo para cadastrar (sem o ticker repetido) */
+  name: string;
+  /** Identificação fraca: proposta vai para revisão manual */
+  uncertain?: string;
+}
+
+/** Produto da B3 -> ticker/classe/Tesouro/renda fixa/fundo quando dá. */
+export function parseB3Product(product: string): ParsedProduct {
+  const raw = String(product || '').trim();
+  const norm = normalizeText(raw);
+
+  const tesouro = norm.match(/tesouro\s+(selic|prefixado|ipca\+?|igpm|renda\+?|educa\+?)/);
+  if (tesouro) {
+    const yearMatch = raw.match(/(20\d{2})/);
+    const year = yearMatch ? Number(yearMatch[1]) : undefined;
+    const family =
+      tesouro[1] === 'selic'
+        ? 'selic'
+        : tesouro[1] === 'prefixado'
+          ? 'prefixado'
+          : tesouro[1].startsWith('ipca')
+            ? 'ipca'
+            : undefined;
+    if (!family) {
+      return {
+        type: 'fixed_income',
+        name: raw,
+        uncertain: 'título do Tesouro fora da fase 1 (juros semestrais/Renda+/Educa+/IGPM): cadastre manualmente',
+      };
+    }
+    return {
+      type: 'fixed_income',
+      tesouroFamily: family,
+      tesouroYear: year,
+      name: raw,
+      uncertain: year
+        ? undefined
+        : 'vencimento do Tesouro não identificado no produto',
+    };
+  }
+
+  const tickerMatch = raw.toUpperCase().match(/\b([A-Z]{4}\d{1,2})\b/);
+  if (tickerMatch) {
+    const ticker = normalizeTicker(tickerMatch[1]);
+    const suffix = ticker.replace(/^[A-Z]{4}/, '');
+    const type: InvestmentType = KNOWN_ETFS.has(ticker)
+      ? 'etf'
+      : suffix === '11'
+        ? 'fii'
+        : 'stock';
+    const name = raw.replace(new RegExp(`^${ticker}\\s*[-–—]?\\s*`, 'i'), '').trim() || ticker;
+    return { ticker, type, name };
+  }
+
+  if (/\b(cdb|lci|lca|lc|lf|rdb|debenture|cri|cra)\b/.test(norm)) {
+    return { type: 'fixed_income', name: raw };
+  }
+  if (norm.includes('fundo') || /\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/.test(raw)) {
+    return {
+      type: 'fund',
+      name: raw,
+      uncertain: 'fundo sem CNPJ identificado no produto: confira antes de aprovar',
+    };
+  }
+  return { name: raw, uncertain: 'produto não identificado (sem ticker/Tesouro/renda fixa/fundo)' };
+}
+
+interface Classified {
+  kind: B3ProposalKind;
+  incomeKind?: IncomeKind;
+  ignoredReason?: string;
+}
+
+/** Movimentação da B3 -> compra/venda/provento/transferência/outros. */
+export function classifyB3Movement(movement: string, direction: string): Classified {
+  const mov = normalizeText(movement);
+  const dir = normalizeText(direction);
+  const isIn = dir.startsWith('entrada') || dir === 'credito' || dir === 'c';
+  const isOut = dir.startsWith('saida') || dir === 'debito' || dir === 'd';
+
+  if (/dividendo/.test(mov)) return { kind: 'income', incomeKind: 'dividend' };
+  if (/juros sobre capital|jcp/.test(mov)) return { kind: 'income', incomeKind: 'jcp' };
+  if (/rendimento/.test(mov)) return { kind: 'income', incomeKind: 'fund_income' };
+  if (/^juros|juros$|cupom/.test(mov)) return { kind: 'income', incomeKind: 'interest' };
+  if (/amortiza/.test(mov)) {
+    return {
+      kind: 'other',
+      ignoredReason: 'amortização devolve principal: confira manualmente (não é só provento)',
+    };
+  }
+  if (/bonifica|desdobramento|grupamento|atualiza|cessao|direitos|subscri|leilao de fra|emprestimo|garantia|bloqueio|desbloqueio|taxa|imposto|irrf|come.?cotas/.test(mov)) {
+    return {
+      kind: 'other',
+      ignoredReason: `movimentação "${movement}" não vira operação automaticamente`,
+    };
+  }
+  if (/compra|aplicacao|aquisicao/.test(mov)) return { kind: 'buy' };
+  if (/venda|resgate/.test(mov)) return { kind: 'sell' };
+  if (/transferencia.*liquidacao|liquidacao/.test(mov)) {
+    // Liquidação de compra/venda na B3: entrada = comprou, saída = vendeu.
+    if (isIn) return { kind: 'buy' };
+    if (isOut) return { kind: 'sell' };
+    return { kind: 'other', ignoredReason: 'liquidação sem Entrada/Saída identificada' };
+  }
+  if (/transferencia/.test(mov)) return { kind: 'transfer' };
+  if (/credito|debito/.test(mov) && (isIn || isOut)) {
+    return { kind: 'other', ignoredReason: `movimentação "${movement}" genérica: confira manualmente` };
+  }
+  return { kind: 'other', ignoredReason: `movimentação "${movement}" não reconhecida` };
+}
+
+function assetLabel(asset: Investment): string {
+  return asset.ticker || asset.name;
+}
+
+function matchExistingAsset(
+  parsed: ParsedProduct,
+  product: string,
+  assets: Investment[]
+): Investment | undefined {
+  if (parsed.ticker) {
+    const byTicker = assets.find(
+      (a) => a.ticker && normalizeTicker(a.ticker) === parsed.ticker
+    );
+    if (byTicker) return byTicker;
+  }
+  if (parsed.tesouroFamily && parsed.tesouroYear) {
+    const byTesouro = assets.find(
+      (a) =>
+        isValidTesouroBondRef(a.tesouro) &&
+        a.tesouro.family === parsed.tesouroFamily &&
+        a.tesouro.maturity.startsWith(String(parsed.tesouroYear))
+    );
+    if (byTesouro) return byTesouro;
+  }
+  const productNorm = normalizeText(product);
+  return assets.find((a) => {
+    const nameNorm = normalizeText(a.name);
+    return nameNorm.length >= 6 && (productNorm.includes(nameNorm) || nameNorm.includes(productNorm));
+  });
+}
+
+const CENT = 0.01;
+
+function isDuplicateOf(
+  proposal: Pick<B3Proposal, 'kind' | 'date' | 'quantity' | 'amount'>,
+  op: InvestmentOperation
+): boolean {
+  const opKind = op.type === 'income' ? 'income' : op.type;
+  if (opKind !== proposal.kind) return false;
+  if (toIsoDate(op.date) !== proposal.date) return false;
+  if (Math.abs(Math.abs(Number(op.amount) || 0) - proposal.amount) > CENT) return false;
+  // Provento deduplica por data+ativo+valor; compra/venda também quantidade
+  // (quando os dois lados têm quantidade).
+  const opQty = Math.abs(Number(op.quantity) || 0);
+  if (proposal.kind !== 'income' && proposal.quantity > 0 && opQty > 0) {
+    return Math.abs(opQty - proposal.quantity) <= 1e-6;
+  }
+  return true;
+}
+
+/**
+ * Linhas do Excel -> fila de propostas classificada e deduplicada.
+ * `operations` são todas as operações existentes (de todos os ativos).
+ */
+export function buildB3Proposals(
+  rows: Array<Record<string, unknown>>,
+  assets: Investment[],
+  operations: InvestmentOperation[]
+): B3Proposal[] {
+  const proposals: B3Proposal[] = [];
+  const opsByAsset = new Map<string, InvestmentOperation[]>();
+  for (const op of operations) {
+    const list = opsByAsset.get(op.investmentId) || [];
+    list.push(op);
+    opsByAsset.set(op.investmentId, list);
+  }
+
+  rows.forEach((row, rowIndex) => {
+    const product = String(pickField(row, 'product') ?? '').trim();
+    const movement = String(pickField(row, 'movement') ?? '').trim();
+    if (!product && !movement) return; // linha vazia/rodapé
+    const date = parseB3Date(pickField(row, 'date'));
+    const direction = String(pickField(row, 'direction') ?? '');
+    const institution = String(pickField(row, 'institution') ?? '').trim();
+    const quantity = Math.abs(parseB3Number(pickField(row, 'quantity')));
+    const unitPrice = Math.abs(parseB3Number(pickField(row, 'unitPrice')));
+    let amount = Math.abs(parseB3Number(pickField(row, 'amount')));
+    if (amount <= 0 && quantity > 0 && unitPrice > 0) amount = quantity * unitPrice;
+
+    const classified = classifyB3Movement(movement, direction);
+    const parsed = parseB3Product(product);
+    const base: B3Proposal = {
+      rowIndex,
+      status: 'new',
+      kind: classified.kind,
+      date,
+      product,
+      movement,
+      institution,
+      quantity,
+      unitPrice,
+      amount: Math.round(amount * 100) / 100,
+      incomeKind: classified.incomeKind,
+    };
+
+    if (!date) {
+      proposals.push({ ...base, status: 'ignored', reason: 'data não identificada na linha' });
+      return;
+    }
+    if (classified.kind === 'other') {
+      proposals.push({ ...base, status: 'ignored', reason: classified.ignoredReason });
+      return;
+    }
+    if (classified.kind === 'transfer') {
+      proposals.push({
+        ...base,
+        status: 'ignored',
+        reason: 'transferência de custódia não altera a posição: confira se o ativo já está cadastrado',
+      });
+      return;
+    }
+    if (amount <= 0) {
+      proposals.push({ ...base, status: 'ignored', reason: 'valor da operação zerado/ausente' });
+      return;
+    }
+
+    const existing = matchExistingAsset(parsed, product, assets);
+    if (existing) {
+      base.assetId = existing.id;
+      base.assetLabel = assetLabel(existing);
+    } else if (parsed.type) {
+      base.newAsset = {
+        name: parsed.ticker || parsed.name,
+        ticker: parsed.ticker,
+        type: parsed.type,
+        // Tesouro novo sem vencimento exato não cria sozinho (revisão).
+        tesouro: null,
+        notes: institution ? `Instituição (B3): ${institution}` : undefined,
+      };
+      base.assetLabel = parsed.ticker || parsed.name;
+    }
+
+    // Dedupe contra operações existentes do ativo casado e contra
+    // propostas anteriores do próprio arquivo (mesma linha repetida).
+    const existingOps = existing ? opsByAsset.get(existing.id) || [] : [];
+    const duplicateExisting = existingOps.some((op) => isDuplicateOf(base, op));
+    const duplicateInFile = proposals.some(
+      (p) =>
+        (p.status === 'new' || p.status === 'review') &&
+        p.kind === base.kind &&
+        p.date === base.date &&
+        Math.abs(p.amount - base.amount) <= CENT &&
+        Math.abs(p.quantity - base.quantity) <= 1e-6 &&
+        normalizeText(p.product) === normalizeText(product)
+    );
+    if (duplicateExisting || duplicateInFile) {
+      proposals.push({
+        ...base,
+        status: 'duplicate',
+        reason: duplicateExisting
+          ? 'já existe operação igual (data, ativo, quantidade e valor)'
+          : 'linha repetida dentro do próprio arquivo',
+      });
+      return;
+    }
+
+    if (parsed.uncertain && !existing) {
+      proposals.push({ ...base, status: 'review', reason: parsed.uncertain });
+      return;
+    }
+    if (!existing && !base.newAsset) {
+      proposals.push({
+        ...base,
+        status: 'review',
+        reason: parsed.uncertain || 'ativo não identificado: cadastre manualmente',
+      });
+      return;
+    }
+    if (parsed.tesouroFamily && !existing) {
+      proposals.push({
+        ...base,
+        status: 'review',
+        reason:
+          'Tesouro identificado pela família/ano, mas o vencimento exato não vem no arquivo: cadastre o título e reimporte, ou aprove após conferir',
+      });
+      return;
+    }
+    proposals.push(base);
+  });
+
+  return proposals;
+}

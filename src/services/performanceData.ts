@@ -258,8 +258,11 @@ export function buildPerformanceInputs(
         excludedReasons[asset.id] = 'sem histórico de cotação';
       } else {
         input.prices = toPricePoints(series.points);
-        input.returnPrices = toPricePoints(series.returnPoints);
-        if (!series.adjusted) hasUnadjusted = true;
+        // Com provento registrado, o retorno usa close + provento explícito;
+        // manter o adjclose contaria o provento duas vezes.
+        const hasIncome = operations.some((op) => op.type === 'income');
+        input.returnPrices = hasIncome ? [] : toPricePoints(series.returnPoints);
+        if (!series.adjusted && !hasIncome) hasUnadjusted = true;
       }
     } else if (asset.type === 'fund') {
       const cnpj = normalizeCnpj(asset.fundCnpj);
@@ -267,7 +270,7 @@ export function buildPerformanceInputs(
       const entries = isValidCnpj(cnpj) ? history.funds[cnpj] || [] : [];
       // Fundo por cotas precisa da série da subclasse certa; fundo só em R$
       // entra pelo investido (amountOnly no motor) e não depende de cota.
-      const nonAdjust = operations.filter((op) => op.type !== 'adjust');
+      const nonAdjust = operations.filter((op) => op.type === 'buy' || op.type === 'sell');
       const quotaOps = nonAdjust.filter(
         (op) => op.quantity > 0 && (op.unitPrice || 0) > 0
       );
@@ -307,7 +310,7 @@ export function buildPerformanceInputs(
     } else if (asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro)) {
       // Tesouro: preço é o PU de venda oficial; quantidade são os títulos.
       const points = toPricePoints(history.tesouro[tesouroBondKey(asset.tesouro)]);
-      const nonAdjust = operations.filter((op) => op.type !== 'adjust');
+      const nonAdjust = operations.filter((op) => op.type === 'buy' || op.type === 'sell');
       const quantityOps = nonAdjust.filter((op) => op.quantity > 0);
       if (points.length === 0) {
         excludedReasons[asset.id] = 'sem PU histórico do Tesouro (título vencido ou fora do arquivo oficial)';

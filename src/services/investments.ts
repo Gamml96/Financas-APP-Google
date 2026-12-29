@@ -23,7 +23,18 @@ export type { TesouroCurve, TesouroLot };
 export type { TesouroBondRef };
 
 export type InvestmentType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_income';
-export type InvestmentOperationType = 'buy' | 'sell' | 'adjust';
+export type InvestmentOperationType = 'buy' | 'sell' | 'adjust' | 'income';
+
+/** Tipo do provento recebido (operação `income`): não é aporte nem venda. */
+export type IncomeKind = 'dividend' | 'jcp' | 'fund_income' | 'interest' | 'other';
+
+export const INCOME_KIND_LABEL: Record<IncomeKind, string> = {
+  dividend: 'Dividendo',
+  jcp: 'Juros sobre capital próprio',
+  fund_income: 'Rendimento',
+  interest: 'Juros',
+  other: 'Provento',
+};
 
 /**
  * Modo do ajuste de posição:
@@ -80,6 +91,8 @@ export interface InvestmentOperation {
   correctionValue?: number;
   /** Ajuste: quantas unidades/cotas foram corrigidas */
   correctionQuantity?: number;
+  /** Provento: tipo do rendimento recebido. Só em type='income' */
+  incomeKind?: IncomeKind | null;
   createdAt?: unknown;
 }
 
@@ -338,7 +351,7 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
 
   // Fundo com operações convertidas em cotas: mesma lógica do preço médio,
   // mas o custo é o valor em R$ aportado e a quantidade são as cotas.
-  const nonAdjust = sorted.filter((op) => op.type !== 'adjust');
+  const nonAdjust = sorted.filter((op) => op.type === 'buy' || op.type === 'sell');
   const allOpsHaveQuotas =
     nonAdjust.length > 0 &&
     nonAdjust.every((op) => Number(op.quantity) > 0 && Number(op.unitPrice) > 0);
@@ -403,6 +416,8 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
         continue;
       }
 
+      if (op.type === 'income') continue; // provento não mexe na posição
+
       if (op.type === 'sell') {
         const quantityBefore = quantity;
         const soldQuantity = Math.min(opQuantity, quantity);
@@ -454,6 +469,7 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
         invested = Math.max(0, Number(op.amount) || 0);
         continue;
       }
+      if (op.type === 'income') continue; // provento não é aporte
       const amount = Math.abs(Number(op.amount) || 0);
       invested += op.type === 'sell' ? -amount : amount;
     }
@@ -486,6 +502,7 @@ export function computePosition(asset: Investment, operations: InvestmentOperati
       continue;
     }
 
+    if (op.type === 'income') continue; // provento não mexe na posição
     const opAmount = opQuantity * opPrice;
 
     if (op.type === 'sell') {
@@ -537,6 +554,12 @@ export interface AssetMetrics {
   pnl: number;
   pnlPct: number;
   realizedGain: number;
+  /** Proventos recebidos no ano corrente (R$) */
+  incomeYear: number;
+  /** Proventos recebidos desde sempre (R$) */
+  incomeTotal: number;
+  /** Yield on cost: proventos do ano / custo da posição aberta (%) */
+  yieldOnCostPct: number | null;
   /** Valor atual informado manualmente (fundo sem cota / renda fixa) */
   manualValue: number | null;
   /** Origem do valor atual exibido */
@@ -593,6 +616,23 @@ function readManualValue(asset: Investment): number | null {
     : null;
 }
 
+/** Soma proventos recebidos (total e ano de `todayIso`). */
+export function summarizeIncome(
+  operations: InvestmentOperation[],
+  todayIso?: string
+): { incomeYear: number; incomeTotal: number } {
+  const year = (todayIso || todayIsoDate()).slice(0, 4);
+  let incomeYear = 0;
+  let incomeTotal = 0;
+  for (const op of operations) {
+    if (op.type !== 'income') continue;
+    const amount = Math.abs(Number(op.amount) || 0);
+    incomeTotal += amount;
+    if (toIsoDate(op.date).startsWith(year)) incomeYear += amount;
+  }
+  return { incomeYear, incomeTotal };
+}
+
 export function computeAssetMetrics(
   asset: Investment,
   operations: InvestmentOperation[],
@@ -600,6 +640,13 @@ export function computeAssetMetrics(
   options: AssetMetricsOptions = {}
 ): AssetMetrics {
   const position = computePosition(asset, operations);
+  const income = summarizeIncome(operations, options.todayIso);
+  const incomeFields = {
+    incomeYear: income.incomeYear,
+    incomeTotal: income.incomeTotal,
+    yieldOnCostPct:
+      position.invested > 0 ? (income.incomeYear / position.invested) * 100 : null,
+  };
   const lastAdjust = buildAdjustInfo(position);
   const adjustCorrections = sumAdjustCorrections(position.operations);
 
@@ -621,6 +668,7 @@ export function computeAssetMetrics(
       pnl,
       pnlPct,
       realizedGain: position.realizedGain,
+      ...incomeFields,
       manualValue: null,
       valueSource: 'market',
       estimatedValue: null,
@@ -658,6 +706,7 @@ export function computeAssetMetrics(
           pnl,
           pnlPct,
           realizedGain: position.realizedGain,
+      ...incomeFields,
           manualValue: null,
           valueSource: 'fund_quota',
           estimatedValue: null,
@@ -681,6 +730,7 @@ export function computeAssetMetrics(
         pnl,
         pnlPct,
         realizedGain: position.realizedGain,
+      ...incomeFields,
         manualValue: manual,
         valueSource: manual !== null ? 'manual' : 'invested',
         estimatedValue: null,
@@ -706,6 +756,8 @@ export function computeAssetMetrics(
       pnl,
       pnlPct,
       realizedGain: 0,
+    ...incomeFields,
+      ...incomeFields,
       manualValue: manual,
       valueSource: manual !== null ? 'manual' : 'invested',
       estimatedValue: null,
@@ -768,6 +820,7 @@ export function computeAssetMetrics(
       pnl,
       pnlPct,
       realizedGain: position.realizedGain,
+      ...incomeFields,
       manualValue: manual,
       valueSource: manual !== null ? 'manual' : marketValue !== null ? 'tesouro_market' : 'invested',
       estimatedValue: marketValue,
@@ -811,6 +864,7 @@ export function computeAssetMetrics(
     pnl,
     pnlPct,
     realizedGain: 0,
+    ...incomeFields,
     manualValue: manual,
     valueSource: manual !== null ? 'manual' : estimate !== null ? 'fixed_estimate' : 'invested',
     estimatedValue: estimate,

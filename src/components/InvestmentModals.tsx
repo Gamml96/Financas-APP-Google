@@ -3,8 +3,10 @@ import { motion } from 'motion/react';
 import { X, Loader2, AlertCircle, Info, Calendar, Search, Check, SlidersHorizontal } from 'lucide-react';
 import { cn } from '../utils/cn';
 import {
+  INCOME_KIND_LABEL,
   INVESTMENT_TYPE_INFO,
   INVESTMENT_TYPE_ORDER,
+  type IncomeKind,
   type Investment,
   type InvestmentAdjustMode,
   type InvestmentOperation,
@@ -1346,6 +1348,8 @@ export interface OperationFormPayload {
   contractedRate?: number | null;
   /** Ajuste: 'reconcile' (conferência) ou 'initial' (posição inicial) */
   adjustMode?: InvestmentAdjustMode;
+  /** Provento: tipo do rendimento recebido */
+  incomeKind?: IncomeKind | null;
 }
 
 export interface OperationQuotaPreviewInput {
@@ -1416,6 +1420,7 @@ export function InvestmentOperationModal({
       ? String(operation.contractedRate).replace('.', ',')
       : ''
   );
+  const [incomeKind, setIncomeKind] = useState<IncomeKind>(operation?.incomeKind ?? 'dividend');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -1439,6 +1444,7 @@ export function InvestmentOperationModal({
   const isBuy = opType === 'buy';
   const isSell = opType === 'sell';
   const isAdjust = opType === 'adjust';
+  const isIncome = opType === 'income';
   const isToday = date === todayIsoDate();
 
   const fixedIncomeQuotasPreview =
@@ -1485,7 +1491,7 @@ export function InvestmentOperationModal({
         tone: gain > 0 ? 'positive' : gain < 0 ? 'negative' : 'neutral',
       };
     }
-  } else if (!usesQuotes && validAmount > 0) {
+  } else if (!usesQuotes && !isIncome && validAmount > 0) {
     const quotaFund =
       isFund && (position.fundQuotaMode || Boolean(operation && !editingLegacyFundOp));
     if (quotaFund && !isBuy) {
@@ -1509,6 +1515,29 @@ export function InvestmentOperationModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    if (isIncome) {
+      if (!isFinite(parsedAmount) || parsedAmount <= 0) {
+        setError('Informe o valor do provento recebido maior que zero.');
+        return;
+      }
+      setSaving(true);
+      try {
+        await onSubmit({
+          type: 'income',
+          date: fromIsoDate(date),
+          quantity: 0,
+          unitPrice: 0,
+          amount: Math.round(parsedAmount * 100) / 100,
+          incomeKind,
+        });
+        onClose();
+      } catch (err) {
+        setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar o provento. Tente novamente.');
+        setSaving(false);
+      }
+      return;
+    }
 
     if (isAdjust) {
       // Ajuste de posição: corrige a posição para o que a corretora mostra.
@@ -1706,7 +1735,9 @@ export function InvestmentOperationModal({
                   ? info.buyLabel
                   : isSell
                     ? info.sellLabel
-                    : 'Ajustar posição'}{' '}
+                    : isIncome
+                      ? 'Provento'
+                      : 'Ajustar posição'}{' '}
               · {assetDisplayName(asset).title}
             </h2>
             <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{assetDisplayName(asset).subtitle || assetDisplayName(asset).automatic}</p>
@@ -1721,7 +1752,7 @@ export function InvestmentOperationModal({
           </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+        <div className="grid grid-cols-4 gap-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
           <button
             type="button"
             onClick={() => setOpType('buy')}
@@ -1758,6 +1789,18 @@ export function InvestmentOperationModal({
           >
             <SlidersHorizontal className="w-3.5 h-3.5 inline-block mr-1 -mt-0.5" />
             Conferir
+          </button>
+          <button
+            type="button"
+            onClick={() => setOpType('income')}
+            className={cn(
+              'py-2 rounded-lg text-sm font-semibold transition-all',
+              isIncome
+                ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-sm'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+            )}
+          >
+            Provento
           </button>
         </div>
 
@@ -1853,7 +1896,46 @@ export function InvestmentOperationModal({
           />
         </div>
 
-        {isTesouro ? (
+        {isIncome ? (
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="operation-income-kind" className={labelClass}>
+                Tipo de provento
+              </label>
+              <select
+                id="operation-income-kind"
+                value={incomeKind}
+                onChange={(e) => setIncomeKind(e.target.value as IncomeKind)}
+                className={inputClass}
+              >
+                {(Object.keys(INCOME_KIND_LABEL) as IncomeKind[]).map((kind) => (
+                  <option key={kind} value={kind}>
+                    {INCOME_KIND_LABEL[kind]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="operation-amount" className={labelClass}>
+                Valor recebido (R$)
+              </label>
+              <input
+                id="operation-amount"
+                type="text"
+                inputMode="decimal"
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                placeholder="Ex.: 123,45"
+                className={inputClass}
+                autoFocus
+              />
+            </div>
+            <p className="col-span-2 text-[11px] text-slate-400 dark:text-slate-500">
+              Provento é retorno: entra na rentabilidade e no recebido do ano, sem virar aporte
+              nem mexer na quantidade/preço médio.
+            </p>
+          </div>
+        ) : isTesouro ? (
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -1974,13 +2056,13 @@ export function InvestmentOperationModal({
         )}
 
         <div className="bg-slate-50 dark:bg-slate-800/50 rounded-xl p-3 border border-slate-200 dark:border-slate-700 space-y-1.5 text-sm">
-          {(isAdjust || isTesouro ? validAmount > 0 : usesQuotes ? total > 0 : validAmount > 0) && (
+          {(isAdjust || isTesouro || isIncome ? validAmount > 0 : usesQuotes ? total > 0 : validAmount > 0) && (
             <div className="flex items-center justify-between">
               <span className="text-slate-500 dark:text-slate-400">
                 {isAdjust ? 'Valor informado' : 'Total da operação'}
               </span>
               <span className="font-bold text-slate-900 dark:text-slate-100">
-                {formatCurrency(isAdjust || isTesouro ? validAmount : usesQuotes ? total : validAmount)}
+                {formatCurrency(isAdjust || isTesouro || isIncome ? validAmount : usesQuotes ? total : validAmount)}
               </span>
             </div>
           )}
@@ -2009,7 +2091,7 @@ export function InvestmentOperationModal({
               </span>
             </div>
           )}
-          {!preview && (usesQuotes && !isTesouro ? total <= 0 : validAmount <= 0) && (
+          {!preview && (usesQuotes && !isTesouro && !isIncome ? total <= 0 : validAmount <= 0) && (
             <p className="text-xs text-slate-400 dark:text-slate-500">
               Preencha os valores para ver o resumo da operação.
             </p>
@@ -2036,11 +2118,11 @@ export function InvestmentOperationModal({
             disabled={saving}
             className={cn(
               'flex-1 py-2.5 rounded-xl disabled:opacity-50 text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2',
-              isBuy ? 'bg-indigo-600 hover:bg-indigo-700' : isSell ? 'bg-rose-600 hover:bg-rose-700' : 'bg-violet-600 hover:bg-violet-700'
+              isBuy ? 'bg-indigo-600 hover:bg-indigo-700' : isSell ? 'bg-rose-600 hover:bg-rose-700' : isIncome ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-violet-600 hover:bg-violet-700'
             )}
           >
             {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-            {editing ? 'Salvar alterações' : isAdjust ? 'Salvar ajuste' : isBuy ? info.buyLabel : info.sellLabel}
+            {editing ? 'Salvar alterações' : isAdjust ? 'Salvar ajuste' : isIncome ? 'Salvar provento' : isBuy ? info.buyLabel : info.sellLabel}
           </button>
         </div>
       </form>

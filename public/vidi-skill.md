@@ -241,7 +241,7 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - Operações: `GET|POST /investments/:id/operations`,
   `GET|PATCH|DELETE /investments/:id/operations/:operationId`.
   Criar: `{ "type": "buy", "date": "2026-12-23", "quantity": 40, "unitPrice": 142.45, "amount": 5698 }`
-  (`type`: `buy`, `sell` ou `adjust`).
+  (`type`: `buy`, `sell`, `adjust` ou `income`).
 - **Ajuste de posição** (`type: "adjust"`, com `adjustMode`):
   - `reconcile` ("Corrigir quantidade"): corrige só a quantidade para bater com
     o extrato, mantém o preço médio. Para divergência pequena com histórico certo.
@@ -252,9 +252,16 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
     redefinir hoje com o saldo atual zera o lucro/prejuízo até hoje. No
     Tesouro, o ajuste exige `quantity` (títulos) e o valor atual segue o PU.
   - Ajuste não é compra/venda: não mexe em dinheiro nem conta como aporte.
-- **Limite conhecido:** proventos (dividendos, JCP, rendimentos de FII) não são
-  registrados; a rentabilidade exibida é só variação de preço. Diga isso ao
-  apresentar desempenho — nunca apresente como retorno total.
+- **Provento** (`type: "income"`): dividendo/JCP/rendimento recebido.
+  Criar: `{ "type": "income", "date": "2026-12-23", "amount": 123.45,
+  "incomeKind": "dividend" }` (`incomeKind`: `dividend`, `jcp`,
+  `fund_income`, `interest` ou `other`; padrão `other`). Provento é retorno:
+  não é aporte, não mexe em quantidade/preço médio e entra na rentabilidade
+  do dia em que cai. A posição devolve `incomeYear` (recebido no ano),
+  `incomeTotal` e `yieldOnCostPct`. Ativo com provento registrado usa preço
+  de fechamento + provento explícito na rentabilidade (sem dupla contagem
+  com o preço ajustado); sem registro, o preço ajustado aproxima o retorno
+  total. Ao apresentar desempenho, diga se há proventos registrados.
 
 ## Erros comuns
 
@@ -280,5 +287,5 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   `dueDate` dia 10; não baixa o saldo até o usuário dizer que pagou.
 - "O que vence esta semana?" → faturas pelo restante + débitos em aberto no
   período, sem contar o que já foi pago.
-- "Como está minha carteira?" → posições, alocação e variação, lembrando que
-  proventos não entram.
+- "Como está minha carteira?" → posições, alocação, variação e proventos
+  recebidos no ano (`incomeYear`).
