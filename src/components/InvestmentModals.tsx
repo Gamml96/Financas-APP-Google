@@ -22,6 +22,11 @@ import {
 } from '../services/investments';
 import { normalizeTicker } from '../services/investmentQuotes';
 import {
+  inferOptionExpiry,
+  parseOptionCode,
+  type DerivativeSide,
+} from '../services/derivatives';
+import {
   assetDisplayName,
   buildAssetNamePayload,
   initialNicknameInput,
@@ -1350,6 +1355,14 @@ export interface OperationFormPayload {
   adjustMode?: InvestmentAdjustMode;
   /** Provento: tipo do rendimento recebido */
   incomeKind?: IncomeKind | null;
+  /** Derivativo (opção): série, lado, call/put, vencimento e base */
+  derivativeCode?: string | null;
+  derivativeSide?: DerivativeSide | null;
+  optionType?: 'call' | 'put' | null;
+  derivativeExpiry?: string | null;
+  derivativeUnderlying?: string | null;
+  /** Compra/venda da ação: série exercida (flag manual); null limpa */
+  derivativeExerciseCode?: string | null;
 }
 
 export interface OperationQuotaPreviewInput {
@@ -1421,6 +1434,18 @@ export function InvestmentOperationModal({
       : ''
   );
   const [incomeKind, setIncomeKind] = useState<IncomeKind>(operation?.incomeKind ?? 'dividend');
+  const [derivativeCode, setDerivativeCode] = useState(operation?.derivativeCode ?? '');
+  const [derivativeSide, setDerivativeSide] = useState<DerivativeSide>(
+    operation?.derivativeSide ?? 'sell'
+  );
+  // Vencimento gravado é preservado na edição (não recalcula pela data);
+  // em branco = calcular pelo calendário B3.
+  const [derivativeExpiryInput, setDerivativeExpiryInput] = useState(
+    operation?.derivativeExpiry ?? ''
+  );
+  const [derivativeExerciseCode, setDerivativeExerciseCode] = useState(
+    operation?.derivativeExerciseCode ?? ''
+  );
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -1445,6 +1470,16 @@ export function InvestmentOperationModal({
   const isSell = opType === 'sell';
   const isAdjust = opType === 'adjust';
   const isIncome = opType === 'income';
+  const isDerivative = opType === 'derivative';
+  const parsedOption = isDerivative ? parseOptionCode(derivativeCode) : null;
+  const inferredDerivativeExpiry =
+    parsedOption && /^\d{4}-\d{2}-\d{2}$/.test(date)
+      ? inferOptionExpiry(parsedOption.code, date)
+      : null;
+  const derivativeExpiry =
+    /^\d{4}-\d{2}-\d{2}$/.test(derivativeExpiryInput)
+      ? derivativeExpiryInput
+      : inferredDerivativeExpiry;
   const isToday = date === todayIsoDate();
 
   const fixedIncomeQuotasPreview =
@@ -1464,6 +1499,12 @@ export function InvestmentOperationModal({
       label: 'Em relação à estimativa do app',
       value: `${drift >= 0 ? '+' : '−'}${formatCurrency(Math.abs(drift))}`,
       tone: drift === 0 ? 'neutral' : Math.abs(drift) <= 0.005 * currentEstimatedValue ? 'neutral' : 'positive',
+    };
+  } else if (isDerivative && total > 0) {
+    preview = {
+      label: derivativeSide === 'sell' ? 'Prêmio lançado (recebido)' : 'Prêmio comprado (pago)',
+      value: formatCurrency(total),
+      tone: 'neutral',
     };
   } else if (usesQuotes && total > 0) {
     if (isBuy && parsedQuantity > 0) {
@@ -1607,7 +1648,72 @@ export function InvestmentOperationModal({
       return;
     }
 
+    if (isDerivative) {
+      if (!parsedOption) {
+        setError('Informe o código da série da opção (ex.: BBASK219 ou PETRJ337W2).');
+        return;
+      }
+      const basePrefix = (asset.ticker || asset.name || '').toUpperCase().slice(0, 4);
+      if (basePrefix && parsedOption.underlying !== basePrefix) {
+        setError(
+          `A série ${parsedOption.code} é de ${parsedOption.underlying}, não deste ativo (${basePrefix}). Lance no card do ativo-base.`
+        );
+        return;
+      }
+      if (!isFinite(parsedQuantity) || parsedQuantity <= 0) {
+        setError('Informe a quantidade de opções maior que zero.');
+        return;
+      }
+      if (!isFinite(parsedPrice) || parsedPrice <= 0) {
+        setError('Informe o prêmio por opção maior que zero.');
+        return;
+      }
+      if (!derivativeExpiry) {
+        setError('Não consegui calcular o vencimento dessa série nessa data. Confira o código e a data, ou informe o vencimento.');
+        return;
+      }
+      if (derivativeExpiryInput && !/^\d{4}-\d{2}-\d{2}$/.test(derivativeExpiryInput)) {
+        setError('Vencimento da opção inválido. Informe uma data válida ou deixe em branco para calcular.');
+        return;
+      }
+      setSaving(true);
+      try {
+        await onSubmit({
+          type: 'derivative',
+          date: fromIsoDate(date),
+          quantity: parsedQuantity,
+          unitPrice: parsedPrice,
+          amount: Math.round(parsedQuantity * parsedPrice * 100) / 100,
+          derivativeCode: parsedOption.code,
+          derivativeSide,
+          optionType: parsedOption.optionType,
+          derivativeExpiry,
+          derivativeUnderlying: parsedOption.underlying,
+        });
+        onClose();
+      } catch (err) {
+        setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar a opção. Tente novamente.');
+        setSaving(false);
+      }
+      return;
+    }
+
     if (usesQuotes) {
+      const exerciseCodeRaw = derivativeExerciseCode.trim().toUpperCase();
+      const parsedExercise = exerciseCodeRaw ? parseOptionCode(exerciseCodeRaw) : null;
+      if (exerciseCodeRaw && !parsedExercise) {
+        setError('Código da série exercida inválido (ex.: BBASK219). Deixe em branco se não foi exercício.');
+        return;
+      }
+      if (parsedExercise) {
+        const basePrefix = (asset.ticker || asset.name || '').toUpperCase().slice(0, 4);
+        if (basePrefix && parsedExercise.underlying !== basePrefix) {
+          setError(
+            `A série exercida ${parsedExercise.code} é de ${parsedExercise.underlying}, não deste ativo (${basePrefix}).`
+          );
+          return;
+        }
+      }
       if (!isFinite(parsedQuantity) || parsedQuantity <= 0) {
         setError('Informe uma quantidade maior que zero.');
         return;
@@ -1633,6 +1739,7 @@ export function InvestmentOperationModal({
           quantity: parsedQuantity,
           unitPrice: parsedPrice,
           amount: roundedAmount,
+          derivativeExerciseCode: parsedExercise ? parsedExercise.code : null,
         });
         onClose();
       } catch (err) {
@@ -1737,7 +1844,9 @@ export function InvestmentOperationModal({
                     ? info.sellLabel
                     : isIncome
                       ? 'Provento'
-                      : 'Ajustar posição'}{' '}
+                      : isDerivative
+                        ? 'Opção'
+                        : 'Ajustar posição'}{' '}
               · {assetDisplayName(asset).title}
             </h2>
             <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{assetDisplayName(asset).subtitle || assetDisplayName(asset).automatic}</p>
@@ -1752,7 +1861,12 @@ export function InvestmentOperationModal({
           </button>
         </div>
 
-        <div className="grid grid-cols-4 gap-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+        <div
+          className={cn(
+            'grid gap-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl',
+            usesQuotes ? 'grid-cols-5' : 'grid-cols-4'
+          )}
+        >
           <button
             type="button"
             onClick={() => setOpType('buy')}
@@ -1802,6 +1916,20 @@ export function InvestmentOperationModal({
           >
             Provento
           </button>
+          {usesQuotes && (
+            <button
+              type="button"
+              onClick={() => setOpType('derivative')}
+              className={cn(
+                'py-2 rounded-lg text-sm font-semibold transition-all',
+                isDerivative
+                  ? 'bg-white dark:bg-slate-900 text-amber-600 dark:text-amber-400 shadow-sm'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+              )}
+            >
+              Opção
+            </button>
+          )}
         </div>
 
         <div className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl border border-slate-200 dark:border-slate-700">
@@ -1895,6 +2023,83 @@ export function InvestmentOperationModal({
             className={inputClass}
           />
         </div>
+
+        {isDerivative && (
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="operation-derivative-code" className={labelClass}>
+                Código da série
+              </label>
+              <input
+                id="operation-derivative-code"
+                type="text"
+                value={derivativeCode}
+                onChange={(e) => setDerivativeCode(e.target.value.toUpperCase())}
+                placeholder="Ex.: BBASK219"
+                className={inputClass}
+                autoFocus
+              />
+            </div>
+            <div>
+              <label htmlFor="operation-derivative-side" className={labelClass}>
+                Lado
+              </label>
+              <select
+                id="operation-derivative-side"
+                value={derivativeSide}
+                onChange={(e) => setDerivativeSide(e.target.value as DerivativeSide)}
+                className={inputClass}
+              >
+                <option value="sell">Lançamento (venda)</option>
+                <option value="buy">Compra</option>
+              </select>
+            </div>
+            <div className="col-span-2">
+              <label htmlFor="operation-derivative-expiry" className={labelClass}>
+                Vencimento da série
+              </label>
+              <input
+                id="operation-derivative-expiry"
+                type="date"
+                value={derivativeExpiryInput}
+                onChange={(e) => setDerivativeExpiryInput(e.target.value)}
+                className={inputClass}
+              />
+              <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
+                {parsedOption
+                  ? `${parsedOption.optionType === 'call' ? 'Call' : 'Put'} de ${parsedOption.underlying}` +
+                    (parsedOption.weekly ? ` semanal W${parsedOption.weekly}` : ' mensal') +
+                    (derivativeExpiry
+                      ? ` · vence em ${formatIsoDateBR(derivativeExpiry)}`
+                      : ' · vencimento não calculado nessa data')
+                  : 'Opção ligada a este ativo, sem mexer na quantidade/preço médio da ação. Futuros não são suportados.'}
+                {' '}Em branco, calcula pelo calendário B3; na edição, o vencimento gravado é mantido.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {(isBuy || isSell) && usesQuotes && (
+          <div>
+            <label htmlFor="operation-exercise-code" className={labelClass}>
+              Exercício de opção (opcional)
+            </label>
+            <input
+              id="operation-exercise-code"
+              type="text"
+              value={derivativeExerciseCode}
+              onChange={(e) => setDerivativeExerciseCode(e.target.value.toUpperCase())}
+              placeholder="Ex.: BBASK219 — deixe em branco se foi negociação comum"
+              className={inputClass}
+            />
+            <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
+              Marque quando esta {isBuy ? 'compra' : 'venda'} da ação é a liquidação do exercício
+              da série (inclusive antecipado ou fora da janela): o prêmio ajusta o{' '}
+              {isBuy ? 'custo' : 'valor de venda'} e a porção exercida não conta na isenção de
+              R$ 20 mil do IR.
+            </p>
+          </div>
+        )}
 
         {isIncome ? (
           <div className="grid grid-cols-2 gap-3">
@@ -2024,7 +2229,11 @@ export function InvestmentOperationModal({
             </div>
             <div>
               <label htmlFor="operation-price" className={labelClass}>
-                {isAdjust ? 'Valor total (R$)' : 'Preço unitário (R$)'}
+                {isAdjust
+                  ? 'Valor total (R$)'
+                  : isDerivative
+                    ? 'Prêmio por opção (R$)'
+                    : 'Preço unitário (R$)'}
               </label>
               <input
                 id="operation-price"

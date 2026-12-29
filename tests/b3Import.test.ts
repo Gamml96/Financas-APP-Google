@@ -313,9 +313,15 @@ describe('fila de propostas', () => {
     expect(byRow.get(1)?.status).toBe('ignored');
     expect(byRow.get(2)?.status).toBe('ignored');
     expect(byRow.get(1)?.reason).toMatch(/transferido entre instituições/);
-    // Opção ignorada com motivo, não revisão aprovável
-    expect(byRow.get(3)?.status).toBe('ignored');
-    expect(byRow.get(3)?.reason).toMatch(/opções não são suportadas/);
+    // Opção entra como derivativo; sem base ABCD, cria card próprio
+    expect(byRow.get(3)).toMatchObject({
+      status: 'new',
+      kind: 'derivative',
+      derivativeCode: 'ABCDA123',
+      derivativeSide: 'buy',
+      derivativeExpiry: '2027-01-15',
+    });
+    expect(byRow.get(3)?.newAsset).toMatchObject({ name: 'ABCD', type: 'stock' });
     // ETF de Tesouro Selic é ETF, não título do Tesouro
     expect(byRow.get(4)).toMatchObject({ status: 'new', kind: 'buy' });
     expect(byRow.get(4)?.newAsset).toMatchObject({ ticker: 'LFTS11', type: 'etf' });

@@ -1,4 +1,13 @@
-import type { CorporateKind, IncomeKind, InvestmentAdjustMode, InvestmentOperationType, OperationSource } from './investments';
+import type {
+  CorporateKind,
+  DerivativeKind,
+  DerivativeSide,
+  IncomeKind,
+  InvestmentAdjustMode,
+  InvestmentOperationType,
+  OperationSource,
+  OptionType,
+} from './investments';
 
 export interface OperationDocInput {
   type: InvestmentOperationType;
@@ -12,6 +21,15 @@ export interface OperationDocInput {
   /** Provento: tipo do rendimento; null limpa */
   incomeKind?: IncomeKind | null;
   corporateKind?: CorporateKind | null;
+  /** Derivativo (opção): código/lado/call-put/vencimento/base */
+  derivativeKind?: DerivativeKind | null;
+  derivativeCode?: string | null;
+  derivativeSide?: DerivativeSide | null;
+  optionType?: OptionType | null;
+  derivativeExpiry?: string | null;
+  derivativeUnderlying?: string | null;
+  /** Liquidação da ação: flag manual da série exercida */
+  derivativeExerciseCode?: string | null;
   /** Origem do lançamento; padrão 'manual' ao criar, preservada ao editar */
   source?: OperationSource;
   /** true ao editar: campos anuláveis são gravados como null para limpar */
@@ -41,12 +59,35 @@ export function buildOperationDocData(input: OperationDocInput): Record<string, 
     data.adjustMode = input.type === 'adjust' ? input.adjustMode ?? 'reconcile' : null;
     data.incomeKind = input.type === 'income' ? input.incomeKind ?? 'other' : null;
     data.corporateKind = input.type === 'corporate' ? input.corporateKind ?? 'bonus' : null;
+    data.derivativeKind = input.type === 'derivative' ? input.derivativeKind ?? 'option' : null;
+    data.derivativeCode = input.type === 'derivative' ? input.derivativeCode ?? null : null;
+    data.derivativeSide = input.type === 'derivative' ? input.derivativeSide ?? null : null;
+    data.optionType = input.type === 'derivative' ? input.optionType ?? null : null;
+    data.derivativeExpiry = input.type === 'derivative' ? input.derivativeExpiry ?? null : null;
+    data.derivativeUnderlying =
+      input.type === 'derivative' ? input.derivativeUnderlying ?? null : null;
+    // undefined preserva a flag gravada (editar compra/venda sem tocar
+    // nela não apaga); null limpa explicitamente.
+    if (input.derivativeExerciseCode !== undefined) {
+      data.derivativeExerciseCode = input.derivativeExerciseCode;
+    }
   } else {
     if (input.quotaDate) data.quotaDate = input.quotaDate;
     if (input.contractedRate != null) data.contractedRate = input.contractedRate;
     if (input.type === 'adjust') data.adjustMode = input.adjustMode ?? 'reconcile';
     if (input.type === 'income') data.incomeKind = input.incomeKind ?? 'other';
     if (input.type === 'corporate') data.corporateKind = input.corporateKind ?? 'bonus';
+    if (input.type === 'derivative') {
+      data.derivativeKind = input.derivativeKind ?? 'option';
+      if (input.derivativeCode) data.derivativeCode = input.derivativeCode;
+      if (input.derivativeSide) data.derivativeSide = input.derivativeSide;
+      if (input.optionType) data.optionType = input.optionType;
+      if (input.derivativeExpiry) data.derivativeExpiry = input.derivativeExpiry;
+      if (input.derivativeUnderlying) data.derivativeUnderlying = input.derivativeUnderlying;
+    }
+    if (input.derivativeExerciseCode) {
+      data.derivativeExerciseCode = input.derivativeExerciseCode;
+    }
   }
   return data;
 }

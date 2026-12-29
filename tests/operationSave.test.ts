@@ -73,7 +73,11 @@ describe('operationSaveErrorMessage', () => {
 describe('firestore.rules', () => {
   it('aceita operação adjust/income com adjustMode, contractedRate e incomeKind', () => {
     const rules = readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8');
-    expect(rules).toContain("data.type in ['buy', 'sell', 'adjust', 'income', 'corporate']");
+    expect(rules).toContain(
+      "data.type in ['buy', 'sell', 'adjust', 'income', 'corporate', 'derivative']"
+    );
+    expect(rules).toContain("data.derivativeKind == 'option'");
+    expect(rules).toContain("data.derivativeSide in ['buy', 'sell']");
     expect(rules).toContain(
       "data.incomeKind in ['dividend', 'jcp', 'fund_income', 'interest', 'lending', 'reimbursement', 'other']"
     );

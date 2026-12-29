@@ -24,7 +24,11 @@
  * duas vezes nem apagar o passado, quem chama segmenta `returnPrices`:
  * adjclose até o primeiro provento registrado, close depois dele
  * (segmentedReturnPrices em performanceData, com correção de split);
- * sem registro, o adjclose segue aproximando o retorno total. Usar adjclose como valor
+ * sem registro, o adjclose segue aproximando o retorno total. Ganho de
+ * derivativo (operação sintética `derivative`, amount assinado = resultado
+ * realizado no encerramento/vencimento) é retorno explícito igual ao
+ * provento, sem virar posição: prêmio aberto não infla o patrimônio.
+ * Usar adjclose como valor
  * distorceria o patrimônio histórico antes de split/provento. Sem
  * `returnPrices`, o retorno usa o próprio close (só variação de preço).
  * Posição ainda sem preço conhecido é valorizada pelo custo médio
@@ -37,7 +41,7 @@ export type PerformanceAssetType = 'stock' | 'fii' | 'etf' | 'fund' | 'fixed_inc
 export type PerformancePeriod = '1M' | '3M' | '6M' | '1A' | 'YTD' | 'ALL';
 
 export interface PerformanceOperation {
-  type: 'buy' | 'sell' | 'adjust' | 'income' | 'corporate';
+  type: 'buy' | 'sell' | 'adjust' | 'income' | 'corporate' | 'derivative';
   corporateKind?: 'bonus' | 'split' | 'reverse_split' | null;
   /** YYYY-MM-DD (dia civil em America/Sao_Paulo) */
   date: string;
@@ -96,6 +100,8 @@ export interface DailyPoint {
   dailyReturn: number;
   /** Houve ajuste de posição neste dia (quebra sinalizada, sem retorno inventado) */
   adjusted: boolean;
+  /** Retorno em caixa do dia (provento + resultado de derivativo), R$ */
+  cashGain?: number;
 }
 
 export interface AssetPerformance {
@@ -115,6 +121,8 @@ export interface AssetPerformance {
    * do trecho exato: venda + proventos - compra). UI sinaliza estimado.
    */
   estimated?: boolean;
+  /** Só retorno em caixa (card de opções sem posição/preço): valor 0, ganho no fluxo */
+  cashOnly?: boolean;
   /** Primeiro dia com posição ou fluxo; null se nunca houve */
   firstDate: string | null;
   /**
@@ -197,6 +205,7 @@ interface RawDaily {
   flow: number;
   dailyReturn: number;
   adjusted: boolean;
+  cashGain: number;
 }
 
 function sortedOps(operations: PerformanceOperation[]): PerformanceOperation[] {
@@ -267,7 +276,16 @@ export function buildAssetPerformance(
     !amountOnlyFund &&
     asset.type !== 'fixed_income' &&
     ops.some((op) => (op.type === 'buy' || op.type === 'sell') && op.quantity > 0 && op.amount > 0);
-  if (!hasValues && !hasPrices && !amountOnlyFund && !estimated) {
+  // Card só de derivativos (sem base/preço): entra pelo ganho em caixa,
+  // valor zero — o agregado soma o cashGain ao retorno da carteira.
+  const cashOnly =
+    !asset.forceExcluded &&
+    !hasValues &&
+    !hasPrices &&
+    !amountOnlyFund &&
+    !estimated &&
+    ops.some((op) => op.type === 'derivative');
+  if (!hasValues && !hasPrices && !amountOnlyFund && !estimated && !cashOnly) {
     return {
       id: asset.id,
       type: asset.type,
@@ -309,8 +327,10 @@ export function buildAssetPerformance(
     adjustDelta: number;
     /** Provento recebido no dia (retorno explícito) */
     income: number;
+    /** Retorno em caixa do dia (provento/derivativo) para o agregado */
+    cashGain: number;
   }
-  const noAdjust = { reconcileQtyDiff: 0, amountOnlyAdjust: false, adjustDelta: 0, income: 0 };
+  const noAdjust = { reconcileQtyDiff: 0, amountOnlyAdjust: false, adjustDelta: 0, income: 0, cashGain: 0 };
   const applyOp = (op: PerformanceOperation): OpEffect => {
     const amount = Math.abs(Number(op.amount) || 0);
     const opQty = Math.max(0, Number(op.quantity) || 0);
@@ -319,7 +339,14 @@ export function buildAssetPerformance(
       // então o aportado líquido cai pelo valor (ganho = valor - aportado
       // passa a incluir o provento) e o retorno do dia soma o valor.
       netContributed -= amount;
-      return { flow: -amount, ...noAdjust, income: amount };
+      return { flow: -amount, ...noAdjust, income: amount, cashGain: amount };
+    }
+    if (op.type === 'derivative') {
+      // Resultado realizado de opção (amount assinado): retorno no mês do
+      // encerramento/vencimento, sem posição. Perda entra negativa.
+      const result = Number(op.amount) || 0;
+      netContributed -= result;
+      return { flow: -result, ...noAdjust, income: result, cashGain: result };
     }
     if (amountOnlyFund) {
       // Espelha computePosition (ramo não-ticker): buy soma, sell subtrai,
@@ -343,7 +370,7 @@ export function buildAssetPerformance(
       const adjustDelta = amount - amountValue;
       amountValue = amount;
       netContributed += adjustDelta;
-      return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta, income: 0 };
+      return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta, income: 0, cashGain: 0 };
     }
     if (op.type === 'corporate') {
       // Evento corporativo: quantidade muda, custo e aportado preservados, sem fluxo.
@@ -386,7 +413,7 @@ export function buildAssetPerformance(
     }
     // reconcile: mantém o custo médio; aportado anda qtyDiff x custo médio,
     // para o ganho em R$ não saltar junto com a correção de quantidade.
-    if (opQty <= 0) return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta: 0, income: 0 };
+    if (opQty <= 0) return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta: 0, income: 0, cashGain: 0 };
     if (hasValues && quantity <= 0) {
       // Renda fixa nasceu só em R$ (quantity 0) e a conferência informa a
       // quantidade de âncora: não é correção proporcional de posição
@@ -396,14 +423,14 @@ export function buildAssetPerformance(
       // o salto — somar qtyDiff x unit aqui dobraria o aportado.
       quantity = opQty;
       totalCost = amount;
-      return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta: 0, income: 0 };
+      return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta: 0, income: 0, cashGain: 0 };
     }
     const unit = avgCost() || Math.max(0, Number(op.unitPrice) || 0) || amount / opQty;
     const qtyDiff = opQty - quantity;
     quantity = opQty;
     totalCost = quantity * unit;
     netContributed += qtyDiff * unit;
-    return { flow: 0, reconcileQtyDiff: qtyDiff, amountOnlyAdjust: false, adjustDelta: 0, income: 0 };
+    return { flow: 0, reconcileQtyDiff: qtyDiff, amountOnlyAdjust: false, adjustDelta: 0, income: 0, cashGain: 0 };
   };
 
   // Operações anteriores à janela entram no estado inicial. Reconcile só
@@ -489,10 +516,12 @@ export function buildAssetPerformance(
     let adjusted = false;
     let initialAdjust = false;
     let income = 0;
+    let cashGain = 0;
     for (const op of opsByDay.get(day) || []) {
       const effect = applyOp(op);
       flow += effect.flow;
       income += effect.income;
+      cashGain += effect.cashGain;
       reconcileQtyDiff += effect.reconcileQtyDiff;
       amountOnlyAdjust = amountOnlyAdjust || effect.amountOnlyAdjust;
       adjustDelta += effect.adjustDelta;
@@ -540,7 +569,7 @@ export function buildAssetPerformance(
       netContributed += value - flow - income - prevValue;
     }
 
-    raw.push({ date: day, value, netContributed, flow, dailyReturn, adjusted });
+    raw.push({ date: day, value, netContributed, flow, dailyReturn, adjusted, cashGain });
     prevQuantity = quantity;
     prevValue = value;
     prevReturnValue = quantity * effReturn();
@@ -552,6 +581,7 @@ export function buildAssetPerformance(
     excluded: false,
     amountOnly: amountOnlyFund,
     estimated,
+    cashOnly,
     firstDate,
     reliableFrom,
     daily: withIndex(raw),
@@ -571,6 +601,7 @@ function withIndex(raw: RawDaily[]): DailyPoint[] {
       index: round4(index),
       dailyReturn: Math.round(day.dailyReturn * 1e6) / 1e6,
       adjusted: day.adjusted,
+      cashGain: round2(day.cashGain || 0),
     };
   });
 }
@@ -614,6 +645,7 @@ export function aggregatePerformance(
     let netContributed = 0;
     let flow = 0;
     let adjusted = false;
+    let cashGain = 0;
     for (const asset of included) {
       const point = asset.daily[i];
       if (!point) continue;
@@ -621,8 +653,9 @@ export function aggregatePerformance(
       netContributed += point.netContributed;
       flow += point.flow;
       adjusted = adjusted || point.adjusted;
+      cashGain += point.cashGain || 0;
     }
-    return { date, value, netContributed, flow, dailyReturn: 0, adjusted };
+    return { date, value, netContributed, flow, dailyReturn: 0, adjusted, cashGain };
   });
 
   // TWR do conjunto: média dos retornos diários dos ativos ponderada pelo
@@ -630,20 +663,49 @@ export function aggregatePerformance(
   // foram tratados no retorno de cada ativo; ativo que entra hoje tem peso
   // zero hoje e passa a pesar amanhã.
   let index = 100;
+  // Ganho em caixa (pó/provento) sem patrimônio anterior para servir de
+  // base — inclusive no 1º dia da janela — não some: fica pendente e
+  // entra no retorno assim que houver patrimônio; se a janela acabar
+  // sem patrimônio, entra no último dia sobre o próprio valor.
+  let pendingCashGain = 0;
   const daily: DailyPoint[] = raw.map((day, i) => {
     let dailyReturn = 0;
-    if (i > 0) {
+    const base = i === 0 ? day.value : raw[i - 1].value;
+    if (i > 0 && base > 0) {
       const prev = raw[i - 1];
-      if (prev.value > 0) {
-        for (const asset of included) {
-          const prevPoint = asset.daily[i - 1];
-          const point = asset.daily[i];
-          if (!prevPoint || !point || prevPoint.value <= 0) continue;
+      for (const asset of included) {
+        const prevPoint = asset.daily[i - 1];
+        const point = asset.daily[i];
+        if (!prevPoint || !point) continue;
+        if (prevPoint.value > 0) {
           dailyReturn += (prevPoint.value / prev.value) * point.dailyReturn;
+        } else if (point.cashGain) {
+          // Ganho em caixa sem posição no dia anterior (ex.: pó de opção
+          // com a ação já vendida, card só de opções): entra no retorno
+          // da carteira pelo patrimônio total anterior, sem inflar valor.
+          pendingCashGain += point.cashGain;
         }
-        index *= 1 + dailyReturn;
+      }
+    } else {
+      // 1º dia da janela (ou patrimônio anterior zerado): o retorno do
+      // dia dos ativos não entra no índice, mas o ganho em caixa do dia
+      // é retorno da janela e entra pela base do próprio dia.
+      for (const asset of included) {
+        const point = asset.daily[i];
+        if (point?.cashGain) pendingCashGain += point.cashGain;
       }
     }
+    if (pendingCashGain !== 0) {
+      const pendingBase = base > 0 ? base : day.value;
+      if (pendingBase > 0) {
+        dailyReturn += pendingCashGain / pendingBase;
+        pendingCashGain = 0;
+      } else if (i === raw.length - 1) {
+        dailyReturn += pendingCashGain / Math.abs(pendingCashGain);
+        pendingCashGain = 0;
+      }
+    }
+    index *= 1 + dailyReturn;
     return {
       date: day.date,
       value: round2(day.value),
@@ -652,6 +714,7 @@ export function aggregatePerformance(
       index: round4(index),
       dailyReturn: Math.round(dailyReturn * 1e6) / 1e6,
       adjusted: day.adjusted,
+      cashGain: round2(day.cashGain || 0),
     };
   });
 
