@@ -177,3 +177,25 @@ describe('parseDecimalInput', () => {
     expect(parseDecimalInput(null)).toBeNaN();
   });
 });
+
+describe('computePosition — evento corporativo', () => {
+  it('bonificação soma quantidade preservando custo e preço médio cai', () => {
+    const p = computePosition(ACAO, [
+      op({ quantity: 100, unitPrice: 10, amount: 1000 }),
+      op({ type: 'corporate', corporateKind: 'bonus', date: '2026-02-10', quantity: 10, unitPrice: 0, amount: 0 }),
+    ]);
+    expect(p.quantity).toBe(110);
+    expect(p.invested).toBeCloseTo(1000);
+    expect(p.averagePrice).toBeCloseTo(1000 / 110);
+  });
+  it('split e grupamento ajustam quantidade sem mexer no custo', () => {
+    const p = computePosition(ACAO, [
+      op({ quantity: 100, unitPrice: 10, amount: 1000 }),
+      op({ type: 'corporate', corporateKind: 'split', date: '2026-02-10', quantity: 100, unitPrice: 0, amount: 0 }),
+      op({ type: 'corporate', corporateKind: 'reverse_split', date: '2026-03-10', quantity: 180, unitPrice: 0, amount: 0 }),
+    ]);
+    expect(p.quantity).toBe(20);
+    expect(p.invested).toBeCloseTo(1000);
+    expect(p.averagePrice).toBeCloseTo(50);
+  });
+});

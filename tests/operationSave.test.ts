@@ -72,8 +72,10 @@ describe('operationSaveErrorMessage', () => {
 describe('firestore.rules', () => {
   it('aceita operação adjust/income com adjustMode, contractedRate e incomeKind', () => {
     const rules = readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8');
-    expect(rules).toContain("data.type in ['buy', 'sell', 'adjust', 'income']");
-    expect(rules).toContain("data.incomeKind in ['dividend', 'jcp', 'fund_income', 'interest', 'other']");
+    expect(rules).toContain("data.type in ['buy', 'sell', 'adjust', 'income', 'corporate']");
+    expect(rules).toContain(
+      "data.incomeKind in ['dividend', 'jcp', 'fund_income', 'interest', 'lending', 'reimbursement', 'other']"
+    );
     expect(rules).toContain("data.adjustMode in ['reconcile', 'initial']");
     expect(rules).toContain("optNum(data, 'contractedRate')");
   });
