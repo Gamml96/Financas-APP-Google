@@ -402,14 +402,14 @@ describe('importação B3 de opções', () => {
     expect(proposals[0].assetLabel).toBe('CXSE3');
   });
 
-  it('base ambígua (PETR3/PETR4) vai para revisão', () => {
+  it('PETR3+PETR4: casa exato PETR4 do mapa, sem ambiguidade', () => {
     const proposals = buildB3Proposals(
       [row({ Produto: 'Opção de Compra - PETRK300 - PETR' })],
       [asset('a', 'PETR3'), asset('b', 'PETR4')],
       []
     );
-    expect(proposals[0].status).toBe('review');
-    expect(proposals[0].reason).toMatch(/prefixo PETR/);
+    expect(proposals[0].status).toBe('new');
+    expect(proposals[0].assetId).toBe('b');
   });
 
   it('futuro continua ignorado com motivo (limitação)', () => {
@@ -564,10 +564,10 @@ describe('underlyingTicker: raiz da série -> ativo-base real', () => {
     expect(underlyingTicker('JBSS')).toBe('JBSS3');
     expect(underlyingTicker('LREN')).toBe('LREN3');
   });
-  it('raiz fora do mapa cai para ON; entrada inválida volta como veio', () => {
-    expect(underlyingTicker('ABCD')).toBe('ABCD3');
+  it('raiz fora do mapa retorna null (sem ticker inventado)', () => {
+    expect(underlyingTicker('ABCD')).toBeNull();
     expect(underlyingTicker('brav')).toBe('BRAV3');
-    expect(underlyingTicker('')).toBe('');
+    expect(underlyingTicker('')).toBeNull();
   });
   it('importação B3 sem base cria card do ativo-base, não da raiz', () => {
     const rows = [{
@@ -579,5 +579,48 @@ describe('underlyingTicker: raiz da série -> ativo-base real', () => {
     const [proposal] = buildB3Proposals(rows, [], []);
     expect(proposal.newAsset).toMatchObject({ name: 'BRAV3', ticker: 'BRAV3', type: 'stock' });
     expect(proposal.assetLabel).toBe('BRAV3');
+  });
+  const optRow = (code: string, root: string) => ({
+    Data: '15/02/2026', 'Entrada/Saída': 'Credito',
+    Movimentação: 'Compra', Produto: `Opção de Compra - ${code} - ${root}`,
+    Instituição: 'CORRETORA X', Quantidade: 100,
+    'Preço unitário': 1, 'Valor da Operação': 100,
+  });
+  it('classe errada com mesmo prefixo não recebe a opção: revisão com base certa', () => {
+    const [proposal] = buildB3Proposals(
+      [optRow('PETRB123', 'PETR')],
+      [asset('on', 'PETR3')],
+      []
+    );
+    expect(proposal.status).toBe('review');
+    expect(proposal.assetId).toBeUndefined();
+    expect(proposal.newAsset).toMatchObject({ ticker: 'PETR4' });
+    expect(proposal.reason).toMatch(/outra classe/);
+  });
+  it('ticker exato do mapa casa mesmo havendo outra classe', () => {
+    const [proposal] = buildB3Proposals(
+      [optRow('PETRB123', 'PETR')],
+      [asset('on', 'PETR3'), asset('pn', 'PETR4')],
+      []
+    );
+    expect(proposal.status).toBe('new');
+    expect(proposal.assetId).toBe('pn');
+  });
+  it('raiz fora do mapa sem candidato: revisão sem ticker pré-selecionado', () => {
+    const [proposal] = buildB3Proposals([optRow('ABCDB123', 'ABCD')], [], []);
+    expect(proposal.status).toBe('review');
+    expect(proposal.newAsset).toBeUndefined();
+    expect(proposal.assetId).toBeUndefined();
+    expect(proposal.reason).toMatch(/fora do mapa/);
+  });
+  it('raiz fora do mapa com card de prefixo: revisão, não anexa por prefixo', () => {
+    const [proposal] = buildB3Proposals(
+      [optRow('ABCDB123', 'ABCD')],
+      [asset('x', 'ABCD3')],
+      []
+    );
+    expect(proposal.status).toBe('review');
+    expect(proposal.assetId).toBeUndefined();
+    expect(proposal.newAsset).toBeUndefined();
   });
 });

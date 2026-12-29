@@ -121,9 +121,9 @@ export function isOptionCode(raw: unknown): boolean {
  * Raiz da série -> ticker negociável do ativo-base. A raiz sozinha não é
  * papel negociável: BBDC é Bradesco PN (BBDC4), JBSS era JBS ON (JBSS3,
  * hoje BDR JBSS32 — o card histórico mantém o ticker da época das séries).
- * Raiz fora do mapa cai para ON (raiz+3), classe padrão da maioria; o
- * card nasce encerrado (quantidade zero) e Gabriel pode corrigir o
- * ticker no Editar se a base for outra classe.
+ * Raiz fora do mapa retorna null: raiz+3 pode ser papel inexistente ou
+ * de outra classe, então a importação manda para revisão manual em vez
+ * de pré-selecionar um ticker inventado.
  */
 export const OPTION_UNDERLYING_TICKERS: Record<string, string> = {
   BBDC: 'BBDC4',
@@ -151,12 +151,40 @@ export const OPTION_UNDERLYING_TICKERS: Record<string, string> = {
   SAPR: 'SAPR11',
   ALUP: 'ALUP11',
   ENGI: 'ENGI11',
+  // ON líquidas com opção (base é a própria ON).
+  BBAS: 'BBAS3',
+  VALE: 'VALE3',
+  ABEV: 'ABEV3',
+  WEGE: 'WEGE3',
+  RENT: 'RENT3',
+  SUZB: 'SUZB3',
+  EQTL: 'EQTL3',
+  PRIO: 'PRIO3',
+  RADL: 'RADL3',
+  SBSP: 'SBSP3',
+  B3SA: 'B3SA3',
+  BBSE: 'BBSE3',
+  CSAN: 'CSAN3',
+  EMBR: 'EMBR3',
+  HYPE: 'HYPE3',
+  MGLU: 'MGLU3',
+  MULT: 'MULT3',
+  PSSA: 'PSSA3',
+  RAIZ: 'RAIZ4',
+  RDOR: 'RDOR3',
+  RAIL: 'RAIL3',
+  SMTO: 'SMTO3',
+  TOTS: 'TOTS3',
+  UGPA: 'UGPA3',
+  VBBR: 'VBBR3',
+  VIVT: 'VIVT3',
+  YDUQ: 'YDUQ3',
 };
 
-export function underlyingTicker(underlying: unknown): string {
+export function underlyingTicker(underlying: unknown): string | null {
   const root = String(underlying ?? '').trim().toUpperCase();
-  if (!/^[A-Z][A-Z0-9]{3}$/.test(root)) return root;
-  return OPTION_UNDERLYING_TICKERS[root] ?? `${root}3`;
+  if (!/^[A-Z][A-Z0-9]{3}$/.test(root)) return null;
+  return OPTION_UNDERLYING_TICKERS[root] ?? null;
 }
 
 // ---------------------------------------------------------------------------
