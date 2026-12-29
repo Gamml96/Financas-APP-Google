@@ -16,6 +16,17 @@
  *  - VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY / VAPID_SUBJECT
  *  - REMINDER_CRON_SECRET
  *  - FIRESTORE_DATABASE_ID (opcional)
+ *
+ * Isolamento preview/produção: se o env declara outro projeto que não
+ * o da service account (preview leve, VITE_FIREBASE_PROJECT_ID do
+ * projeto de teste com service account de produção), responde 503
+ * cross-project-blocked sem tocar o Firestore nem enviar push — o
+ * cron chamando a URL de preview não lê/grava dado de produção. O
+ * cron em produção (sem env divergente) mantém o comportamento. Com
+ * service account do próprio projeto de preview (isolamento
+ * completo), opera só no banco de preview. Divergência entre
+ * VITE_FIREBASE_PROJECT_ID e FIREBASE_PROJECT_ID é 500
+ * server-misconfigured (ver api/_lib/sessionAuth.ts).
  */
 
 import process from 'node:process';
@@ -35,6 +46,10 @@ import {
   reminderWindow,
 } from './_lib/reminders.js';
 import type { ReminderDoc, StoredSubscription } from './_lib/reminders.js';
+import {
+  SessionAuthError,
+  assertServerFirestoreProject,
+} from './_lib/sessionAuth.js';
 
 export const config = { maxDuration: 60 };
 
@@ -51,6 +66,12 @@ function getDb(): Firestore {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
   if (!raw) throw new Error('missing-service-account');
   const serviceAccount = JSON.parse(raw);
+  // Antes de inicializar/tocar o Firestore: env de outro projeto
+  // (preview) com service account de produção bloqueia aqui.
+  assertServerFirestoreProject(
+    process.env,
+    String(serviceAccount.project_id || '')
+  );
   if (!getApps().length) {
     initializeApp({
       credential: cert(serviceAccount),
@@ -134,6 +155,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(401).json({ error: 'unauthorized' });
   }
 
+  // Banco (e a guarda cross-project) antes do VAPID: deploy de preview
+  // bloqueia sem tocar Firestore nem preparar envio de push.
+  let db: Firestore;
+  try {
+    db = getDb();
+  } catch (error) {
+    if (error instanceof SessionAuthError) {
+      return res
+        .status(error.status)
+        .json({ error: error.code, message: error.message });
+    }
+    console.error('Falha ao inicializar Firebase Admin:', error);
+    return res.status(500).json({ error: 'firebase-admin-init-failed' });
+  }
+
   const publicKey = process.env.VAPID_PUBLIC_KEY;
   const privateKey = process.env.VAPID_PRIVATE_KEY;
   if (!publicKey || !privateKey) {
@@ -144,14 +180,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     publicKey,
     privateKey
   );
-
-  let db: Firestore;
-  try {
-    db = getDb();
-  } catch (error) {
-    console.error('Falha ao inicializar Firebase Admin:', error);
-    return res.status(500).json({ error: 'firebase-admin-init-failed' });
-  }
 
   const testUid = typeof req.query.uid === 'string' ? req.query.uid : '';
   const isTest = req.query.test === '1';

@@ -39,6 +39,10 @@ export interface ServerAdmin {
 let cachedAdmin: ServerAdmin | null = null;
 
 export function getServerAdmin(): ServerAdmin {
+  // Divergência cliente/servidor é erro de configuração: falha fechado
+  // mesmo com admin já cacheado neste processo (ver
+  // assertProjectIdEnvConsistent).
+  assertProjectIdEnvConsistent(process.env);
   if (cachedAdmin) return cachedAdmin;
 
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
@@ -101,7 +105,8 @@ export interface SessionInfo {
    * do servidor (ex.: sessão do vidi-preview num deploy cuja service
    * account ainda é a de produção). Sessão assim só pode ser usada por
    * endpoints read-only de dados de mercado (history/tesouro): quem
-   * lê/grava o Firestore da service account (api/v1, cache CVM) tem de
+   * lê/grava o Firestore da service account (api/v1, send-reminders,
+   * snooze, cache CVM) tem de
    * bloquear ou isolar — ver isCrossProjectEnvironment.
    */
   crossProject: boolean;
@@ -185,12 +190,20 @@ export async function verifyFirebaseIdToken(
  * Aceitar o token NÃO autoriza usar o Firestore da service account:
  * se os projetos diferem (service account ainda é a de produção),
  * sessão do preview só serve aos endpoints read-only de mercado
- * (history/tesouro). api/v1 bloqueia nesse estado e o cache CVM não
- * toca o Firestore (só memória) — sessão de outro projeto nunca lê
- * nem escreve no banco de produção. Isolamento completo do preview
- * (v1 + cache no projeto de teste) exige service account do próprio
- * vidi-preview escopada em Preview na Vercel; ver
- * docs/firestore-cache.md ("Preview isolado").
+ * (history/tesouro). api/v1, send-reminders e snooze bloqueiam nesse
+ * estado e o cache CVM não toca o Firestore (só memória) — sessão de
+ * outro projeto nunca lê nem escreve no banco de produção.
+ * Isolamento completo do preview (v1 + cache no projeto de teste)
+ * exige service account do próprio vidi-preview escopada em Preview
+ * na Vercel; ver docs/firestore-cache.md ("Preview isolado").
+ *
+ * `FIREBASE_PROJECT_ID` (servidor) e `VITE_FIREBASE_PROJECT_ID`
+ * (cliente) declarando projetos DIFERENTES é erro de configuração,
+ * não precedência: quem chama valida com
+ * `assertProjectIdEnvConsistent` e falha fechado. Sem isso, por
+ * exemplo, cliente no preview + `FIREBASE_PROJECT_ID` de produção
+ * destravava a v1/reminders contra o Firestore de produção a partir
+ * da URL de preview.
  */
 export function resolveSessionProjectId(
   env: Record<string, string | undefined>,
@@ -203,20 +216,86 @@ export function resolveSessionProjectId(
   );
 }
 
+/** Cliente e servidor declaram projetos diferentes nas envs. */
+export function hasProjectIdEnvDivergence(
+  env: Record<string, string | undefined>
+): boolean {
+  const clientProjectId = env.VITE_FIREBASE_PROJECT_ID?.trim() || '';
+  const serverProjectId = env.FIREBASE_PROJECT_ID?.trim() || '';
+  return Boolean(clientProjectId && serverProjectId && clientProjectId !== serverProjectId);
+}
+
+/**
+ * Falha fechado (500 server-misconfigured, mensagem clara sem valores)
+ * se `VITE_FIREBASE_PROJECT_ID` e `FIREBASE_PROJECT_ID` divergirem.
+ * Só uma das duas definida é o estado normal (preview leve usa só a
+ * VITE_*; produção, nenhuma ou as duas iguais).
+ */
+export function assertProjectIdEnvConsistent(
+  env: Record<string, string | undefined>
+): void {
+  if (hasProjectIdEnvDivergence(env)) {
+    throw new SessionAuthError(
+      500,
+      'server-misconfigured',
+      'Configuração Firebase divergente: VITE_FIREBASE_PROJECT_ID e ' +
+        'FIREBASE_PROJECT_ID apontam para projetos diferentes. Defina o ' +
+        'mesmo projeto nas duas ou remova FIREBASE_PROJECT_ID.'
+    );
+  }
+}
+
 /**
  * true quando o ambiente declara um projeto de sessão diferente do
  * projeto da service account — o estado em que tocar o Firestore do
- * servidor vazaria para o outro projeto (preview -> produção).
- * Quem grava nesse Firestore (api/v1, cache CVM) bloqueia/isola aqui.
+ * servidor vazaria para o outro projeto (preview -> produção) — ou
+ * quando as envs de cliente/servidor divergem entre si (nesse caso
+ * nenhum dos dois projetos declarados é confiável). Quem lê/grava
+ * nesse Firestore (api/v1, send-reminders, snooze, cache CVM)
+ * bloqueia/isola aqui.
  */
 export function isCrossProjectEnvironment(
   env: Record<string, string | undefined>,
   serviceAccountProjectId: string
 ): boolean {
+  if (hasProjectIdEnvDivergence(env)) return true;
   const sessionProjectId = resolveSessionProjectId(env, serviceAccountProjectId);
   return Boolean(
     sessionProjectId && serviceAccountProjectId && sessionProjectId !== serviceAccountProjectId
   );
+}
+
+/**
+ * Guarda para endpoints sem sessão que usam o Firestore da service
+ * account (send-reminders, snooze): o cron em produção (sem env de
+ * projeto divergente) segue normal; num deploy cujo env declara outro
+ * projeto (preview leve), bloqueia com 503 cross-project-blocked
+ * ANTES de inicializar/tocar o Firestore — chamar o cron ou o snooze
+ * pela URL de preview não lê nem grava no banco de produção, nem
+ * envia push para as inscrições de produção. Divergência entre as
+ * envs é 500 server-misconfigured; service account sem project_id
+ * também falha fechado (sem provar isolamento, não toca).
+ */
+export function assertServerFirestoreProject(
+  env: Record<string, string | undefined>,
+  serviceAccountProjectId: string
+): void {
+  assertProjectIdEnvConsistent(env);
+  if (!serviceAccountProjectId.trim()) {
+    throw new SessionAuthError(
+      500,
+      'server-misconfigured',
+      'Credencial do Firebase sem project_id; Firestore do servidor não foi acessado.'
+    );
+  }
+  if (isCrossProjectEnvironment(env, serviceAccountProjectId)) {
+    throw new SessionAuthError(
+      503,
+      'cross-project-blocked',
+      'Indisponível neste ambiente: o projeto Firebase declarado difere ' +
+        'do projeto da service account; o Firestore do servidor não foi acessado.'
+    );
+  }
 }
 
 export function resolveSessionDatabaseId(
@@ -264,6 +343,10 @@ export async function requireAllowedSession(
   if (!token || token.split('.').length !== 3) {
     throw new SessionAuthError(401, 'missing-credentials', 'Envie a sessão em "Authorization: Bearer <ID token>".');
   }
+
+  // Envs de cliente/servidor divergentes: nem tenta validar sessão
+  // contra um dos projetos — erro de configuração claro, fail-closed.
+  assertProjectIdEnvConsistent(process.env);
 
   const { db, projectId: serviceAccountProjectId } = getServerAdmin();
   const projectId = resolveSessionProjectId(process.env, serviceAccountProjectId);

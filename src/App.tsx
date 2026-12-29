@@ -19,6 +19,7 @@ import { OperationType, Timestamp, User, addDoc, auth, collection, db, deleteDoc
 import { signOut } from 'firebase/auth';
 import { clearIndexedDbPersistence, terminate, waitForPendingWrites } from 'firebase/firestore';
 import { clearInvestmentCache, defaultInvestmentCacheStorage, resumeInvestmentCachePersist } from './services/investmentCache';
+import { runLogoutFlow } from './services/logoutFlow';
 import { useBodyScrollLock } from './hooks/useBodyScrollLock';
 import { useSheetDrag } from './hooks/useSheetDrag';
 import { ADMIN_EMAIL, APP_ICON, DEFAULT_CATEGORIES, FINANCIAL_TIPS, safeStorage } from './lib/appShared';
@@ -220,58 +221,40 @@ function AppContent() {
   const logoutInFlightRef = useRef(false);
 
   /**
-   * Logout sem deixar dado neste aparelho:
-   * 1. limpa caches locais de investimentos de todos os usuários +
-   *    caches de cotação (flag anti-flush armada);
-   * 2. espera até 1,5s as escritas pendentes — se essa espera
-   *    FALHAR, o signOut é tentado mesmo assim (sair da conta em
-   *    aparelho compartilhado vem primeiro; escrita não confirmada
-   *    é descartada com o cache);
-   * 3. signOut; se ele falhar, usuário continua logado, a persistência
-   *    do cache volta e nada é terminado/recarregado;
-   * 4. limpa os caches de novo (fetch/flush que terminou durante o
-   *    signOut não deixa resíduo), limpa o IndexedDB do Firestore
-   *    (terminate + clearIndexedDbPersistence) e recarrega — o
-   *    terminate torna o `db` inutilizável, o reload é obrigatório.
-   * Se outra aba estiver aberta, a limpeza do IndexedDB pode falhar
-   * (failed-precondition); o reload acontece mesmo assim.
+   * Logout sem deixar dado neste aparelho, sem botão morto: a
+   * orquestração (src/services/logoutFlow.ts) garante que falha ou
+   * trava na limpeza de cache/IndexedDB ou na espera das escritas
+   * pendentes nunca impede o signOut, e que signOut falho sempre dá
+   * feedback (toast) com a persistência do cache restaurada.
    */
   const handleLogout = async () => {
     if (logoutInFlightRef.current) return;
     logoutInFlightRef.current = true;
     const uid = auth.currentUser?.uid ?? user?.uid;
-    clearAllLocalCaches(uid);
     try {
-      await Promise.race([
-        waitForPendingWrites(db),
-        new Promise((resolve) => setTimeout(resolve, 1500)),
-      ]);
-    } catch (err) {
-      console.warn(
-        'Falha ao aguardar escritas pendentes no logout; tentando sair mesmo assim.',
-        err
-      );
-    }
-    try {
-      await signOut(auth);
-    } catch (err) {
-      console.error('Falha ao sair da conta:', err);
-      if (uid) resumeInvestmentCachePersist(defaultInvestmentCacheStorage(), uid);
-      logoutInFlightRef.current = false;
-      setToast({
-        message: 'Não foi possível sair agora. Confira sua conexão e tente de novo.',
-        type: 'error',
+      await runLogoutFlow({
+        clearLocalCaches: () => clearAllLocalCaches(uid),
+        waitForPendingWrites: () => waitForPendingWrites(db),
+        signOut: () => signOut(auth),
+        resumeCachePersist: () => {
+          if (uid) resumeInvestmentCachePersist(defaultInvestmentCacheStorage(), uid);
+        },
+        clearIndexedDb: async () => {
+          await terminate(db);
+          await clearIndexedDbPersistence(db);
+        },
+        reload: () => window.location.reload(),
+        onSignOutError: () =>
+          setToast({
+            message: 'Não foi possível sair agora. Confira sua conexão e tente de novo.',
+            type: 'error',
+          }),
       });
-      return;
+    } finally {
+      // Reload com sucesso desmonta a página; se ele não acontecer
+      // (bloqueado/no-op) ou o signOut falhar, o botão volta a viver.
+      logoutInFlightRef.current = false;
     }
-    clearAllLocalCaches(uid);
-    try {
-      await terminate(db);
-      await clearIndexedDbPersistence(db);
-    } catch (err) {
-      console.warn('Não foi possível limpar o cache IndexedDB no logout.', err);
-    }
-    window.location.reload();
   };
   const [isPrivateMode, setIsPrivateMode] = useState(() => {
     if (typeof window !== 'undefined') {

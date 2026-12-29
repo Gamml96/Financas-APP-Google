@@ -33,13 +33,18 @@
  * "Sincronizar tudo" na tela): listener sem watermark, conjunto
  * autoritativo do servidor substitui o cache.
  *
- * Primeira vez / legado: sem cache, cache v1 (sem cursor) ou nenhum
- * documento com `updatedAt` => sincronização completa; o cursor nasce
- * dela. Documentos legados sem `updatedAt` que já estão no cache
- * continuam válidos: toda escrita atual (app com `serverTimestamp()`,
- * API v1) carimba `updatedAt`, então qualquer alteração/exclusão
- * futura deles entra pelo watermark; o que escapar disso a
- * reconciliação periódica corrige.
+ * Primeira vez / legado: sem cache ou cache v1 (sem cursor) =>
+ * sincronização completa; o cursor nasce dela. Se a reconciliação
+ * completa não encontra NENHUM documento com `updatedAt` são (coleção
+ * só de legados, ou vazia), não há cursor para nascer — sem marca
+ * explícita, toda abertura repetiria a sync completa para sempre.
+ * Nesse caso persiste `cursorlessReconciled` e a abertura seguinte
+ * ouve watermark desde o epoch (`updatedAt > 0`): os legados já
+ * cacheados ficam, e qualquer escrita atual (app com
+ * `serverTimestamp()`, API v1) carimba `updatedAt` e entra por essa
+ * query, avançando o cursor de verdade. O que escapar (legado
+ * alterado/apagado sem `updatedAt` por cliente antigo) a
+ * reconciliação periódica de 7 dias corrige, como nos demais casos.
  *
  * Cursor envenenado: `updatedAt` muito no futuro (relógio adulterado,
  * escrita via Admin SDK, que ignora as rules) NÃO avança o cursor além
@@ -104,6 +109,15 @@ export interface InvestmentCollectionCacheMeta {
   cursor: InvestmentWatermark | null;
   /** Epoch ms da última reconciliação completa confirmada. */
   lastFullSyncAt: number | null;
+  /**
+   * A última reconciliação completa confirmada não achou nenhum
+   * `updatedAt` são (só legados sem `updatedAt`, ou coleção vazia),
+   * então `cursor` é null legitimamente — não é legado v1 nem cursor
+   * perdido/corrompido. Com a reconciliação em dia, a abertura ouve
+   * watermark desde o epoch em vez de repetir a sync completa.
+   * Só vale com `cursor === null` e `lastFullSyncAt` válido.
+   */
+  cursorlessReconciled: boolean;
   /** Havia payload válido deste usuário/coleção no aparelho. */
   hasCache: boolean;
   /** Corrupção detectada na leitura; null = payload são ou ausente. */
@@ -156,6 +170,15 @@ export const WATERMARK_OVERLAP_MS = 100;
  * 2100 esconder todas as escritas reais seguintes.
  */
 export const WATERMARK_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+/**
+ * Cursor-sentinela da coleção reconciliada sem nenhum `updatedAt`
+ * (só legados/vazia): a query vira `updatedAt > epoch`, que devolve
+ * qualquer documento que ganhe `updatedAt` daqui em diante sem reler
+ * os legados já cacheados. Não é cursor de verdade: nunca persiste
+ * (o payload guarda `cursor: null` + `cursorlessReconciled`) e some
+ * assim que um `updatedAt` são avança o cursor real.
+ */
+export const LEGACY_EPOCH_CURSOR: InvestmentWatermark = { seconds: 0, nanoseconds: 0 };
 
 export function investmentCacheKey(userId: string, collection: InvestmentCacheCollection): string {
   return `${KEY_PREFIX}:v1:${userId}:${collection}`;
@@ -187,7 +210,8 @@ export function isInvestmentCachePersistSuppressed(
 /**
  * Logout: apaga o cache local de investimentos do usuário e arma a flag
  * que vence o flush de desmontagem. O IndexedDB do Firestore é limpo à
- * parte em `src/firebase.ts` (exige `terminate()` + reload).
+ * parte no logout do App (`src/services/logoutFlow.ts`; exige
+ * `terminate()` + reload).
  */
 export function clearInvestmentCache(
   storage: InvestmentCacheStorage | null,
@@ -378,6 +402,13 @@ function isValidCursorWatermark(value: unknown): value is InvestmentWatermark {
   );
 }
 
+/** Sentinela de legado reconciliado sem `updatedAt` (ver constante). */
+export function isLegacyEpochCursor(
+  value: InvestmentWatermark | null | undefined
+): value is InvestmentWatermark {
+  return Boolean(value && value.seconds === 0 && value.nanoseconds === 0);
+}
+
 export function watermarkToMs(wm: InvestmentWatermark): number {
   return wm.seconds * 1000 + wm.nanoseconds / 1_000_000;
 }
@@ -494,14 +525,17 @@ export function advanceWatermark(
     return isValidCursorWatermark(reset) ? reset : null;
   }
   const floor =
-    cursor && isValidCursorWatermark(cursor) && !isFutureWatermark(cursor, now, maxFutureSkewMs)
+    cursor &&
+    (isLegacyEpochCursor(cursor) ||
+      (isValidCursorWatermark(cursor) && !isFutureWatermark(cursor, now, maxFutureSkewMs)))
       ? cursor
       : null;
   if (!max) return floor;
   const next = subtractOverlap(max);
   if (floor && compareWatermarks(next, floor) <= 0) return floor;
-  // Cursor resultante no epoch (max dentro da folga) não é cursor:
-  // null força sync completa em vez de query `> epoch` lendo tudo.
+  // Cursor resultante no epoch (max dentro da folga) não é cursor de
+  // verdade: mantém o piso (epoch sentinela ou null, que força sync
+  // completa) em vez de inventar um cursor real no epoch.
   return isValidCursorWatermark(next) ? next : floor;
 }
 
@@ -524,6 +558,7 @@ export interface InvestmentSyncPlan {
   reason:
     | 'no-cache'
     | 'legacy-no-cursor'
+    | 'legacy-no-updated-at'
     | 'periodic'
     | 'manual'
     | 'watermark'
@@ -536,11 +571,17 @@ export interface InvestmentSyncPlan {
  * Decide como ouvir a coleção nesta abertura:
  * - cache corrompido (payload/itens) ou cursor corrompido/futuro =>
  *   completa de recuperação, sem confiar no cursor salvo;
- * - sem cache válido, cache legado sem cursor ou reconciliação vencida
- *   (7 dias) / pedida manualmente => completa;
+ * - sem cache válido, cache legado sem cursor (v1 ou cursor perdido
+ *   sem marca de reconciliação) ou reconciliação vencida (7 dias) /
+ *   pedida manualmente => completa;
+ * - reconciliada sem nenhum `updatedAt` (`cursorlessReconciled`) e
+ *   reconciliação em dia => watermark desde o epoch: legado já
+ *   cacheado não força sync completa a cada abertura, e documento
+ *   que ganhar `updatedAt` entra pela query;
  * - com cursor são e reconciliação em dia => só `updatedAt > cursor`.
  * O cursor é revalidado aqui (não só na leitura do disco) para meta
  * montada em memória com cursor envenenado também cair em recuperação.
+ * O epoch sentinela em memória não é corrupção.
  */
 export function planInvestmentSync(
   meta: InvestmentCollectionCacheMeta,
@@ -555,19 +596,27 @@ export function planInvestmentSync(
   }
   if (
     meta.cursor &&
+    !isLegacyEpochCursor(meta.cursor) &&
     (!isValidCursorWatermark(meta.cursor) || isFutureWatermark(meta.cursor, now))
   ) {
     return { mode: 'full', reason: 'corrupt-cursor', cursor: null };
   }
   if (options.forceFull) return { mode: 'full', reason: 'manual', cursor: meta.cursor };
   if (!meta.hasCache) return { mode: 'full', reason: 'no-cache', cursor: null };
-  if (!meta.cursor) return { mode: 'full', reason: 'legacy-no-cursor', cursor: null };
-  if (
+  const reconciliationDue =
     meta.lastFullSyncAt === null ||
     // Reconciliação "no futuro" nunca venceria: meta podre, refaz.
     meta.lastFullSyncAt > now + WATERMARK_MAX_FUTURE_SKEW_MS ||
-    now - meta.lastFullSyncAt >= FULL_RECONCILIATION_INTERVAL_MS
-  ) {
+    now - meta.lastFullSyncAt >= FULL_RECONCILIATION_INTERVAL_MS;
+  if (!meta.cursor || isLegacyEpochCursor(meta.cursor)) {
+    if (meta.cursorlessReconciled && meta.lastFullSyncAt !== null) {
+      return reconciliationDue
+        ? { mode: 'full', reason: 'periodic', cursor: null }
+        : { mode: 'watermark', reason: 'legacy-no-updated-at', cursor: LEGACY_EPOCH_CURSOR };
+    }
+    return { mode: 'full', reason: 'legacy-no-cursor', cursor: null };
+  }
+  if (reconciliationDue) {
     return { mode: 'full', reason: 'periodic', cursor: meta.cursor };
   }
   return { mode: 'watermark', reason: 'watermark', cursor: meta.cursor };
@@ -779,6 +828,8 @@ interface CachePayload {
   savedAt: number;
   cursor?: InvestmentWatermark | null;
   lastFullSyncAt?: number | null;
+  /** Reconciliada sem nenhum `updatedAt` são (ver meta). */
+  cursorlessReconciled?: boolean;
   items: unknown[];
 }
 
@@ -786,6 +837,7 @@ const EMPTY_META: InvestmentCollectionCacheMeta = {
   savedAt: null,
   cursor: null,
   lastFullSyncAt: null,
+  cursorlessReconciled: false,
   hasCache: false,
   corruption: null,
 };
@@ -842,7 +894,14 @@ function loadCollection<T extends { id: string; userId: string }>(
     // Legado sem cursor: hidrata e força sync completa, sem corrupção.
     return {
       items,
-      meta: { savedAt: parsed.savedAt, cursor: null, lastFullSyncAt: null, hasCache: true, corruption: null },
+      meta: {
+        savedAt: parsed.savedAt,
+        cursor: null,
+        lastFullSyncAt: null,
+        cursorlessReconciled: false,
+        hasCache: true,
+        corruption: null,
+      },
     };
   }
   const lastFullSyncAt =
@@ -876,6 +935,14 @@ function loadCollection<T extends { id: string; userId: string }>(
       savedAt: parsed.savedAt,
       cursor,
       lastFullSyncAt: corruption ? null : lastFullSyncAt,
+      // A marca só vale no estado que ela descreve: sem cursor, com
+      // reconciliação válida e sem corrupção. Fora disso é ignorada
+      // (cursor real manda; corrupção força recuperação).
+      cursorlessReconciled:
+        parsed.cursorlessReconciled === true &&
+        cursor === null &&
+        lastFullSyncAt !== null &&
+        corruption === null,
       hasCache: true,
       corruption,
     },
@@ -913,6 +980,13 @@ export function loadInvestmentCache(
 export interface SaveInvestmentCacheOptions {
   cursor: InvestmentWatermark | null;
   lastFullSyncAt: number | null;
+  /**
+   * Reconciliação completa confirmada sem nenhum `updatedAt` são:
+   * persiste a marca para a próxima abertura ir de watermark-epoch
+   * em vez de repetir a sync completa. Ignorado se houver cursor
+   * real ou reconciliação inválida.
+   */
+  cursorlessReconciled?: boolean;
   /** Injetáveis para teste; padrão são os tetos do módulo. */
   maxCollectionChars?: number;
   maxTotalChars?: number;
@@ -969,6 +1043,12 @@ export function saveInvestmentCacheCollection(
       savedAt: now,
       cursor,
       lastFullSyncAt,
+      // Epoch sentinela/marca só persistem como marca + cursor null;
+      // cursor envenenado saneado para null SEM a marca continua
+      // forçando sync completa na próxima abertura.
+      ...(options.cursorlessReconciled && cursor === null && lastFullSyncAt !== null
+        ? { cursorlessReconciled: true }
+        : {}),
       items: items.map((item) => encodeCacheValue(item)),
     };
     const raw = JSON.stringify(payload);

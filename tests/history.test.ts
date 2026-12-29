@@ -78,12 +78,14 @@ describe('projeto Firebase da sessão por ambiente', () => {
   it('produção sem variável: vale o projeto da service account', () => {
     expect(resolveSessionProjectId({}, 'prod-project')).toBe('prod-project');
   });
-  it('FIREBASE_PROJECT_ID tem precedência', () => {
+  it('FIREBASE_PROJECT_ID consistente com o cliente é o projeto da sessão', () => {
     expect(
       resolveSessionProjectId(
-        { FIREBASE_PROJECT_ID: 'a', VITE_FIREBASE_PROJECT_ID: 'b' },
+        { FIREBASE_PROJECT_ID: 'vidi-preview', VITE_FIREBASE_PROJECT_ID: 'vidi-preview' },
         'prod-project'
       )
-    ).toBe('a');
+    ).toBe('vidi-preview');
+    // Divergentes não é precedência: assertProjectIdEnvConsistent
+    // falha fechado (ver tests/crossProject.test.ts).
   });
 });

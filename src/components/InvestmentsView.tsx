@@ -118,6 +118,8 @@ import {
   initialInvestmentSyncState,
   investmentCacheCorruptionMessage,
   investmentSyncErrorMessage,
+  isLegacyEpochCursor,
+  LEGACY_EPOCH_CURSOR,
   loadInvestmentCache,
   planInvestmentSync,
   reconcileInvestmentSnapshot,
@@ -460,7 +462,9 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   // - Sem cache/cursor (primeira vez ou legado), reconciliação vencida
   //   (7 dias) ou "Sincronizar tudo": listener completo reconcilia o
   //   conjunto autoritativo e, confirmado pelo servidor, troca para o
-  //   listener de watermark na mesma sessão.
+  //   listener de watermark na mesma sessão. Coleção reconciliada sem
+  //   nenhum updatedAt (só legados) ouve watermark desde o epoch nas
+  //   aberturas seguintes, sem repetir a completa por legado cacheado.
   // - Deleções são tombstone (deletedAt + updatedAt), então entram pelo
   //   watermark; a reconciliação completa cobre cliente antigo que
   //   apaga de verdade ou grava sem updatedAt.
@@ -486,6 +490,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           items: (Investment | InvestmentOperation)[];
           cursor: InvestmentWatermark | null;
           lastFullSyncAt: number | null;
+          cursorlessReconciled: boolean;
           savedAt: number;
         }
       >
@@ -536,6 +541,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       mode: 'full' | 'watermark';
       cursor: InvestmentWatermark | null;
       lastFullSyncAt: number | null;
+      cursorlessReconciled: boolean;
       hasCache: boolean;
       indexFallback: boolean;
       fullReconciled: boolean;
@@ -551,6 +557,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         // o plano descarta (null) e a sync completa o reconstrói.
         cursor: assetsPlan.cursor,
         lastFullSyncAt: metas.assets.lastFullSyncAt,
+        cursorlessReconciled: metas.assets.cursorlessReconciled,
         hasCache: metas.assets.hasCache,
         indexFallback: false,
         fullReconciled: false,
@@ -567,6 +574,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         mode: operationsPlan.mode,
         cursor: operationsPlan.cursor,
         lastFullSyncAt: metas.operations.lastFullSyncAt,
+        cursorlessReconciled: metas.operations.cursorlessReconciled,
         hasCache: metas.operations.hasCache,
         indexFallback: false,
         fullReconciled: false,
@@ -606,7 +614,11 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         userId,
         collectionName,
         pending.items,
-        { cursor: pending.cursor, lastFullSyncAt: pending.lastFullSyncAt },
+        {
+          cursor: pending.cursor,
+          lastFullSyncAt: pending.lastFullSyncAt,
+          cursorlessReconciled: pending.cursorlessReconciled,
+        },
         pending.savedAt
       );
     };
@@ -628,6 +640,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         items,
         cursor: runtime.cursor,
         lastFullSyncAt: runtime.lastFullSyncAt,
+        cursorlessReconciled: runtime.cursorlessReconciled,
         savedAt,
       };
       const timer = persistTimersRef.current[collectionName];
@@ -749,6 +762,11 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         );
         const cursorChanged = !watermarksEqual(nextCursor, runtime.cursor);
         runtime.cursor = nextCursor;
+        // Cursor real nasceu/avançou: a marca de legado sem updatedAt
+        // não descreve mais a coleção.
+        if (nextCursor && !isLegacyEpochCursor(nextCursor)) {
+          runtime.cursorlessReconciled = false;
+        }
         let fullSyncChanged = false;
         if (
           runtime.mode === 'full' &&
@@ -759,8 +777,13 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
           // Primeira confirmação da reconciliação completa neste
           // listener: registra quando foi (mesmo se nada mudou, é o
           // que evita repetir a sync completa na próxima abertura).
+          // Sem nenhum updatedAt são o cursor fica null: marca
+          // cursorlessReconciled para a próxima abertura ir de
+          // watermark-epoch, não de sync completa de novo (loop do
+          // legado já cacheado).
           runtime.fullSyncRecorded = true;
           runtime.lastFullSyncAt = confirmedAt;
+          runtime.cursorlessReconciled = nextCursor === null;
           fullSyncChanged = true;
         }
 
@@ -793,9 +816,16 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         }
 
         // Sync completa confirmada: troca para o listener de watermark
-        // na mesma sessão (sem cursor — nenhum doc com updatedAt — ou
-        // sem índice, fica no completo).
-        if (runtime.mode === 'full' && runtime.cursor && !runtime.indexFallback) {
+        // na mesma sessão. Sem cursor real mas reconciliada sem
+        // updatedAt (só legados/vazia), o watermark parte do epoch —
+        // ficar no completo releria a coleção a cada reconexão longa.
+        // Sem índice (fallback), fica no completo.
+        if (
+          runtime.mode === 'full' &&
+          (runtime.cursor || runtime.cursorlessReconciled) &&
+          !runtime.indexFallback
+        ) {
+          if (!runtime.cursor) runtime.cursor = LEGACY_EPOCH_CURSOR;
           runtime.sync = { ...runtime.sync, mode: 'watermark' };
           const oldUnsubscribe = runtime.unsubscribe;
           startListener(collectionName, firestoreCollection, 'watermark', getCurrent, apply, setLoading);
@@ -1309,12 +1339,16 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
 
   /**
    * Escrita com a tela ainda no cache local (sincronizando, listener
-   * em erro ou offline) pode agir sobre dado velho: editar ativo/
-   * operação por cima de alteração feita em outro aparelho, excluir
-   * ativo que já ganhou operações, importar B3 duplicando o que já
-   * entrou, marcar DARF pago com apuração desatualizada. Só prossegue
-   * após a confirmação do servidor nas duas coleções ou com
-   * confirmação explícita do usuário ciente do cache velho.
+   * em erro ou offline) pode agir sobre dado velho: criar ativo que
+   * já existe no servidor (card duplicado) ou operação que já foi
+   * lançada em outro aparelho, editar ativo/operação por cima de
+   * alteração feita em outro aparelho, excluir ativo que já ganhou
+   * operações, importar B3 duplicando o que já entrou, marcar DARF
+   * pago com apuração desatualizada. Vale para TODA escrita de
+   * investimentos (criar, editar, excluir, importar, DARF, valor
+   * manual). Só prossegue após a confirmação do servidor nas duas
+   * coleções ou com confirmação explícita do usuário ciente do
+   * cache velho.
    */
   const confirmIfNotSynced = (action: string): boolean => {
     if (bothCollectionsSynced) return true;
@@ -1326,11 +1360,20 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   const handleSaveAsset = async (payload: AssetFormPayload, initialOperation?: InitialOperationPayload) => {
     const assetBeingEdited = editingAsset;
     // Editar sobre cache velho sobrescreve alteração de outro
-    // aparelho sem o usuário ver: avisa antes de qualquer escrita
-    // (cancelar mantém o modal aberto com o que foi digitado).
-    if (assetBeingEdited && !confirmIfNotSynced('Editar este investimento')) {
+    // aparelho; criar sobre cache velho pode duplicar ativo que já
+    // existe no servidor (o "já existe" abaixo também decide sobre
+    // esta lista) ou lançar a compra inicial em dobro. Avisa antes
+    // de qualquer escrita/conversão (cancelar mantém o modal aberto
+    // com o que foi digitado).
+    if (
+      !confirmIfNotSynced(
+        assetBeingEdited ? 'Editar este investimento' : 'Criar este investimento'
+      )
+    ) {
       throw new Error(
-        'Edição não salva: aguarde a sincronização com o servidor e salve de novo para não sobrescrever dados mais recentes.'
+        assetBeingEdited
+          ? 'Edição não salva: aguarde a sincronização com o servidor e salve de novo para não sobrescrever dados mais recentes.'
+          : 'Não salvo: aguarde a sincronização com o servidor e tente de novo para conferir se este investimento já existe.'
       );
     }
     const isFund = payload.type === 'fund';
@@ -1386,12 +1429,8 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
         });
 
     // "Já existe" decidido sobre cache velho pode lançar a compra no
-    // card errado/duplicar: mesma guarda da edição.
-    if (existingAsset && !confirmIfNotSynced('Lançar no investimento já existente')) {
-      throw new Error(
-        'Não salvo: aguarde a sincronização com o servidor e tente de novo para conferir se este investimento já existe.'
-      );
-    }
+    // card errado/duplicar: coberto pela guarda de criação no início
+    // (uma confirmação só, sem perguntar duas vezes).
 
     try {
       if (assetBeingEdited) {
@@ -1510,10 +1549,18 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
     payload: OperationFormPayload
   ) => {
     // Editar operação sobre cache velho sobrescreve alteração de
-    // outro aparelho: avisa antes (cancelar mantém o modal aberto).
-    if (editingOperation && !confirmIfNotSynced('Editar esta operação')) {
+    // outro aparelho; criar sobre cache velho pode duplicar operação
+    // já lançada lá (ou vender mais que a posição real). Avisa antes
+    // de qualquer escrita/conversão (cancelar mantém o modal aberto).
+    if (
+      !confirmIfNotSynced(
+        editingOperation ? 'Editar esta operação' : 'Criar esta operação'
+      )
+    ) {
       throw new Error(
-        'Edição não salva: aguarde a sincronização com o servidor e salve de novo para não sobrescrever dados mais recentes.'
+        editingOperation
+          ? 'Edição não salva: aguarde a sincronização com o servidor e salve de novo para não sobrescrever dados mais recentes.'
+          : 'Não salvo: aguarde a sincronização com o servidor e tente de novo para conferir se esta operação já foi lançada.'
       );
     }
     const isFund = asset.type === 'fund';

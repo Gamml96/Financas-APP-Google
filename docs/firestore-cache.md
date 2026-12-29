@@ -32,14 +32,19 @@ where('userId', '==', uid) + where('updatedAt', '>', cursor) + orderBy('updatedA
 - Reabrir cobra só os documentos alterados desde o cursor (mínimo de
   1 leitura por query vazia; são 2 queries). Query com um único campo
   de intervalo não paga entradas de índice à parte.
-- **Primeira vez / legado**: sem cache, cache v1 (sem cursor) ou nenhum
-  documento com `updatedAt` ⇒ sincronização completa; o cursor nasce
-  dela e o listener troca para watermark na mesma sessão. Documentos
-  legados sem `updatedAt` já cacheados continuam válidos: toda escrita
-  atual carimba `updatedAt` com relógio do Firestore (app com
-  `serverTimestamp()`, API v1 com `FieldValue.serverTimestamp()` —
-  nunca `Timestamp.now()` da lambda), então alteração/exclusão futura
-  deles entra pelo watermark.
+- **Primeira vez / legado**: sem cache ou cache v1 (sem cursor) ⇒
+  sincronização completa; o cursor nasce dela e o listener troca para
+  watermark na mesma sessão. Se a reconciliação não acha nenhum
+  documento com `updatedAt` são (só legados, ou coleção vazia), não há
+  cursor para nascer: persiste a marca `cursorlessReconciled` e as
+  aberturas seguintes ouvem watermark desde o epoch (`updatedAt > 0`)
+  com a reconciliação em dia — legado já cacheado não força sync
+  completa a cada abertura. Documentos legados sem `updatedAt` já
+  cacheados continuam válidos: toda escrita atual carimba `updatedAt`
+  com relógio do Firestore (app com `serverTimestamp()`, API v1 com
+  `FieldValue.serverTimestamp()` — nunca `Timestamp.now()` da lambda),
+  então alteração/exclusão futura deles entra pelo watermark-epoch e
+  avança o cursor de verdade.
 - **Deleções são tombstone**: excluir grava `deletedAt` +
   `updatedAt: serverTimestamp()` em vez de apagar (app e API v1). A
   exclusão feita em outro aparelho/API entra pelo watermark e remove o
@@ -151,9 +156,12 @@ da query inteira, e é o preço da rede de segurança contra escrita sem
   muito atrasado gravando `updatedAt` no passado, só aparece na
   reconciliação completa (≤7 dias ou manual). Escritas atuais usam
   relógio do servidor.
-- Documento legado sem nenhum `updatedAt` na coleção inteira (ex.:
-  carteira vazia) não gera cursor: toda abertura é completa — barata
-  enquanto a coleção for vazia/pequena.
+- Coleção sem nenhum `updatedAt` (só legados ou vazia) não gera
+  cursor: depois da primeira reconciliação completa ela fica em
+  watermark-epoch (`cursorlessReconciled`) até a reconciliação
+  periódica de 7 dias ou um documento ganhar `updatedAt`. Legado
+  alterado/apagado sem `updatedAt` por cliente antigo só aparece
+  nessa reconciliação, como nos demais casos.
 - Escrita feita offline e app fechado antes da confirmação: o item
   pode sumir da tela ao reabrir offline e voltar quando a fila do
   Firestore confirmar no servidor (o cache local não guarda timestamp
@@ -211,6 +219,12 @@ produção):**
   de memória do processo + download da CVM, sem ler/gravar o cache de
   produção. Efeito colateral aceito: lambda fria baixa o ZIP da CVM de
   novo.
+- `/api/send-reminders` e `/api/snooze`: **bloqueados** com
+  `503 cross-project-blocked` nesse estado, antes de tocar o
+  Firestore ou enviar push. Eles não têm sessão (cron/segredo e link
+  assinado), então a guarda é pelo env do deploy: cron ou link de
+  snooze acionado na URL de preview não lê/grava dado nem manda push
+  de produção. O cron em produção, sem env divergente, segue normal.
 
 **Isolamento completo (v1 e cache CVM também no preview):**
 
@@ -220,16 +234,21 @@ produção):**
    `FIRESTORE_DATABASE_ID=(default)`. Production mantém os valores de
    produção (variável com escopos diferentes por ambiente).
 3. Conferir que o `project_id` dessa service account é igual a
-   `VITE_FIREBASE_PROJECT_ID`. Se divergir, v1 e cache CVM voltam a
-   bloquear (fail-closed) em vez de vazar para o outro projeto.
+   `VITE_FIREBASE_PROJECT_ID`. Se divergir, v1, send-reminders,
+   snooze e cache CVM voltam a bloquear (fail-closed) em vez de vazar
+   para o outro projeto.
 4. Nesse modo, `/api/v1` opera sobre o banco de preview (inclusive
-   `apiKeys` próprias do preview) e o cache CVM grava no preview.
-   Também é o modo que isola `send-reminders`/`snooze`, que usam a
-   mesma service account.
+   `apiKeys` próprias do preview), o cache CVM grava no preview e
+   `send-reminders`/`snooze` operam só sobre o banco de preview.
 
-Não definir `FIREBASE_PROJECT_ID` salvo necessidade: ele força o
-projeto de sessão aceito pelo servidor e, se divergir do cliente ou da
-service account, o resultado é o bloqueio acima.
+Não definir `FIREBASE_PROJECT_ID` salvo necessidade. Se definir, tem
+de ser o **mesmo** projeto de `VITE_FIREBASE_PROJECT_ID`: divergência
+entre as duas é erro de configuração e falha fechado com
+`500 server-misconfigured` (mensagem nomeando as variáveis) em
+sessão, v1, send-reminders e snooze — não vale "precedência" de uma
+sobre a outra. Divergir só da service account (as duas iguais entre
+si, diferentes dela) é o estado cross-project acima: sessão
+read-only de mercado funciona, o resto bloqueia com 503.
 
 ### 4. Verificação depois do setup
 
@@ -238,7 +257,9 @@ service account, o resultado é o bloqueio acima.
   leitura/escrita do teste.
 - Modo leve: `GET /api/v1/me` com o token do preview responde
   `503 cross-project-blocked`; gráficos (`/api/history`) e cota de
-  fundo (`/api/fund-quote`) funcionam.
+  fundo (`/api/fund-quote`) funcionam. `POST /api/send-reminders`
+  (com o segredo do cron) e `POST /api/snooze` (link assinado) na URL
+  de preview também respondem `503 cross-project-blocked`.
 - Isolamento completo: `GET /api/v1/me` com o token do preview
   responde 200 e uma escrita de teste aparece só no console do
   projeto de preview.

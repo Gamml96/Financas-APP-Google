@@ -15,6 +15,7 @@ import {
   investmentCacheKey,
   investmentSyncErrorMessage,
   isFirestoreQuotaError,
+  LEGACY_EPOCH_CURSOR,
   isInvestmentCachePersistSuppressed,
   isValidCachedAsset,
   isValidCachedOperation,
@@ -178,6 +179,58 @@ describe('cache local por usuário com cursor', () => {
     expect(planInvestmentSync(loaded.assetsMeta).reason).toBe('legacy-no-cursor');
   });
 
+  it('reconciliada sem updatedAt persiste a marca; próxima abertura é watermark-epoch', () => {
+    const storage = new FakeStorage();
+    const legacyAsset = asset('a1', { updatedAt: undefined });
+    expect(
+      saveInvestmentCacheCollection(
+        storage,
+        'user-1',
+        'assets',
+        [legacyAsset],
+        { cursor: null, lastFullSyncAt: NOW, cursorlessReconciled: true },
+        NOW
+      )
+    ).toBe(true);
+    const loaded = loadInvestmentCache(storage, 'user-1', { now: NOW });
+    expect(loaded.assets.map((a) => a.id)).toEqual(['a1']);
+    expect(loaded.assetsMeta.cursor).toBeNull();
+    expect(loaded.assetsMeta.cursorlessReconciled).toBe(true);
+    const plan = planInvestmentSync(loaded.assetsMeta, { now: NOW + 1000 });
+    expect(plan.mode).toBe('watermark');
+    expect(plan.reason).toBe('legacy-no-updated-at');
+    expect(plan.cursor).toEqual(LEGACY_EPOCH_CURSOR);
+  });
+
+  it('marca não persiste sem reconciliação válida nem com cursor real', () => {
+    const storage = new FakeStorage();
+    // Sem lastFullSyncAt válido: marca ignorada, abertura completa.
+    saveInvestmentCacheCollection(
+      storage,
+      'user-1',
+      'assets',
+      [asset('a1', { updatedAt: undefined })],
+      { cursor: null, lastFullSyncAt: null, cursorlessReconciled: true },
+      NOW
+    );
+    let loaded = loadInvestmentCache(storage, 'user-1', { now: NOW });
+    expect(loaded.assetsMeta.cursorlessReconciled).toBe(false);
+    expect(planInvestmentSync(loaded.assetsMeta, { now: NOW }).mode).toBe('full');
+    // Com cursor real, quem manda é o cursor.
+    saveInvestmentCacheCollection(
+      storage,
+      'user-1',
+      'assets',
+      [asset('a1')],
+      { ...META, cursorlessReconciled: true },
+      NOW
+    );
+    loaded = loadInvestmentCache(storage, 'user-1', { now: NOW });
+    expect(loaded.assetsMeta.cursor).toEqual(META.cursor);
+    expect(loaded.assetsMeta.cursorlessReconciled).toBe(false);
+    expect(planInvestmentSync(loaded.assetsMeta, { now: NOW }).reason).toBe('watermark');
+  });
+
   it('forma inválida descarta a coleção inteira (nunca cache parcial com watermark)', () => {
     const storage = new FakeStorage();
     const put = (items: unknown[]) =>
@@ -304,6 +357,7 @@ describe('watermark: plano e avanço do cursor', () => {
     savedAt: 1000,
     cursor: { seconds: 1_700_000_200, nanoseconds: 0 },
     lastFullSyncAt: 1_700_000_300_000,
+    cursorlessReconciled: false,
     hasCache: true,
     corruption: null,
     ...extra,
@@ -322,6 +376,49 @@ describe('watermark: plano e avanço do cursor', () => {
     expect(planInvestmentSync(meta({}), { now: now - 1 }).mode).toBe('watermark');
     expect(planInvestmentSync(meta({}), { forceFull: true }).reason).toBe('manual');
     expect(planInvestmentSync(meta({ lastFullSyncAt: null })).reason).toBe('periodic');
+  });
+
+  it('legado reconciliado sem updatedAt não repete sync completa (loop)', () => {
+    const legacy = meta({ cursor: null, cursorlessReconciled: true });
+    const plan = planInvestmentSync(legacy, { now: 1_700_000_300_000 + 1000 });
+    expect(plan.mode).toBe('watermark');
+    expect(plan.reason).toBe('legacy-no-updated-at');
+    expect(plan.cursor).toEqual(LEGACY_EPOCH_CURSOR);
+    // Reconciliação vencida continua forçando a completa periódica.
+    const due = planInvestmentSync(legacy, {
+      now: 1_700_000_300_000 + FULL_RECONCILIATION_INTERVAL_MS,
+    });
+    expect(due).toEqual({ mode: 'full', reason: 'periodic', cursor: null });
+    // Manual também.
+    expect(planInvestmentSync(legacy, { forceFull: true }).reason).toBe('manual');
+  });
+
+  it('sem a marca, cursor null continua forçando completa (v1/perdido)', () => {
+    expect(
+      planInvestmentSync(meta({ cursor: null }), { now: 1_700_000_300_000 }).reason
+    ).toBe('legacy-no-cursor');
+    // Marca sem reconciliação válida não sustenta watermark.
+    expect(
+      planInvestmentSync(meta({ cursor: null, cursorlessReconciled: true, lastFullSyncAt: null }), {
+        now: 1_700_000_300_000,
+      }).reason
+    ).toBe('legacy-no-cursor');
+  });
+
+  it('avanço a partir do epoch: sem candidato mantém, com updatedAt vira cursor real', () => {
+    expect(advanceWatermark(LEGACY_EPOCH_CURSOR, [])).toEqual(LEGACY_EPOCH_CURSOR);
+    expect(advanceWatermark(LEGACY_EPOCH_CURSOR, [null, undefined])).toEqual(
+      LEGACY_EPOCH_CURSOR
+    );
+    expect(
+      advanceWatermark(LEGACY_EPOCH_CURSOR, [fakeTimestamp(1_700_000_200, 500_000_000)])
+    ).toEqual({ seconds: 1_700_000_200, nanoseconds: 400_000_000 });
+    // updatedAt futuro envenenado não avança nem derruba o epoch.
+    expect(
+      advanceWatermark(LEGACY_EPOCH_CURSOR, [fakeTimestamp(1_800_000_000, 0)], {
+        now: 1_700_000_300_000,
+      })
+    ).toEqual(LEGACY_EPOCH_CURSOR);
   });
 
   it('avanço usa o maior updatedAt menos a folga de 100 ms e é estável', () => {
@@ -688,6 +785,7 @@ describe('cursor corrompido vira erro/recuperação, não silêncio', () => {
         savedAt: NOW,
         cursor: { seconds: NOW / 1000 + 86_400, nanoseconds: 0 },
         lastFullSyncAt: NOW,
+        cursorlessReconciled: false,
         hasCache: true,
         corruption: null,
       },
@@ -882,7 +980,13 @@ describe('fiação no app (fonte)', () => {
     expect(view).toContain('deletedAt: serverTimestamp(),');
   });
 
-  it('destrutiva/importação passam pela guarda de sincronização e há indicador', () => {
+  it('criar/editar/excluir/importar passam pela guarda de sincronização e há indicador', () => {
+    // Criação também: ativo novo pode duplicar o que já existe no
+    // servidor e operação nova pode duplicar lançamento de outro aparelho.
+    expect(view).toContain("'Criar este investimento'");
+    expect(view).toContain("'Criar esta operação'");
+    expect(view).toContain("'Editar este investimento'");
+    expect(view).toContain("'Editar esta operação'");
     expect(view).toContain("confirmIfNotSynced('Importar o extrato da B3')");
     expect(view).toContain("confirmIfNotSynced('Excluir esta operação')");
     expect(view).toContain("confirmIfNotSynced('Excluir este investimento')");
@@ -890,10 +994,19 @@ describe('fiação no app (fonte)', () => {
     expect(view).toContain('Sincronizar tudo');
   });
 
-  it('logout limpa cache local e IndexedDB', () => {
-    expect(firebase).toContain('clearInvestmentCache(storage, uid)');
-    expect(firebase).toContain('clearIndexedDbPersistence(db)');
-    expect(firebase).toContain('terminate(db)');
+  it('logout limpa cache local e IndexedDB sem ficar morto', () => {
+    // Orquestração única no App + logoutFlow; firebase.ts não duplica
+    // (a cópia antiga impedia o signOut se a espera de escritas falhasse).
+    expect(app).toContain('runLogoutFlow');
+    expect(app).toContain('clearIndexedDbPersistence(db)');
+    expect(app).toContain('terminate(db)');
+    expect(app).toContain('Não foi possível sair agora');
+    expect(firebase).not.toContain('export async function logout');
+  });
+
+  it('legado sem updatedAt persiste a marca e ouve watermark-epoch', () => {
+    expect(view).toContain('cursorlessReconciled');
+    expect(view).toContain('LEGACY_EPOCH_CURSOR');
   });
 
   it('API exclui via tombstone e filtra excluídos das leituras', () => {

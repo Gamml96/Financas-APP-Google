@@ -2,8 +2,7 @@ import { initializeApp } from 'firebase/app';
 import { 
   getAuth, 
   signInWithPopup, 
-  GoogleAuthProvider, 
-  signOut, 
+  GoogleAuthProvider,
   onAuthStateChanged,
   User
 } from 'firebase/auth';
@@ -26,16 +25,8 @@ import {
   updateDoc,
   writeBatch,
   Timestamp,
-  serverTimestamp,
-  terminate,
-  clearIndexedDbPersistence,
-  waitForPendingWrites
+  serverTimestamp
 } from 'firebase/firestore';
-import {
-  clearInvestmentCache,
-  defaultInvestmentCacheStorage,
-  resumeInvestmentCachePersist
-} from './services/investmentCache';
 import defaultFirebaseConfig from '../firebase-applet-config.json';
 
 // Preview pode apontar para um projeto Firebase próprio (cota e dados
@@ -53,9 +44,10 @@ import defaultFirebaseConfig from '../firebase-applet-config.json';
 //
 // No servidor, token desse projeto só é aceito pelos endpoints
 // read-only de mercado enquanto a service account for a de produção;
-// api/v1 bloqueia e o cache CVM fica em memória (api/_lib/sessionAuth.ts,
-// api/v1.ts, api/_lib/cvmFunds.ts). Setup completo em
-// docs/firestore-cache.md ("Preview isolado").
+// api/v1, send-reminders e snooze bloqueiam e o cache CVM fica em
+// memória (api/_lib/sessionAuth.ts). VITE_FIREBASE_PROJECT_ID
+// divergindo de FIREBASE_PROJECT_ID no servidor também falha fechado.
+// Setup completo em docs/firestore-cache.md ("Preview isolado").
 const FIREBASE_ENV_KEYS = [
   'VITE_FIREBASE_API_KEY',
   'VITE_FIREBASE_AUTH_DOMAIN',
@@ -146,45 +138,11 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const signInWithGoogle = () => signInWithPopup(auth, googleProvider);
 
-/**
- * Logout limpa os dados locais do usuário neste aparelho:
- * 1. cache local de investimentos (localStorage) + flag que impede o
- *    flush de desmontagem (desta ou de outra aba) de regravá-lo;
- * 2. signOut;
- * 3. IndexedDB do Firestore via terminate() + clearIndexedDbPersistence()
- *    e reload da página (terminate torna o `db` inutilizável, então o
- *    reload é obrigatório; logout já é um ponto terminal).
- * Escritas offline ainda na fila: espera até 1,5s por elas antes de
- * limpar; o que não confirmou nesse prazo é descartado com o cache —
- * sair da conta em aparelho compartilhado não deixa dado para trás.
- * Se outra aba estiver aberta, a limpeza do IndexedDB pode falhar
- * (failed-precondition); o reload acontece mesmo assim e a cópia da
- * outra aba só some quando ela também sair/fechar.
- */
-export async function logout(): Promise<void> {
-  const uid = auth.currentUser?.uid;
-  const storage = defaultInvestmentCacheStorage();
-  if (uid) clearInvestmentCache(storage, uid);
-  try {
-    await Promise.race([
-      waitForPendingWrites(db),
-      new Promise((resolve) => setTimeout(resolve, 1500))
-    ]);
-    await signOut(auth);
-  } catch (err) {
-    // Logout falhou: usuário continua logado, cache volta a persistir.
-    if (uid) resumeInvestmentCachePersist(storage, uid);
-    throw err;
-  }
-  if (typeof window === 'undefined') return;
-  try {
-    await terminate(db);
-    await clearIndexedDbPersistence(db);
-  } catch (err) {
-    console.warn('Não foi possível limpar o cache IndexedDB no logout.', err);
-  }
-  window.location.reload();
-}
+// Logout fica no App (handleLogout + src/services/logoutFlow.ts):
+// limpa caches locais de todos os usuários, garante signOut/feedback
+// mesmo se a espera de escritas ou a limpeza do IndexedDB falharem,
+// e recarrega. Não duplicar aqui — a cópia antiga impedia o signOut
+// quando waitForPendingWrites rejeitava.
 
 export { 
   collection, 
