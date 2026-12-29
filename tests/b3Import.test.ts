@@ -1,0 +1,675 @@
+import { describe, expect, it } from 'vitest';
+import {
+  B3_ALL_FILTERS,
+  b3AssetDocId,
+  b3ProposalDocId,
+  buildB3Proposals,
+  chunkB3Writes,
+  classifyB3Movement,
+  filterB3Proposals,
+  parseB3Date,
+  parseB3Number,
+  parseB3Product,
+  setB3FilteredSelection,
+  summarizeB3Proposals,
+  type B3Proposal,
+} from '../src/services/b3Import';
+import { isApprovable } from '../src/components/B3ImportModal';
+import {
+  computeAssetMetrics,
+  computePosition,
+  type Investment,
+  type InvestmentOperation,
+} from '../src/services/investments';
+import { buildAssetPerformance } from '../api/_lib/performance';
+import {
+  buildPerformanceInputs,
+  segmentedReturnPrices,
+  type HistoryPayload,
+} from '../src/services/performanceData';
+import { buildOperationUpdates, parseOperationDraft } from '../api/v1';
+import { Timestamp } from 'firebase-admin/firestore';
+
+const petr: Investment = {
+  id: 'petr1',
+  userId: 'u1',
+  name: 'PETR4',
+  ticker: 'PETR4',
+  type: 'stock',
+};
+const tesouro: Investment = {
+  id: 'tes1',
+  userId: 'u1',
+  name: 'Tesouro Selic 2029',
+  type: 'fixed_income',
+  tesouro: { family: 'selic', maturity: '2029-03-01' },
+};
+
+function existingOp(partial: Partial<InvestmentOperation>): InvestmentOperation {
+  return {
+    id: 'op1',
+    userId: 'u1',
+    investmentId: 'petr1',
+    type: 'buy',
+    date: new Date(2026, 0, 5, 12),
+    quantity: 100,
+    unitPrice: 35.5,
+    amount: 3550,
+    ...partial,
+  };
+}
+
+/** Fixture sintética no formato conhecido do extrato de movimentações B3. */
+const rows: Array<Record<string, unknown>> = [
+  {
+    Data: '05/01/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Transferência - Liquidação',
+    Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 100,
+    'Preço unitário': '35,50',
+    'Valor da Operação': '3.550,00',
+  },
+  {
+    Data: '20/03/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Dividendo',
+    Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 100,
+    'Preço unitário': '0,85',
+    'Valor da Operação': '85,00',
+  },
+  {
+    Data: '15/04/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Juros Sobre Capital Próprio',
+    Produto: 'BBAS3 - BANCO DO BRASIL S.A.',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 50,
+    'Preço unitário': '0,40',
+    'Valor da Operação': '20,00',
+  },
+  {
+    Data: '10/05/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Rendimento',
+    Produto: 'HGLG11 - CSHG LOGISTICA FII',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 10,
+    'Preço unitário': '1,10',
+    'Valor da Operação': '11,00',
+  },
+  {
+    Data: '02/06/2026',
+    'Entrada/Saída': 'Saída',
+    Movimentação: 'Transferência - Liquidação',
+    Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 40,
+    'Preço unitário': '38,00',
+    'Valor da Operação': '1.520,00',
+  },
+  {
+    Data: '03/06/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Transferência',
+    Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+    Instituição: 'BTG PACTUAL',
+    Quantidade: 60,
+    'Preço unitário': '-',
+    'Valor da Operação': '-',
+  },
+  {
+    Data: '04/06/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Bonificação em Ativos',
+    Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: 5,
+    'Preço unitário': '-',
+    'Valor da Operação': '-',
+  },
+  {
+    Data: '05/06/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Compra',
+    Produto: 'Tesouro Selic 2029',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: '0,35',
+    'Preço unitário': '15.000,00',
+    'Valor da Operação': '5.250,00',
+  },
+  {
+    Data: '06/06/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Compra',
+    Produto: 'Tesouro IPCA+ 2032',
+    Instituição: 'XP INVESTIMENTOS',
+    Quantidade: '1,00',
+    'Preço unitário': '3.000,00',
+    'Valor da Operação': '3.000,00',
+  },
+  {
+    Data: '07/06/2026',
+    'Entrada/Saída': 'Entrada',
+    Movimentação: 'Aplicação',
+    Produto: 'CDB - BANCO EXEMPLO S.A.',
+    Instituição: 'BANCO EXEMPLO',
+    Quantidade: 1,
+    'Preço unitário': '10.000,00',
+    'Valor da Operação': '10.000,00',
+  },
+];
+
+describe('parse B3', () => {
+  it('número e data em padrão BR', () => {
+    expect(parseB3Number('1.234,56')).toBe(1234.56);
+    expect(parseB3Number('-')).toBe(0);
+    expect(parseB3Number(42.5)).toBe(42.5);
+    expect(parseB3Date('05/01/2026')).toBe('2026-01-05');
+    expect(parseB3Date(new Date(2026, 0, 5, 12))).toBe('2026-01-05');
+  });
+
+  it('produto -> ticker/classe/Tesouro/renda fixa', () => {
+    expect(parseB3Product('PETR4 - PETROBRAS')).toMatchObject({ ticker: 'PETR4', type: 'stock' });
+    expect(parseB3Product('HGLG11 - CSHG LOG')).toMatchObject({ ticker: 'HGLG11', type: 'fii' });
+    expect(parseB3Product('BOVA11 - ISHARES')).toMatchObject({ ticker: 'BOVA11', type: 'etf' });
+    expect(parseB3Product('Tesouro Selic 2029')).toMatchObject({
+      tesouroFamily: 'selic',
+      tesouroYear: 2029,
+    });
+    expect(parseB3Product('CDB - BANCO X').type).toBe('fixed_income');
+    expect(parseB3Product('COISA ESTRANHA').uncertain).toBeTruthy();
+  });
+
+  it('classificação de movimentações', () => {
+    expect(classifyB3Movement('Dividendo', 'Entrada')).toEqual({
+      kind: 'income',
+      incomeKind: 'dividend',
+    });
+    expect(classifyB3Movement('Transferência - Liquidação', 'Saída').kind).toBe('sell');
+    expect(classifyB3Movement('Transferência', 'Entrada').kind).toBe('transfer');
+    expect(classifyB3Movement('Desdobramento', 'Entrada').kind).toBe('other');
+  });
+});
+
+describe('fila de propostas', () => {
+  it('classifica, casa ativo existente, cria novo e ignora com motivo', () => {
+    const proposals = buildB3Proposals(rows, [petr, tesouro], [existingOp({})]);
+    const byRow = new Map(proposals.map((p) => [p.rowIndex, p]));
+
+    // Compra já cadastrada = duplicado provável
+    expect(byRow.get(0)?.status).toBe('duplicate');
+    // Dividendo novo no ativo existente
+    expect(byRow.get(1)).toMatchObject({
+      status: 'new',
+      kind: 'income',
+      incomeKind: 'dividend',
+      assetId: 'petr1',
+      amount: 85,
+    });
+    // JCP de ativo inexistente cria o ativo ao aprovar
+    expect(byRow.get(2)?.status).toBe('new');
+    expect(byRow.get(2)?.newAsset).toMatchObject({ ticker: 'BBAS3', type: 'stock' });
+    // Rendimento de FII novo
+    expect(byRow.get(3)).toMatchObject({ status: 'new', incomeKind: 'fund_income' });
+    expect(byRow.get(3)?.newAsset?.type).toBe('fii');
+    // Venda por liquidação
+    expect(byRow.get(4)).toMatchObject({ status: 'new', kind: 'sell', assetId: 'petr1' });
+    // Transferência e bonificação ignoradas com motivo
+    expect(byRow.get(5)?.status).toBe('ignored');
+    expect(byRow.get(6)?.status).toBe('ignored');
+    // Tesouro existente casa por família/ano
+    expect(byRow.get(7)).toMatchObject({ status: 'new', assetId: 'tes1' });
+    // Tesouro sem cadastro: revisão (vencimento exato não vem no arquivo)
+    expect(byRow.get(8)?.status).toBe('review');
+    expect(isApprovable(byRow.get(8)!)).toBe(false);
+    // CDB cria renda fixa nova
+    expect(byRow.get(9)?.status).toBe('new');
+    expect(byRow.get(9)?.newAsset?.type).toBe('fixed_income');
+  });
+
+  it('deduplica provento existente e linha repetida no arquivo', () => {
+    const income = existingOp({
+      id: 'op-inc',
+      type: 'income',
+      incomeKind: 'dividend',
+      date: new Date(2026, 2, 20, 12),
+      quantity: 100,
+      unitPrice: 0.85,
+      amount: 85,
+    });
+    // Multiplicidade: um cadastrado consome uma proposta; a repetição
+    // legítima segue nova e aprovável.
+    const proposals = buildB3Proposals([rows[1], rows[1]], [petr], [income]);
+    expect(proposals[0].status).toBe('duplicate');
+    expect(proposals[1].status).toBe('new');
+    // Sem nenhum cadastrado, duas linhas iguais são as duas novas.
+    const semCadastro = buildB3Proposals([rows[1], rows[1]], [petr], []);
+    expect(semCadastro.map((p) => p.status)).toEqual(['new', 'new']);
+  });
+
+  it('formato real: Credito/Debito, provento transferido, opção, ETF Tesouro', () => {
+    // Casos sintéticos anonimizados a partir do extrato real validado em
+    // 28/12/2026 (direção vem "Credito"/"Debito", sem acento).
+    const realRows: Array<Record<string, unknown>> = [
+      {
+        Data: '10/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'Dividendo',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA X',
+        Quantidade: 100, 'Preço unitário': '-', 'Valor da Operação': 50,
+      },
+      {
+        Data: '12/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'Dividendo - Transferido',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA Y',
+        Quantidade: 100, 'Preço unitário': '-', 'Valor da Operação': 50,
+      },
+      {
+        Data: '12/02/2026', 'Entrada/Saída': 'Debito', Movimentação: 'Dividendo - Transferido',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA X',
+        Quantidade: 100, 'Preço unitário': '-', 'Valor da Operação': 50,
+      },
+      {
+        Data: '15/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'Compra',
+        Produto: 'Opção de Compra - ABCDA123 - EMPRESA', Instituição: 'CORRETORA X',
+        Quantidade: 100, 'Preço unitário': 1, 'Valor da Operação': 100,
+      },
+      {
+        Data: '16/02/2026', 'Entrada/Saída': 'Credito',
+        Movimentação: 'Transferência - Liquidação',
+        Produto: 'LFTS11 - EXEMPLO TESOURO SELIC ETF – FUNDO DE ÍNDICE',
+        Instituição: 'CORRETORA X', Quantidade: 10,
+        'Preço unitário': 100, 'Valor da Operação': 1000,
+      },
+      {
+        Data: '17/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'PAGAMENTO DE JUROS',
+        Produto: 'CRA - EXEMPLO SECURITIZADORA', Instituição: 'CORRETORA X',
+        Quantidade: 1, 'Preço unitário': '-', 'Valor da Operação': 80,
+      },
+      {
+        Data: '18/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'Desdobro',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA X',
+        Quantidade: 100, 'Preço unitário': '-', 'Valor da Operação': '-',
+      },
+      {
+        Data: '19/02/2026', 'Entrada/Saída': 'Credito', Movimentação: 'Reembolso',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA X',
+        Quantidade: 0, 'Preço unitário': '-', 'Valor da Operação': 30,
+      },
+      {
+        Data: '20/02/2026', 'Entrada/Saída': 'Debito',
+        Movimentação: 'Transferência - Liquidação',
+        Produto: 'ABCD3 - EMPRESA EXEMPLO S.A.', Instituição: 'CORRETORA X',
+        Quantidade: 100, 'Preço unitário': '-', 'Valor da Operação': '-',
+      },
+    ];
+    const proposals = buildB3Proposals(realRows, [], []);
+    const byRow = new Map(proposals.map((p) => [p.rowIndex, p]));
+    expect(byRow.get(0)).toMatchObject({ status: 'new', kind: 'income' });
+    // Par transferido ignorado: não conta o provento em dobro
+    expect(byRow.get(1)?.status).toBe('ignored');
+    expect(byRow.get(2)?.status).toBe('ignored');
+    expect(byRow.get(1)?.reason).toMatch(/transferido entre instituições/);
+    // Opção ignorada com motivo, não revisão aprovável
+    expect(byRow.get(3)?.status).toBe('ignored');
+    expect(byRow.get(3)?.reason).toMatch(/opções não são suportadas/);
+    // ETF de Tesouro Selic é ETF, não título do Tesouro
+    expect(byRow.get(4)).toMatchObject({ status: 'new', kind: 'buy' });
+    expect(byRow.get(4)?.newAsset).toMatchObject({ ticker: 'LFTS11', type: 'etf' });
+    expect(byRow.get(5)).toMatchObject({ status: 'new', kind: 'income', incomeKind: 'interest' });
+    expect(byRow.get(6)?.status).toBe('ignored');
+    expect(byRow.get(7)?.status).toBe('ignored');
+    expect(byRow.get(7)?.reason).toMatch(/reembolso/);
+    expect(byRow.get(8)?.status).toBe('ignored');
+    expect(byRow.get(8)?.reason).toMatch(/sem valor nem preço/);
+  });
+
+  it('cabeçalhos com caixa/acento diferentes também casam', () => {
+    const proposals = buildB3Proposals(
+      [
+        {
+          DATA: '20/03/2026',
+          'ENTRADA/SAIDA': 'Entrada',
+          MOVIMENTACAO: 'Dividendo',
+          PRODUTO: 'PETR4 - PETROBRAS',
+          INSTITUICAO: 'XP',
+          QUANTIDADE: 100,
+          'PRECO UNITARIO': '0,85',
+          'VALOR DA OPERACAO': '85,00',
+        },
+      ],
+      [petr],
+      []
+    );
+    expect(proposals[0]).toMatchObject({ status: 'new', kind: 'income', amount: 85 });
+  });
+});
+
+describe('provento no modelo', () => {
+  const ops: InvestmentOperation[] = [
+    existingOp({}),
+    existingOp({
+      id: 'inc1',
+      type: 'income',
+      incomeKind: 'dividend',
+      date: new Date(2026, 2, 20, 12),
+      quantity: 0,
+      unitPrice: 0,
+      amount: 85,
+    }),
+    existingOp({
+      id: 'inc2',
+      type: 'income',
+      incomeKind: 'jcp',
+      date: new Date(2025, 11, 20, 12),
+      quantity: 0,
+      unitPrice: 0,
+      amount: 40,
+    }),
+  ];
+
+  it('não mexe em quantidade, custo nem preço médio', () => {
+    const position = computePosition(petr, ops);
+    expect(position.quantity).toBe(100);
+    expect(position.invested).toBe(3550);
+    expect(position.averagePrice).toBe(35.5);
+  });
+
+  it('métricas: recebido no ano, total e yield on cost', () => {
+    const metrics = computeAssetMetrics(petr, ops, 38, { todayIso: '2026-12-28' });
+    expect(metrics.incomeYear).toBe(85);
+    expect(metrics.incomeTotal).toBe(125);
+    expect(metrics.yieldOnCostPct).toBeCloseTo((85 / 3550) * 100, 6);
+  });
+
+  it('rentabilidade: provento é retorno do dia, sem dupla contagem', () => {
+    // Compra 100 x R$ 10; preço cai de 10 para 9 no dia do dividendo de
+    // R$ 100 (R$ 1/ação): retorno total do dia = 0, não -10% nem +10%.
+    const perf = buildAssetPerformance(
+      {
+        id: 'a1',
+        type: 'stock',
+        operations: [
+          { type: 'buy', date: '2026-01-05', quantity: 100, amount: 1000, unitPrice: 10 },
+          { type: 'income', date: '2026-01-07', quantity: 0, amount: 100 },
+        ],
+        prices: [
+          { date: '2026-01-05', price: 10 },
+          { date: '2026-01-06', price: 10 },
+          { date: '2026-01-07', price: 9 },
+        ],
+      },
+      '2026-01-05',
+      '2026-01-07'
+    );
+    const last = perf.daily[perf.daily.length - 1];
+    expect(last.dailyReturn).toBeCloseTo(0, 6);
+    expect(last.value).toBe(900);
+    // Aportado líquido cai pelo provento: ganho = valor - aportado = 0.
+    expect(last.netContributed).toBe(900);
+    expect(last.index).toBeCloseTo(100, 4);
+  });
+
+  it('com provento registrado, adjclose só até o primeiro registro', () => {
+    const history: HistoryPayload = {
+      series: {
+        PETR4: {
+          points: [['2026-01-05', 35.5]],
+          returnPoints: [['2026-01-05', 30]],
+          adjusted: true,
+        },
+      },
+      funds: {},
+      tesouro: {},
+      errors: [],
+    };
+    const withIncome = buildPerformanceInputs(
+      [petr],
+      new Map([['petr1', [ops[0], ops[1]]]]),
+      history,
+      null,
+      '2026-01-01',
+      '2026-12-28'
+    );
+    // Ponto anterior ao provento (20/03) segue pelo adjclose.
+    expect(withIncome.inputs[0].returnPrices).toEqual([{ date: '2026-01-05', price: 30 }]);
+    const withoutIncome = buildPerformanceInputs(
+      [petr],
+      new Map([['petr1', [existingOp({})]]]),
+      history,
+      null,
+      '2026-01-01',
+      '2026-12-28'
+    );
+    expect(withoutIncome.inputs[0].returnPrices).toHaveLength(1);
+  });
+
+  it('API: draft de provento só com valor + incomeKind', async () => {
+    const asset = { ...petr, nickname: null, ticker: 'PETR4' };
+    const draft = await parseOperationDraft(asset as never, null, {
+      type: 'income',
+      date: '2026-03-20',
+      amount: 85,
+      incomeKind: 'dividend',
+    });
+    expect(draft).toMatchObject({ type: 'income', amount: 85, incomeKind: 'dividend' });
+    await expect(
+      parseOperationDraft(asset as never, null, {
+        type: 'income',
+        amount: 85,
+        incomeKind: 'errado',
+      })
+    ).rejects.toThrow(/incomeKind/);
+  });
+});
+
+describe('mustFix da revisão PR #29', () => {
+  it('PATCH grava incomeKind: troca kind e converte de/para income', async () => {
+    const asset = { ...petr, nickname: null, ticker: 'PETR4' };
+    const editingIncome = existingOp({
+      id: 'inc1', type: 'income', incomeKind: 'dividend',
+      date: new Date(2026, 2, 20, 12), quantity: 0, unitPrice: 0, amount: 85,
+    });
+    const now = Timestamp.now();
+    // Trocar o tipo do provento
+    const troca = await parseOperationDraft(asset as never, editingIncome as never, {
+      incomeKind: 'jcp',
+    });
+    expect(buildOperationUpdates(troca, now).incomeKind).toBe('jcp');
+    // Converter provento -> compra limpa o incomeKind
+    const viraCompra = await parseOperationDraft(asset as never, editingIncome as never, {
+      type: 'buy', quantity: 10, amount: 350,
+    });
+    expect(buildOperationUpdates(viraCompra, now).incomeKind).toBeNull();
+    // Converter compra -> provento preenche (default other e explícito)
+    const editingBuy = existingOp({});
+    const viraIncome = await parseOperationDraft(asset as never, editingBuy as never, {
+      type: 'income', amount: 85,
+    });
+    expect(buildOperationUpdates(viraIncome, now).incomeKind).toBe('other');
+    const viraJcp = await parseOperationDraft(asset as never, editingBuy as never, {
+      type: 'income', amount: 85, incomeKind: 'jcp',
+    });
+    expect(buildOperationUpdates(viraJcp, now).incomeKind).toBe('jcp');
+  });
+
+  it('adjclose segmentado: passado preservado, split não vira prejuízo', () => {
+    // Close: 10 -> 10 (ex-div antigo, adj sobe) -> 9,50 -> split 2:1 -> 4,75
+    const prices = [
+      { date: '2026-01-05', price: 10 },
+      { date: '2026-02-05', price: 10 },
+      { date: '2026-03-20', price: 9.5 },
+      { date: '2026-04-01', price: 4.75 },
+      { date: '2026-04-02', price: 4.75 },
+    ];
+    const adj = [
+      { date: '2026-01-05', price: 9 },
+      { date: '2026-02-05', price: 9.9 },
+      { date: '2026-03-20', price: 9.9 },
+      { date: '2026-04-01', price: 9.9 },
+      { date: '2026-04-02', price: 9.9 },
+    ];
+    const seg = segmentedReturnPrices(prices, adj, '2026-03-20');
+    // Antes do provento: adjclose (retorno do dividendo antigo preservado)
+    expect(seg[0].price).toBe(9);
+    expect(seg[1].price).toBe(9.9);
+    // No provento: close (9,5/10 sobre 9,9), sem adjclose dobrando
+    expect(seg[2].price).toBeCloseTo(9.9 * 0.95, 8);
+    // Split 2:1: nível não cai pela metade
+    expect(seg[3].price).toBeCloseTo(seg[2].price, 8);
+    expect(seg[4].price).toBeCloseTo(seg[2].price, 8);
+    // Sem provento: adjclose inteiro
+    expect(segmentedReturnPrices(prices, adj, null)).toEqual(adj);
+  });
+
+  it('dedupe considera incomeKind: dividendo e JCP iguais coexistem', () => {
+    const dividendo = existingOp({
+      id: 'op-div', type: 'income', incomeKind: 'dividend',
+      date: new Date(2026, 2, 20, 12), quantity: 100, unitPrice: 0.85, amount: 85,
+    });
+    const jcpRow = { ...rows[1], Movimentação: 'Juros Sobre Capital Próprio' };
+    const proposals = buildB3Proposals([rows[1], jcpRow], [petr], [dividendo]);
+    expect(proposals[0].status).toBe('duplicate');
+    expect(proposals[1]).toMatchObject({ status: 'new', incomeKind: 'jcp' });
+  });
+
+  it('Tesouro com juros semestrais não casa com o título comum', () => {
+    const ipcaComum: Investment = {
+      id: 'tes2', userId: 'u1', name: 'Tesouro IPCA+ 2035', type: 'fixed_income',
+      tesouro: { family: 'ipca', maturity: '2035-05-15' },
+    };
+    expect(parseB3Product('Tesouro IPCA+ com Juros Semestrais 2035').unsupported)
+      .toMatch(/juros semestrais/);
+    expect(parseB3Product('Tesouro Prefixado com Juros Semestrais 2033').unsupported)
+      .toMatch(/fase 2/);
+    const proposals = buildB3Proposals(
+      [{
+        Data: '05/06/2026', 'Entrada/Saída': 'Entrada', Movimentação: 'Compra',
+        Produto: 'Tesouro IPCA+ com Juros Semestrais 2035', Instituição: 'XP',
+        Quantidade: 1, 'Preço unitário': '4.000,00', 'Valor da Operação': '4.000,00',
+      }],
+      [ipcaComum],
+      []
+    );
+    expect(proposals[0].status).toBe('ignored');
+    expect(proposals[0].assetId).toBeUndefined();
+    expect(isApprovable(proposals[0])).toBe(false);
+  });
+
+  it('lote fatiado abaixo de 500 e ids determinísticos p/ retry', () => {
+    const writes = Array.from({ length: 1001 }, (_, i) => i);
+    const chunks = chunkB3Writes(writes);
+    expect(chunks.map((c) => c.length)).toEqual([400, 400, 201]);
+    expect(chunkB3Writes(writes, 9999).every((c) => c.length < 500)).toBe(true);
+    expect(chunkB3Writes([])).toEqual([]);
+    const proposals = buildB3Proposals([rows[1], rows[1]], [petr], []);
+    const id0 = b3ProposalDocId('u1', proposals[0]);
+    expect(b3ProposalDocId('u1', proposals[0])).toBe(id0);
+    // Repetição legítima (outra linha) tem id próprio; outro usuário também
+    expect(b3ProposalDocId('u1', proposals[1])).not.toBe(id0);
+    expect(b3ProposalDocId('u2', proposals[0])).not.toBe(id0);
+    expect(b3AssetDocId('u1', 'PETR4')).toBe(b3AssetDocId('u1', 'PETR4'));
+  });
+});
+
+describe('filtros da fila de propostas', () => {
+  const proposal = (partial: Partial<B3Proposal>): B3Proposal => ({
+    rowIndex: 0,
+    status: 'new',
+    kind: 'buy',
+    date: '2026-01-05',
+    product: 'PETR4 - PETROBRAS PN',
+    movement: 'Transferência - Liquidação',
+    institution: 'Corretora X',
+    quantity: 100,
+    unitPrice: 35.5,
+    amount: 3550,
+    assetId: 'petr1',
+    assetLabel: 'PETR4',
+    ...partial,
+  });
+  const queue: B3Proposal[] = [
+    proposal({ rowIndex: 0 }),
+    proposal({ rowIndex: 1, kind: 'sell', amount: 1000 }),
+    proposal({ rowIndex: 2, kind: 'income', incomeKind: 'dividend', amount: 120.5 }),
+    proposal({ rowIndex: 3, kind: 'income', incomeKind: 'jcp', amount: 80 }),
+    proposal({
+      rowIndex: 4,
+      kind: 'income',
+      incomeKind: 'fund_income',
+      amount: 200,
+      product: 'HGLG11 - CSHG LOGISTICA FII',
+      assetLabel: 'HGLG11',
+    }),
+    proposal({ rowIndex: 5, kind: 'income', incomeKind: 'interest', amount: 50 }),
+    proposal({
+      rowIndex: 6,
+      kind: 'transfer',
+      status: 'ignored',
+      amount: 3550,
+      movement: 'Transferência',
+    }),
+    proposal({
+      rowIndex: 7,
+      kind: 'other',
+      status: 'ignored',
+      amount: 120.5,
+      movement: 'Dividendo - Transferido',
+    }),
+    proposal({ rowIndex: 8, kind: 'income', incomeKind: 'dividend', status: 'duplicate', amount: 120.5 }),
+    proposal({
+      rowIndex: 9,
+      status: 'review',
+      assetId: undefined,
+      newAsset: { name: 'Fundo Y', type: 'fund' },
+      product: 'Fundo Y',
+      assetLabel: 'Fundo Y',
+      reason: 'fundo sem CNPJ identificado no produto: confira antes de aprovar',
+    }),
+  ];
+  const rowsOf = (list: B3Proposal[]) => list.map((p) => p.rowIndex);
+
+  it('filtra por tipo e subtipo de provento', () => {
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'income' }))).toEqual([2, 3, 4, 5, 8]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'dividend' }))).toEqual([2, 8]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'jcp' }))).toEqual([3]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'fund_income' }))).toEqual([4]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'interest' }))).toEqual([5]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'buy' }))).toEqual([0, 9]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'sell' }))).toEqual([1]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'transfer_ignored' }))).toEqual([6, 7]);
+  });
+
+  it('combina status e busca sem acento por ticker/produto', () => {
+    expect(
+      rowsOf(filterB3Proposals(queue, { type: 'income', status: 'new', search: '' }))
+    ).toEqual([2, 3, 4, 5]);
+    expect(
+      rowsOf(filterB3Proposals(queue, { type: 'all', status: 'ignored', search: '' }))
+    ).toEqual([6, 7]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, search: 'hglg11' }))).toEqual([4]);
+    expect(rowsOf(filterB3Proposals(queue, { ...B3_ALL_FILTERS, search: 'petrobras' }))).toContain(0);
+    expect(filterB3Proposals(queue, { ...B3_ALL_FILTERS, search: 'vale3' })).toEqual([]);
+  });
+
+  it('resume o recorte: itens, soma e selecionados no filtro', () => {
+    const filtered = filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'income' });
+    const summary = summarizeB3Proposals(filtered, new Set([2, 8, 0]));
+    expect(summary.count).toBe(5);
+    expect(summary.totalAmount).toBe(571);
+    expect(summary.approvableCount).toBe(4); // duplicado fora
+    expect(summary.selectedCount).toBe(1); // só o dividendo novo; 8 duplicado, 0 fora do filtro
+    expect(summary.selectedAmount).toBe(120.5);
+  });
+
+  it('selecionar filtro só pega aprovaveis e preserva seleção de outros filtros', () => {
+    const income = filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'income' });
+    const selected = setB3FilteredSelection(new Set([0]), income, true);
+    expect([...selected].sort((a, b) => a - b)).toEqual([0, 2, 3, 4, 5]);
+    const cleared = setB3FilteredSelection(selected, income, false);
+    expect([...cleared]).toEqual([0]);
+    const ignored = filterB3Proposals(queue, { ...B3_ALL_FILTERS, type: 'transfer_ignored' });
+    expect([...setB3FilteredSelection(new Set(), ignored, true)]).toEqual([]);
+  });
+});

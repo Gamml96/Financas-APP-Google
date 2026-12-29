@@ -215,6 +215,67 @@ export function fixedIncomeDailyValues(
   return values;
 }
 
+
+/**
+ * Série de retorno segmentada quando há provento registrado.
+ *
+ * Antes do primeiro provento registrado, o adjclose aproxima o retorno
+ * total (dividendos antigos não registrados entram por ele). A partir
+ * dele, o retorno é close + provento explícito do motor — manter o
+ * adjclose contaria o provento duas vezes, e desligá-lo para todo o
+ * histórico apagaria o retorno dos dividendos antigos.
+ *
+ * Split/desdobramento depois da troca: o close cai na proporção do
+ * split e o adjclose não; quando a razão adjclose/close do dia é (quase)
+ * um inteiro ou inverso de inteiro, o fator do dia usa o adjclose —
+ * split não é prejuízo. (Dividendo especial >~50% pode parecer split;
+ * limitação documentada.)
+ */
+export function segmentedReturnPrices(
+  prices: PricePoint[],
+  returnPoints: PricePoint[],
+  firstIncomeDate: string | null
+): PricePoint[] {
+  const adj = [...returnPoints].sort((a, b) => (a.date < b.date ? -1 : 1));
+  if (!firstIncomeDate || adj.length === 0) return adj;
+  const close = [...prices].sort((a, b) => (a.date < b.date ? -1 : 1));
+  if (close.length === 0) return adj;
+  const adjByDate = new Map(adj.map((pt) => [pt.date, pt.price]));
+  const out: PricePoint[] = [];
+  let level = 0;
+  let prevClose = 0;
+  let prevAdj = 0;
+  let lastAdj = 0;
+  for (const pt of close) {
+    const adjPrice = adjByDate.get(pt.date) ?? lastAdj;
+    if (adjPrice > 0) lastAdj = adjPrice;
+    if (pt.date < firstIncomeDate) {
+      if (adjPrice > 0) level = adjPrice;
+    } else if (level <= 0) {
+      // Provento antes do início da série: começa no close.
+      level = pt.price;
+    } else if (prevClose > 0) {
+      const closeFactor = pt.price / prevClose;
+      let factor = closeFactor;
+      if (adjPrice > 0 && prevAdj > 0 && closeFactor > 0) {
+        const ratio = adjPrice / prevAdj / closeFactor;
+        const nearInt = Math.round(ratio);
+        const nearInv = ratio > 0 ? 1 / Math.round(1 / ratio) : 0;
+        const isSplit =
+          ratio > 1.4 &&
+          ((nearInt >= 2 && Math.abs(ratio - nearInt) / nearInt < 0.02) ||
+            (nearInv > 0 && ratio < 0.72 && Math.abs(ratio - nearInv) / nearInv < 0.02));
+        if (isSplit) factor = adjPrice / prevAdj;
+      }
+      level *= factor;
+    }
+    if (level > 0) out.push({ date: pt.date, price: level });
+    prevClose = pt.price;
+    if (adjPrice > 0) prevAdj = adjPrice;
+  }
+  return out;
+}
+
 export interface BuiltInputs {
   inputs: PerformanceAssetInput[];
   excludedReasons: Record<string, string>;
@@ -258,8 +319,18 @@ export function buildPerformanceInputs(
         excludedReasons[asset.id] = 'sem histórico de cotação';
       } else {
         input.prices = toPricePoints(series.points);
-        input.returnPrices = toPricePoints(series.returnPoints);
-        if (!series.adjusted) hasUnadjusted = true;
+        // Provento registrado: adjclose só até o primeiro registro;
+        // depois, close + provento explícito (ver segmentedReturnPrices).
+        const incomeDates = operations
+          .filter((op) => op.type === 'income')
+          .map((op) => op.date)
+          .sort();
+        input.returnPrices = segmentedReturnPrices(
+          input.prices,
+          toPricePoints(series.returnPoints),
+          incomeDates[0] ?? null
+        );
+        if (!series.adjusted && incomeDates.length === 0) hasUnadjusted = true;
       }
     } else if (asset.type === 'fund') {
       const cnpj = normalizeCnpj(asset.fundCnpj);
@@ -267,7 +338,7 @@ export function buildPerformanceInputs(
       const entries = isValidCnpj(cnpj) ? history.funds[cnpj] || [] : [];
       // Fundo por cotas precisa da série da subclasse certa; fundo só em R$
       // entra pelo investido (amountOnly no motor) e não depende de cota.
-      const nonAdjust = operations.filter((op) => op.type !== 'adjust');
+      const nonAdjust = operations.filter((op) => op.type === 'buy' || op.type === 'sell');
       const quotaOps = nonAdjust.filter(
         (op) => op.quantity > 0 && (op.unitPrice || 0) > 0
       );
@@ -307,7 +378,7 @@ export function buildPerformanceInputs(
     } else if (asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro)) {
       // Tesouro: preço é o PU de venda oficial; quantidade são os títulos.
       const points = toPricePoints(history.tesouro[tesouroBondKey(asset.tesouro)]);
-      const nonAdjust = operations.filter((op) => op.type !== 'adjust');
+      const nonAdjust = operations.filter((op) => op.type === 'buy' || op.type === 'sell');
       const quantityOps = nonAdjust.filter((op) => op.quantity > 0);
       if (points.length === 0) {
         excludedReasons[asset.id] = 'sem PU histórico do Tesouro (título vencido ou fora do arquivo oficial)';

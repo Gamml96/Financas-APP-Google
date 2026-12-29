@@ -47,6 +47,7 @@ import {
   isTickerInvestment,
   isValidFixedIncomeConfig,
   isValidTesouroBondRef,
+  INCOME_KINDS,
   normalizeFixedIncomeConfig,
   normalizeTicker,
   round2,
@@ -61,6 +62,7 @@ import {
   type Investment,
   type InvestmentAdjustMode,
   type InvestmentOperation,
+  type IncomeKind,
   type InvestmentOperationType,
   type InvestmentType,
   type PortfolioSummary,
@@ -1966,6 +1968,7 @@ interface OperationDraft {
   adjustMode?: InvestmentAdjustMode | null;
   correctionValue?: number | null;
   correctionQuantity?: number | null;
+  incomeKind?: IncomeKind | null;
   /** Quando type === 'adjust', o valor manual do investimento é desativado */
   clearManualValue?: boolean;
 }
@@ -2013,8 +2016,33 @@ function parseInvestmentTypeField(raw: unknown): InvestmentType {
 }
 
 function parseOperationTypeField(raw: unknown): InvestmentOperationType {
-  if (raw === 'buy' || raw === 'sell' || raw === 'adjust') return raw;
-  throw new ApiError(400, 'invalid-request', '"type" deve ser "buy", "sell" ou "adjust".');
+  if (raw === 'buy' || raw === 'sell' || raw === 'adjust' || raw === 'income') return raw;
+  throw new ApiError(
+    400,
+    'invalid-request',
+    '"type" deve ser "buy", "sell", "adjust" ou "income" (provento).'
+  );
+}
+
+function parseIncomeKindField(
+  body: Record<string, unknown>,
+  editing: OperationRecord | null
+): IncomeKind {
+  if (!hasOwnField(body, 'incomeKind') || body.incomeKind === undefined) {
+    return editing?.incomeKind ?? 'other';
+  }
+  if (body.incomeKind === null) return 'other';
+  if (
+    typeof body.incomeKind === 'string' &&
+    (INCOME_KINDS as readonly string[]).includes(body.incomeKind)
+  ) {
+    return body.incomeKind as IncomeKind;
+  }
+  throw new ApiError(
+    400,
+    'invalid-request',
+    `"incomeKind" deve ser um de: ${INCOME_KINDS.join(', ')}.`
+  );
 }
 
 function parseAdjustModeField(raw: unknown): InvestmentAdjustMode {
@@ -2178,7 +2206,8 @@ function hydrateInvestment(id: string, data: DocumentData): InvestmentRecord {
 
 function hydrateOperation(id: string, data: DocumentData): OperationRecord {
   const rawType = data.type;
-  const type = rawType === 'sell' ? 'sell' : rawType === 'adjust' ? 'adjust' : 'buy';
+  const type =
+    rawType === 'sell' ? 'sell' : rawType === 'adjust' ? 'adjust' : rawType === 'income' ? 'income' : 'buy';
   return {
     id,
     userId: String(data.userId || ''),
@@ -2196,6 +2225,11 @@ function hydrateOperation(id: string, data: DocumentData): OperationRecord {
     adjustMode: data.adjustMode === 'initial' ? 'initial' : data.adjustMode === 'reconcile' ? 'reconcile' : null,
     correctionValue: Number.isFinite(data.correctionValue) ? Number(data.correctionValue) : null,
     correctionQuantity: Number.isFinite(data.correctionQuantity) ? Number(data.correctionQuantity) : null,
+    incomeKind:
+      typeof data.incomeKind === 'string' &&
+      (INCOME_KINDS as readonly string[]).includes(data.incomeKind)
+        ? (data.incomeKind as IncomeKind)
+        : null,
     externalId: typeof data.externalId === 'string' ? data.externalId : null,
     createdAt: data.createdAt ?? null,
     updatedAt: data.updatedAt ?? null,
@@ -2217,6 +2251,7 @@ function serializeOperation(op: OperationRecord) {
     adjustMode: op.adjustMode ?? null,
     correctionValue: op.correctionValue ?? null,
     correctionQuantity: op.correctionQuantity ?? null,
+    incomeKind: op.incomeKind ?? null,
     externalId: op.externalId ?? null,
     createdAt: tsToIso(op.createdAt),
     updatedAt: tsToIso(op.updatedAt),
@@ -2257,6 +2292,10 @@ function serializeInvestment(
       averagePrice: metrics.averagePrice,
       invested: round2(metrics.invested),
       realizedGain: round2(metrics.realizedGain),
+      incomeYear: round2(metrics.incomeYear),
+      incomeTotal: round2(metrics.incomeTotal),
+      yieldOnCostPct:
+        metrics.yieldOnCostPct !== null ? round2(metrics.yieldOnCostPct) : null,
       fundQuotaMode: Boolean(metrics.position.fundQuotaMode),
       tesouroMode: Boolean(metrics.position.tesouroMode),
       // Curva × mercado do Tesouro (null sem taxa contratada em toda a posição)
@@ -2285,6 +2324,9 @@ function serializeInvestment(
     pnl: round2(metrics.pnl),
     pnlPct: round2(metrics.pnlPct),
     realizedGain: round2(metrics.realizedGain),
+    incomeYear: round2(metrics.incomeYear),
+    incomeTotal: round2(metrics.incomeTotal),
+    yieldOnCostPct: metrics.yieldOnCostPct !== null ? round2(metrics.yieldOnCostPct) : null,
     valueSource: metrics.valueSource,
     estimatedValue: metrics.estimatedValue !== null ? round2(metrics.estimatedValue) : null,
     referenceDate: metrics.referenceDate ?? null,
@@ -2652,6 +2694,49 @@ export async function parseOperationDraft(
     ? contractedRateParsed.value.value
     : editing?.contractedRate ?? null;
 
+  if (type === 'income') {
+    // Provento recebido: só valor (+ tipo). Não mexe em posição/custo,
+    // não leva taxa contratada nem quantidade obrigatória.
+    if (contractedRateParsed.value.value !== null) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        '"contractedRate" não vale para provento ("income").'
+      );
+    }
+    const amountCandidate =
+      hasOwnField(body, 'amount') && hasValue(body.amount)
+        ? body.amount
+        : editing
+          ? editing.amount
+          : undefined;
+    if (amountCandidate === undefined) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        'O campo "amount" (valor do provento recebido) é obrigatório.'
+      );
+    }
+    const amount = round2(readPositiveNumber(amountCandidate, 'amount'));
+    const quantity =
+      hasOwnField(body, 'quantity') && hasValue(body.quantity)
+        ? Math.max(0, readFiniteNumber(body.quantity, 'quantity'))
+        : editing
+          ? Math.max(0, Number(editing.quantity) || 0)
+          : 0;
+    return {
+      type,
+      date,
+      dateProvided,
+      quantity,
+      unitPrice: quantity > 0 ? round8(amount / quantity) : 0,
+      amount,
+      quotaDate: null,
+      contractedRate: null,
+      incomeKind: parseIncomeKindField(body, editing),
+    };
+  }
+
   if (type === 'adjust') {
     const adjustMode = parseAdjustModeField(body.adjustMode);
     if (isTickerInvestment(asset.type) || isValidTesouroBondRef(asset.tesouro)) {
@@ -2839,6 +2924,11 @@ export async function parseOperationDraft(
         );
       }
       amount = round2(readPositiveNumber(amountRaw, 'amount'));
+      unitPrice = round8(amount / quantity);
+    } else if (amountExplicit && !priceExplicit) {
+      // Amount explícito sem unitPrice: preço derivado (vale também ao
+      // converter provento, cujo unitPrice gravado é 0, para compra).
+      amount = round2(readPositiveNumber(body.amount, 'amount'));
       unitPrice = round8(amount / quantity);
     } else {
       if (priceRaw === undefined) {
@@ -3560,6 +3650,7 @@ async function handleCreateInvestmentOperation(
     if (draft.contractedRate != null) opData.contractedRate = draft.contractedRate;
     if (externalId) opData.externalId = externalId;
     if (draft.adjustMode) opData.adjustMode = draft.adjustMode;
+    if (draft.type === 'income') opData.incomeKind = draft.incomeKind ?? 'other';
     if (draft.correctionValue !== null && draft.correctionValue !== undefined) {
       opData.correctionValue = draft.correctionValue;
     }
@@ -3595,6 +3686,30 @@ async function handleCreateInvestmentOperation(
   }
 }
 
+/** Campos gravados no PATCH de operação (exportado para teste do handler). */
+export function buildOperationUpdates(
+  draft: OperationDraft,
+  now: Timestamp
+): DocumentData {
+  const updates: DocumentData = {
+    type: draft.type,
+    quantity: draft.quantity,
+    unitPrice: draft.unitPrice,
+    amount: draft.amount,
+    quotaDate: draft.quotaDate,
+    contractedRate: draft.contractedRate ?? null,
+    adjustMode: draft.adjustMode ?? null,
+    // Converter de/para provento limpa/preenche o tipo; sem isto o PATCH
+    // mantinha o incomeKind antigo (ou nenhum) no documento.
+    incomeKind: draft.type === 'income' ? draft.incomeKind ?? 'other' : null,
+    correctionValue: draft.correctionValue ?? null,
+    correctionQuantity: draft.correctionQuantity ?? null,
+    updatedAt: now,
+  };
+  if (draft.dateProvided) updates.date = Timestamp.fromDate(draft.date);
+  return updates;
+}
+
 async function handleUpdateInvestmentOperation(
   db: Firestore,
   auth: AuthInfo,
@@ -3619,19 +3734,7 @@ async function handleUpdateInvestmentOperation(
   await assertSellAllowed(asset, existingOps, editing, draft);
 
   const now = Timestamp.now();
-  const updates: DocumentData = {
-    type: draft.type,
-    quantity: draft.quantity,
-    unitPrice: draft.unitPrice,
-    amount: draft.amount,
-    quotaDate: draft.quotaDate,
-    contractedRate: draft.contractedRate ?? null,
-    adjustMode: draft.adjustMode ?? null,
-    correctionValue: draft.correctionValue ?? null,
-    correctionQuantity: draft.correctionQuantity ?? null,
-    updatedAt: now,
-  };
-  if (draft.dateProvided) updates.date = Timestamp.fromDate(draft.date);
+  const updates = buildOperationUpdates(draft, now);
   await opRef.update(updates);
 
   // Ajuste de posição substitui o valor manual do investimento.
