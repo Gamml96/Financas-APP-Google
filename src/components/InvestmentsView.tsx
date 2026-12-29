@@ -25,6 +25,7 @@ import {
   ArrowDown,
   ArrowUpDown,
   SlidersHorizontal,
+  Search,
 } from 'lucide-react';
 import {
   collection,
@@ -63,6 +64,13 @@ import {
 } from '../services/investments';
 import { normalizeTicker, loadCachedQuotes, fetchQuotes, type Quote } from '../services/investmentQuotes';
 import { assetDisplayLabel, assetDisplayName } from '../services/assetDisplayName';
+import {
+  POSITION_FILTER_LABEL,
+  POSITION_FILTER_ORDER,
+  countPositions,
+  filterPositions,
+  type PositionFilter,
+} from '../services/positionFilter';
 import {
   estimateFixedIncome,
   estimateFixedIncomeQuotas,
@@ -352,6 +360,9 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   const [perfClassFilter, setPerfClassFilter] = useState<PerformanceClassFilter>('all');
 
   const [viewMode, setViewMode] = useState<InvestmentsViewMode>(readInitialInvestmentsViewMode);
+  // Filtro de posições: padrão Ativas, encerradas só quando pedidas
+  const [positionFilter, setPositionFilter] = useState<PositionFilter>('active');
+  const [assetSearch, setAssetSearch] = useState('');
   const [tableSort, setTableSort] = useState<InvestmentSortState>({ key: 'name', direction: 'asc' });
 
   useEffect(() => {
@@ -744,6 +755,30 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
       return cmp * direction;
     });
   }, [assets, metricsByAsset, tableSort]);
+
+  const positionItems = useMemo(
+    () =>
+      assets.map((asset) => ({
+        asset,
+        quantity: metricsByAsset.get(asset.id)?.quantity ?? 0,
+        hasHistory: (operationsByAsset.get(asset.id) || []).length > 0,
+      })),
+    [assets, metricsByAsset, operationsByAsset]
+  );
+  const positionCounts = useMemo(() => countPositions(positionItems), [positionItems]);
+  const visibleAssetIds = useMemo(
+    () => new Set(filterPositions(positionItems, positionFilter, assetSearch).map((item) => item.asset.id)),
+    [positionItems, positionFilter, assetSearch]
+  );
+  const visibleSortedAssets = useMemo(
+    () => sortedAssets.filter((asset) => visibleAssetIds.has(asset.id)),
+    [sortedAssets, visibleAssetIds]
+  );
+  const visibleTableAssets = useMemo(
+    () => tableAssets.filter((asset) => visibleAssetIds.has(asset.id)),
+    [tableAssets, visibleAssetIds]
+  );
+  const isSearching = assetSearch.trim().length > 0;
 
   const handleTableSort = (key: InvestmentSortKey) => {
     setTableSort((prev) =>
@@ -1444,7 +1479,9 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
               <div className="flex flex-wrap items-center gap-3">
                 <div className="text-right">
                   <span className="text-xs text-slate-400 dark:text-slate-500">
-                    {assets.length} {assets.length === 1 ? 'ativo' : 'ativos'}
+                    {visibleAssetIds.size === assets.length
+                      ? `${assets.length} ${assets.length === 1 ? 'ativo' : 'ativos'}`
+                      : `${visibleAssetIds.size} de ${assets.length} ativos`}
                   </span>
                   {quotesUpdatedAt && (
                     <p className="text-[10px] text-slate-400 dark:text-slate-500">
@@ -1489,9 +1526,57 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
                 </div>
               </div>
             </div>
-            {viewMode === 'cards' ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <div
+                className="inline-flex items-center gap-1.5"
+                role="group"
+                aria-label="Filtrar posições da carteira"
+              >
+                {POSITION_FILTER_ORDER.map((filter) => (
+                  <button
+                    key={filter}
+                    type="button"
+                    onClick={() => setPositionFilter(filter)}
+                    aria-pressed={positionFilter === filter}
+                    className={cn(
+                      'px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors',
+                      positionFilter === filter
+                        ? 'bg-indigo-600 border-indigo-600 text-white'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                    )}
+                  >
+                    {POSITION_FILTER_LABEL[filter]} · {positionCounts[filter]}
+                  </button>
+                ))}
+              </div>
+              <div className="relative flex-1 min-w-[180px] max-w-xs">
+                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-500 pointer-events-none" />
+                <input
+                  type="search"
+                  value={assetSearch}
+                  onChange={(event) => setAssetSearch(event.target.value)}
+                  placeholder="Buscar ativo..."
+                  aria-label="Buscar ativo na carteira"
+                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                />
+              </div>
+              {isSearching && (
+                <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                  Busca em todas as posições, ativas e encerradas.
+                </span>
+              )}
+            </div>
+            {visibleAssetIds.size === 0 ? (
+              <div className="bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                {isSearching
+                  ? `Nenhum ativo encontrado para "${assetSearch.trim()}".`
+                  : positionFilter === 'closed'
+                    ? 'Nenhuma posição encerrada.'
+                    : 'Nenhuma posição ativa no momento.'}
+              </div>
+            ) : viewMode === 'cards' ? (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                {sortedAssets.map((asset) => {
+                {visibleSortedAssets.map((asset) => {
                   const metrics = metricsByAsset.get(asset.id) || computeAssetMetrics(asset, [], null);
                   const quote = getAssetQuote(asset);
                   return (
@@ -1510,7 +1595,7 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
               </div>
             ) : (
               <InvestmentsTable
-                assets={tableAssets}
+                assets={visibleTableAssets}
                 metricsByAsset={metricsByAsset}
                 summary={summary}
                 formatCurrency={formatCurrency}
