@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   buildPerformanceInputs,
   chunkFunds,
+  chunkTickers,
+  MAX_TICKERS_PER_REQUEST,
   downsample,
   fixedIncomeDailyValues,
   fundMonthsCost,
@@ -40,6 +42,19 @@ describe('chunkFunds e teto fundo-meses', () => {
   it('range curto aceita muitos fundos numa chamada', () => {
     const many = Array.from({ length: 20 }, (_, i) => `f${i}`);
     expect(chunkFunds(many, '2026-07-01', '2026-12-28')).toHaveLength(1);
+  });
+});
+
+describe('chunkTickers e teto do /api/history', () => {
+  it('carteira com mais de 30 papéis busca em lotes, nenhum cortado', () => {
+    const tickers = Array.from({ length: 45 }, (_, i) => `T${i}`);
+    const chunks = chunkTickers(tickers);
+    expect(chunks.flat()).toEqual(tickers);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(MAX_TICKERS_PER_REQUEST);
+      expect(chunk.length).toBeLessThan(30);
+    }
+    expect(chunkTickers([])).toEqual([[]]);
   });
 });
 
