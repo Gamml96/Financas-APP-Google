@@ -156,9 +156,20 @@ export class LocalRateLimiter {
 
   private prune(now: number): void {
     if (this.entries.size <= this.maxEntries) return;
+    // Chaves pré-auth são controladas pelo atacante (IP): sem teto
+    // duro, o mapa crescia sem limite e cada IP novo varria tudo
+    // (quadrático). Varredura limitada + eviction FIFO das mais
+    // antigas mantém tamanho e custo por requisição limitados.
+    let scanned = 0;
     for (const [key, entry] of this.entries) {
-      if (now - entry.windowStart >= RATE_LIMIT_WINDOW_MS) this.entries.delete(key);
       if (this.entries.size <= this.maxEntries) break;
+      if (++scanned > this.maxEntries) break;
+      if (now - entry.windowStart >= RATE_LIMIT_WINDOW_MS) this.entries.delete(key);
+    }
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
     }
   }
 }

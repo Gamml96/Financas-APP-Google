@@ -450,7 +450,9 @@ async function getMonthSeriesInner(
         result.set(cnpj, empty);
         // Cache negativo em memória: sem isto, repetir a consulta do
         // mês 404 relia o Firestore e rebaixava o 404 da CVM toda vez.
-        monthMemoryCache.set(`${cnpj}|${month}`, { series: [], fetchedAt: now });
+        if (!staleFallback.get(cnpj)?.series.length) {
+          monthMemoryCache.set(`${cnpj}|${month}`, { series: [], fetchedAt: now });
+        }
       }
       trimMemoryCacheIfNeeded();
       return result;

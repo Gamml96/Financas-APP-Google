@@ -114,3 +114,20 @@ describe('mustFix 6: sair da whitelist revoga chave de API e push', () => {
     expect(cron).toContain('removedFromWhitelist');
   });
 });
+
+describe('re-revisão: limiter com teto duro e tesouro no rate limit de mercado', () => {
+  it('mapa do limiter não passa do teto com IPs variados', () => {
+    const limiter = new LocalRateLimiter(100);
+    for (let i = 0; i < 5000; i++) limiter.consume(`preauth-ip:10.0.${i >> 8}.${i & 255}`, 600);
+    // Sem teto duro seriam 5000 entradas; eviction mantém <= 101.
+    expect(limiter.consume('preauth-ip:novo', 600).allowed).toBe(true);
+    const size = (limiter as unknown as { entries: Map<string, unknown> }).entries.size;
+    expect(size).toBeLessThanOrEqual(101);
+  });
+
+  it('tesouro usa authorizeMarketRequest e piso de data', () => {
+    const tesouro = read('api/tesouro.ts');
+    expect(tesouro).toContain('authorizeMarketRequest');
+    expect(tesouro).toContain('date-before-floor');
+  });
+});

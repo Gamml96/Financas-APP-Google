@@ -279,7 +279,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   );
   const eligible = eligibleBeforeWhitelist.filter((user) => {
     const email = emailByUid.get(user.id);
-    return email === ADMIN_EMAIL || allowedUids.has(user.id);
+    return !email || email === ADMIN_EMAIL || allowedUids.has(user.id);
   });
   const removedFromWhitelist = eligibleBeforeWhitelist.filter(
     (user) => !eligible.includes(user)
