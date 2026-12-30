@@ -683,7 +683,8 @@ describe('mustFix da revisão PR #29', () => {
   it('lote fatiado abaixo de 500 e ids determinísticos p/ retry', () => {
     const writes = Array.from({ length: 1001 }, (_, i) => i);
     const chunks = chunkB3Writes(writes);
-    expect(chunks.map((c) => c.length)).toEqual([400, 400, 201]);
+    // Padrão 200/lote (backpressure de cota; era 400) — ver quota.ts
+    expect(chunks.map((c) => c.length)).toEqual([200, 200, 200, 200, 200, 1]);
     expect(chunkB3Writes(writes, 9999).every((c) => c.length < 500)).toBe(true);
     expect(chunkB3Writes([])).toEqual([]);
     const proposals = buildB3Proposals([rows[1], rows[1]], [petr], []);

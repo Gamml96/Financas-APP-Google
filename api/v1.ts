@@ -119,6 +119,11 @@ const KEY_REGEX = /^vidi_([a-f0-9]{16})_([A-Za-z0-9_-]{43})$/;
 const MAX_KEYS_PER_USER = 10;
 const DEFAULT_RATE_LIMIT = 60;
 const MAX_BODY_BYTES = 32 * 1024;
+/** Corpo maior só no lote de operações (até 400 itens); demais rotas seguem 32 KB. */
+export const MAX_BATCH_BODY_BYTES = 256 * 1024;
+export const MAX_BATCH_OPERATIONS = 400;
+/** Limite de valores de um `in` do Firestore. */
+export const FIRESTORE_IN_CHUNK = 30;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 const ALL_SCOPES = [
@@ -544,10 +549,18 @@ function requireScope(auth: AuthInfo, scope: Scope): void {
 // Validação de entrada
 // ---------------------------------------------------------------------------
 
-function readBody(req: VercelRequest): Record<string, unknown> {
+export function readBody(
+  req: VercelRequest,
+  maxBodyBytes: number = MAX_BODY_BYTES
+): Record<string, unknown> {
+  const maxKb = Math.round(maxBodyBytes / 1024);
   const length = Number(firstHeader(req.headers['content-length'])) || 0;
-  if (length > MAX_BODY_BYTES) {
-    throw new ApiError(413, 'payload-too-large', 'Corpo da requisição muito grande (máx. 32 KB).');
+  if (length > maxBodyBytes) {
+    throw new ApiError(
+      413,
+      'payload-too-large',
+      `Corpo da requisição muito grande (máx. ${maxKb} KB).`
+    );
   }
 
   // O SDK do Vercel pode entregar `req.body` de formas diferentes dependendo do
@@ -559,8 +572,12 @@ function readBody(req: VercelRequest): Record<string, unknown> {
   // String
   if (typeof raw === 'string') {
     if (raw.length === 0) return {};
-    if (Buffer.byteLength(raw) > MAX_BODY_BYTES) {
-      throw new ApiError(413, 'payload-too-large', 'Corpo da requisição muito grande (máx. 32 KB).');
+    if (Buffer.byteLength(raw) > maxBodyBytes) {
+      throw new ApiError(
+        413,
+        'payload-too-large',
+        `Corpo da requisição muito grande (máx. ${maxKb} KB).`
+      );
     }
     try {
       raw = JSON.parse(raw);
@@ -570,6 +587,13 @@ function readBody(req: VercelRequest): Record<string, unknown> {
   }
   // Buffer → converte para string e faz parse
   else if (Buffer.isBuffer(raw)) {
+    if (raw.byteLength > maxBodyBytes) {
+      throw new ApiError(
+        413,
+        'payload-too-large',
+        `Corpo da requisição muito grande (máx. ${maxKb} KB).`
+      );
+    }
     const text = raw.toString('utf8');
     if (text.length === 0) return {};
     try {
@@ -582,6 +606,15 @@ function readBody(req: VercelRequest): Record<string, unknown> {
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ApiError(400, 'invalid-request', 'O corpo deve ser um objeto JSON.');
+  }
+  // Corpo já parseado pelo runtime (sem content-length confiável): mede o
+  // JSON serializado para o limite valer também nesse caminho.
+  if (Buffer.byteLength(JSON.stringify(raw)) > maxBodyBytes) {
+    throw new ApiError(
+      413,
+      'payload-too-large',
+      `Corpo da requisição muito grande (máx. ${maxKb} KB).`
+    );
   }
   return raw as Record<string, unknown>;
 }
@@ -704,13 +737,14 @@ function handleIndex(res: VercelResponse): void {
         'GET  /api/v1/transactions/:id',
         'PATCH /api/v1/transactions/:id?scope=single|future',
         'DELETE /api/v1/transactions/:id?scope=single|future',
-        'GET  /api/v1/investments?type=&ticker=',
+        'GET  /api/v1/investments?type=&ticker=&summary=1&limit=&cursor=&includeOperations=0',
         'POST /api/v1/investments',
         'GET  /api/v1/investments/:id',
         'PATCH /api/v1/investments/:id',
         'DELETE /api/v1/investments/:id',
         'GET  /api/v1/investments/:id/operations',
-        'POST /api/v1/investments/:id/operations',
+        'POST /api/v1/investments/operations:batch',
+        'POST /api/v1/investments/:id/operations?detail=1',
         'GET  /api/v1/investments/:id/operations/:operationId',
         'PATCH /api/v1/investments/:id/operations/:operationId',
         'DELETE /api/v1/investments/:id/operations/:operationId',
@@ -2335,6 +2369,29 @@ function parseBrokerIdField(
   return body.brokerId;
 }
 
+/** Corretoras configuradas em Ajustes (1 leitura de userSettings). */
+async function loadConfiguredBrokers(db: Firestore, uid: string) {
+  const snap = await db.collection('userSettings').doc(uid).get();
+  return normalizeBrokerFees(snap.exists ? snap.data()?.brokerFees : undefined);
+}
+
+function assertBrokerIdsConfigured(
+  brokers: ReturnType<typeof normalizeBrokerFees>,
+  brokerIds: Iterable<string>
+): void {
+  for (const brokerId of brokerIds) {
+    if (!brokers.some((broker) => broker.id === brokerId)) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        brokers.length > 0
+          ? `"brokerId" "${brokerId}" não é uma corretora configurada. Configuradas: ${brokers.map((broker) => `${broker.id} (${broker.name})`).join(', ')}.`
+          : `"brokerId" "${brokerId}" não é uma corretora configurada. Cadastre as corretoras/taxas em Ajustes do app ou envie null.`
+      );
+    }
+  }
+}
+
 /** brokerId explícito precisa existir na configuração do usuário. */
 async function assertBrokerConfigured(
   db: Firestore,
@@ -2343,17 +2400,8 @@ async function assertBrokerConfigured(
   brokerId: string | null | undefined
 ): Promise<void> {
   if (!brokerId || !hasOwnField(body, 'brokerId') || body.brokerId !== brokerId) return;
-  const snap = await db.collection('userSettings').doc(uid).get();
-  const brokers = normalizeBrokerFees(snap.exists ? snap.data()?.brokerFees : undefined);
-  if (!brokers.some((broker) => broker.id === brokerId)) {
-    throw new ApiError(
-      400,
-      'invalid-request',
-      brokers.length > 0
-        ? `"brokerId" "${brokerId}" não é uma corretora configurada. Configuradas: ${brokers.map((broker) => `${broker.id} (${broker.name})`).join(', ')}.`
-        : `"brokerId" "${brokerId}" não é uma corretora configurada. Cadastre as corretoras/taxas em Ajustes do app ou envie null.`
-    );
-  }
+  const brokers = await loadConfiguredBrokers(db, uid);
+  assertBrokerIdsConfigured(brokers, [brokerId]);
 }
 
 function parseAdjustModeField(raw: unknown): InvestmentAdjustMode {
@@ -2842,24 +2890,6 @@ function isTombstoned(data: DocumentData): boolean {
   return data.deletedAt !== undefined && data.deletedAt !== null;
 }
 
-async function loadUserPortfolio(
-  db: Firestore,
-  uid: string
-): Promise<{ assets: InvestmentRecord[]; operations: OperationRecord[] }> {
-  const [assetsSnap, operationsSnap] = await Promise.all([
-    db.collection('investments').where('userId', '==', uid).get(),
-    db.collection('investmentOperations').where('userId', '==', uid).get(),
-  ]);
-  return {
-    assets: assetsSnap.docs
-      .filter((doc) => !isTombstoned(doc.data()))
-      .map((doc) => hydrateInvestment(doc.id, doc.data())),
-    operations: operationsSnap.docs
-      .filter((doc) => !isTombstoned(doc.data()))
-      .map((doc) => hydrateOperation(doc.id, doc.data())),
-  };
-}
-
 async function loadOwnedInvestment(
   db: Firestore,
   uid: string,
@@ -2887,6 +2917,458 @@ async function loadAssetOperations(
   return snap.docs
     .filter((doc) => !isTombstoned(doc.data()))
     .map((doc) => hydrateOperation(doc.id, doc.data()));
+}
+
+// ---------------------------------------------------------------------------
+// Cota do Firestore: leituras enxutas de investimentos
+//
+// A cota gratuita estourava importando opções: criar UMA operação lia todas
+// as operações do ativo (dedup + detalhe da resposta) e listar a carteira
+// lia ativos + todas as operações (~1,5 mil leituras). As rotas abaixo
+// evitam varredura quando o resultado não precisa dela:
+//  - dedup por externalId em query pontual (índice composto);
+//  - id determinístico por externalId: create() sem sobrescrever duplicado,
+//    inclusive em corrida entre duas requisições iguais;
+//  - lote (operations:batch) com dedup em chunks `in` e um writeBatch;
+//  - listagem com summary/limit/cursor carregando operações só do recorte.
+// Estimativas de uso contam documentos retornados (mínimo 1 por query) e
+// escritas pedidas; autenticação/rate-limit da chave ficam fora (custo fixo
+// por requisição, amortizado no lote).
+// ---------------------------------------------------------------------------
+
+export interface ApiUsageEstimate {
+  estimatedReads: number;
+  estimatedWrites: number;
+}
+
+/** Telemetria estruturada de uso estimado, sem nenhum dado pessoal. */
+function logApiUsage(
+  route: string,
+  usage: ApiUsageEstimate,
+  extra: Record<string, number> = {}
+): void {
+  console.info(
+    JSON.stringify({
+      event: 'vidi_api_usage',
+      route,
+      estimatedReads: usage.estimatedReads,
+      estimatedWrites: usage.estimatedWrites,
+      ...extra,
+    })
+  );
+}
+
+/**
+ * Id determinístico da operação com externalId:
+ * `ext-` + sha256(uid|investmentId|externalId). Repetir a criação mira o
+ * mesmo documento e o create() falha em vez de duplicar/sobrescrever.
+ * Operações legadas (id aleatório + campo externalId) seguem detectadas
+ * pela query de dedup.
+ */
+export function deterministicOperationId(
+  uid: string,
+  investmentId: string,
+  externalId: string
+): string {
+  const hash = createHash('sha256')
+    .update(`${uid}|${investmentId}|${externalId}`)
+    .digest('hex');
+  return `ext-${hash}`;
+}
+
+export function chunkArray<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+/** Chave de dedup de operação: externalId só é único dentro do ativo. */
+export function operationDedupKey(investmentId: string, externalId: string): string {
+  return `${investmentId}|${externalId}`;
+}
+
+/** create()/writeBatch.create() sobre documento existente (corrida de dedup). */
+export function isPreconditionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: unknown }).code;
+  return code === 9 || code === 'failed-precondition' || code === 'FAILED_PRECONDITION';
+}
+
+export function isAlreadyExistsError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === 6 || code === 'already-exists' || code === 'ALREADY_EXISTS') return true;
+  const message = String((error as { message?: unknown }).message || '');
+  return /already.?exists/i.test(message);
+}
+
+/** Query booleana estrita: 1/true liga, 0/false desliga, ausente = padrão. */
+export function parseBooleanQueryParam(
+  raw: unknown,
+  field: string,
+  fallback: boolean
+): boolean {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw !== 'string') {
+    throw new ApiError(400, 'invalid-request', `"${field}" deve ser 0 ou 1.`);
+  }
+  const value = raw.trim().toLowerCase();
+  if (value === '1' || value === 'true') return true;
+  if (value === '0' || value === 'false') return false;
+  throw new ApiError(400, 'invalid-request', `"${field}" deve ser 0 ou 1.`);
+}
+
+/** limit da listagem de investimentos: inteiro 1–200 (acima de 200, corta). */
+export function parseInvestmentsLimit(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || Math.trunc(parsed) < 1) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"limit" deve ser um inteiro entre 1 e 200.'
+    );
+  }
+  return Math.min(Math.trunc(parsed), 200);
+}
+
+/** Ordem de hoje da carteira: tipo (ordem fixa), nome pt-BR e id de desempate. */
+export function compareInvestmentOrder(
+  a: Pick<InvestmentRecord, 'id' | 'name' | 'type'>,
+  b: Pick<InvestmentRecord, 'id' | 'name' | 'type'>
+): number {
+  const typeDiff =
+    INVESTMENT_TYPE_ORDER.indexOf(a.type) - INVESTMENT_TYPE_ORDER.indexOf(b.type);
+  if (typeDiff !== 0) return typeDiff;
+  const nameDiff = a.name.localeCompare(b.name, 'pt-BR');
+  if (nameDiff !== 0) return nameDiff;
+  return a.id.localeCompare(b.id);
+}
+
+export interface InvestmentsCursor {
+  typeOrder: number;
+  name: string;
+  id: string;
+}
+
+export function encodeInvestmentsCursor(
+  asset: Pick<InvestmentRecord, 'id' | 'name' | 'type'>
+): string {
+  const cursor: InvestmentsCursor = {
+    typeOrder: INVESTMENT_TYPE_ORDER.indexOf(asset.type),
+    name: asset.name,
+    id: asset.id,
+  };
+  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+}
+
+export function decodeInvestmentsCursor(raw: string): InvestmentsCursor {
+  try {
+    const decoded = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    const typeOrder = Number(decoded?.typeOrder);
+    const name = decoded?.name;
+    const id = decoded?.id;
+    if (
+      !Number.isInteger(typeOrder) ||
+      typeOrder < 0 ||
+      typeOrder >= INVESTMENT_TYPE_ORDER.length ||
+      typeof name !== 'string' ||
+      typeof id !== 'string' ||
+      !id
+    ) {
+      throw new Error('cursor inválido');
+    }
+    return { typeOrder, name, id };
+  } catch {
+    throw new ApiError(400, 'invalid-request', '"cursor" inválido.');
+  }
+}
+
+/**
+ * Página de ativos já ordenados (compareInvestmentOrder). O cursor guarda a
+ * chave de ordenação do último item entregue, então inserções antes dele não
+ * deslocam as páginas seguintes (diferente de offset).
+ */
+export function paginateInvestments<T extends Pick<InvestmentRecord, 'id' | 'name' | 'type'>>(
+  sortedAssets: readonly T[],
+  limit: number,
+  cursor: InvestmentsCursor | null
+): { page: T[]; hasMore: boolean; nextCursor: string | null } {
+  let start = 0;
+  if (cursor) {
+    const cursorAsset = {
+      id: cursor.id,
+      name: cursor.name,
+      type: INVESTMENT_TYPE_ORDER[cursor.typeOrder],
+    };
+    start = sortedAssets.findIndex(
+      (asset) => compareInvestmentOrder(asset, cursorAsset) > 0
+    );
+    if (start === -1) start = sortedAssets.length;
+  }
+  const page = sortedAssets.slice(start, start + limit);
+  const hasMore = start + page.length < sortedAssets.length;
+  return {
+    page,
+    hasMore,
+    nextCursor: hasMore && page.length > 0 ? encodeInvestmentsCursor(page[page.length - 1]) : null,
+  };
+}
+
+/** Campos básicos do ativo para `?summary=1` (sem posição nem operações). */
+export function serializeBasicInvestment(asset: InvestmentRecord) {
+  return {
+    id: asset.id,
+    name: asset.name,
+    nickname: asset.nickname ?? null,
+    type: asset.type,
+    typeLabel: INVESTMENT_TYPE_LABELS[asset.type] || asset.type,
+    ticker: asset.ticker || null,
+    fundCnpj: asset.fundCnpj || null,
+    fundSubclass: asset.fundSubclass || null,
+    tesouro: isValidTesouroBondRef(asset.tesouro) ? asset.tesouro : null,
+    manualValue: typeof asset.manualValue === 'number' ? asset.manualValue : null,
+    externalId: asset.externalId ?? null,
+    createdAt: tsToIso(asset.createdAt),
+    updatedAt: tsToIso(asset.updatedAt),
+  };
+}
+
+/** Só ativos do usuário (sem operações): base do summary/filtro/paginação. */
+async function loadUserAssets(
+  db: Firestore,
+  uid: string
+): Promise<{ assets: InvestmentRecord[]; docsRead: number }> {
+  const snap = await db.collection('investments').where('userId', '==', uid).get();
+  return {
+    assets: snap.docs
+      .filter((doc) => !isTombstoned(doc.data()))
+      .map((doc) => hydrateInvestment(doc.id, doc.data())),
+    docsRead: Math.max(1, snap.size),
+  };
+}
+
+/**
+ * Operações só dos ativos pedidos, em chunks `in` de 30 investmentIds.
+ * docsRead inclui tombstones retornados (contam na cota do mesmo jeito).
+ */
+async function loadOperationsForAssets(
+  db: Firestore,
+  uid: string,
+  assetIds: readonly string[]
+): Promise<{ operations: OperationRecord[]; docsRead: number }> {
+  const distinctIds = [...new Set(assetIds)];
+  if (distinctIds.length === 0) return { operations: [], docsRead: 0 };
+  const operations: OperationRecord[] = [];
+  let docsRead = 0;
+  for (const chunk of chunkArray(distinctIds, FIRESTORE_IN_CHUNK)) {
+    const snap = await db
+      .collection('investmentOperations')
+      .where('userId', '==', uid)
+      .where('investmentId', 'in', chunk)
+      .get();
+    docsRead += Math.max(1, snap.size);
+    for (const doc of snap.docs) {
+      if (!isTombstoned(doc.data())) operations.push(hydrateOperation(doc.id, doc.data()));
+    }
+  }
+  return { operations, docsRead };
+}
+
+interface ExternalIdLookup {
+  /** Operação viva existente por chave (investmentId|externalId). */
+  liveByKey: Map<string, OperationRecord>;
+  /**
+   * Ids determinísticos que existem só como tombstone: recriar por cima
+   * (set) ressuscita a operação em vez de o create() colidir com o túmulo.
+   */
+  tombstonedDeterministicIds: Map<string, Timestamp>;
+  docsRead: number;
+}
+
+/**
+ * Dedup pontual de UM externalId dentro do ativo (query com índice
+ * userId+investmentId+externalId, sem limit (tombstones legados não
+ * podem esconder a operação viva fora de uma janela arbitrária)). Pega legado (id
+ * aleatório) e determinístico, pois os dois gravam o campo externalId.
+ */
+async function findOperationByExternalId(
+  db: Firestore,
+  uid: string,
+  investmentId: string,
+  externalId: string
+): Promise<ExternalIdLookup> {
+  const snap = await db
+    .collection('investmentOperations')
+    .where('userId', '==', uid)
+    .where('investmentId', '==', investmentId)
+    .where('externalId', '==', externalId)
+    .get();
+  const lookup: ExternalIdLookup = {
+    liveByKey: new Map(),
+    tombstonedDeterministicIds: new Map(),
+    docsRead: Math.max(1, snap.size),
+  };
+  const deterministicId = deterministicOperationId(uid, investmentId, externalId);
+  for (const doc of snap.docs) {
+    if (isTombstoned(doc.data())) {
+      if (doc.id === deterministicId) lookup.tombstonedDeterministicIds.set(doc.id, doc.updateTime);
+      continue;
+    }
+    const key = operationDedupKey(investmentId, externalId);
+    if (!lookup.liveByKey.has(key)) {
+      lookup.liveByKey.set(key, hydrateOperation(doc.id, doc.data()));
+    }
+  }
+  return lookup;
+}
+
+/**
+ * Dedup de vários externalIds em chunks `in` de 30 (userId+externalId).
+ * O casamento final é por (investmentId, externalId): o mesmo externalId em
+ * outro ativo não é duplicado deste.
+ */
+async function findOperationsByExternalIds(
+  db: Firestore,
+  uid: string,
+  pairs: ReadonlyArray<{ investmentId: string; externalId: string }>
+): Promise<ExternalIdLookup> {
+  const lookup: ExternalIdLookup = {
+    liveByKey: new Map(),
+    tombstonedDeterministicIds: new Map(),
+    docsRead: 0,
+  };
+  const wanted = new Set(pairs.map((pair) => operationDedupKey(pair.investmentId, pair.externalId)));
+  const distinctExternalIds = [...new Set(pairs.map((pair) => pair.externalId))];
+  for (const chunk of chunkArray(distinctExternalIds, FIRESTORE_IN_CHUNK)) {
+    const snap = await db
+      .collection('investmentOperations')
+      .where('userId', '==', uid)
+      .where('externalId', 'in', chunk)
+      .get();
+    lookup.docsRead += Math.max(1, snap.size);
+    for (const doc of snap.docs) {
+      const data = doc.data();
+      const investmentId = String(data.investmentId || '');
+      const externalId = typeof data.externalId === 'string' ? data.externalId : '';
+      const key = operationDedupKey(investmentId, externalId);
+      if (!wanted.has(key)) continue;
+      if (isTombstoned(data)) {
+        if (doc.id === deterministicOperationId(uid, investmentId, externalId)) {
+          lookup.tombstonedDeterministicIds.set(doc.id, doc.updateTime);
+        }
+        continue;
+      }
+      if (!lookup.liveByKey.has(key)) {
+        lookup.liveByKey.set(key, hydrateOperation(doc.id, data));
+      }
+    }
+  }
+  return lookup;
+}
+
+/** Documento gravado ao criar operação (mesmo formato do POST individual). */
+function buildOperationCreateData(
+  uid: string,
+  investmentId: string,
+  draft: OperationDraft,
+  body: Record<string, unknown>,
+  externalId: string,
+  now: Timestamp
+): DocumentData {
+  const opData: DocumentData = {
+    userId: uid,
+    investmentId,
+    type: draft.type,
+    date: Timestamp.fromDate(draft.date),
+    quantity: draft.quantity,
+    unitPrice: draft.unitPrice,
+    amount: draft.amount,
+    createdAt: now,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  if (draft.quotaDate) opData.quotaDate = draft.quotaDate;
+  if (draft.contractedRate != null) opData.contractedRate = draft.contractedRate;
+  if (externalId) opData.externalId = externalId;
+  if (draft.adjustMode) opData.adjustMode = draft.adjustMode;
+  if (draft.type === 'income') opData.incomeKind = draft.incomeKind ?? 'other';
+  if (draft.type === 'corporate') opData.corporateKind = draft.corporateKind ?? 'bonus';
+  if (draft.type === 'derivative') {
+    opData.derivativeKind = 'option';
+    opData.derivativeCode = draft.derivativeCode;
+    opData.derivativeSide = draft.derivativeSide;
+    opData.optionType = draft.optionType;
+    opData.derivativeExpiry = draft.derivativeExpiry;
+    opData.derivativeUnderlying = draft.derivativeUnderlying;
+  }
+  if (draft.derivativeExerciseCode) {
+    opData.derivativeExerciseCode = draft.derivativeExerciseCode;
+  }
+  if (draft.brokerId) opData.brokerId = draft.brokerId;
+  opData.source = parseSourceField(
+    body,
+    externalId.startsWith('recon2026-') ? 'b3' : 'manual'
+  );
+  if (draft.correctionValue !== null && draft.correctionValue !== undefined) {
+    opData.correctionValue = draft.correctionValue;
+  }
+  if (draft.correctionQuantity !== null && draft.correctionQuantity !== undefined) {
+    opData.correctionQuantity = draft.correctionQuantity;
+  }
+  return opData;
+}
+
+export interface BatchOperationInput {
+  index: number;
+  investmentId: string;
+  externalId: string;
+  body: Record<string, unknown>;
+}
+
+/**
+ * Valida o envelope do lote: { operations: [{ investmentId, ...campos }] }
+ * com 1–400 itens. Acima de 400 é 413 orientando fatiar (não 429: não é
+ * rate limit, é tamanho do lote).
+ */
+export function parseBatchOperations(body: Record<string, unknown>): BatchOperationInput[] {
+  const raw = body.operations;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"operations" deve ser uma lista com 1 a 400 operações.'
+    );
+  }
+  if (raw.length > MAX_BATCH_OPERATIONS) {
+    throw new ApiError(
+      413,
+      'batch-too-large',
+      `Lote com ${raw.length} operações excede o máximo de ${MAX_BATCH_OPERATIONS} por requisição. Fatie em lotes de até ${MAX_BATCH_OPERATIONS} operações (externalId/Idempotency-Key tornam a repetição segura).`,
+      { max: MAX_BATCH_OPERATIONS, received: raw.length }
+    );
+  }
+  return raw.map((item, index) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        `operations[${index}] deve ser um objeto com "investmentId" e os campos da operação.`
+      );
+    }
+    const itemBody = item as Record<string, unknown>;
+    const investmentId = readString(itemBody, 'investmentId', { max: 200, required: true });
+    if (investmentId.includes('/') || investmentId === '.' || investmentId === '..') {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        `operations[${index}].investmentId inválido.`
+      );
+    }
+    const externalId = readString(itemBody, 'externalId', { max: 100, fallback: '' });
+    return { index, investmentId, externalId, body: itemBody };
+  });
 }
 
 async function buildInvestmentDetail(
@@ -3676,16 +4158,76 @@ async function handleListInvestments(
     throw new ApiError(400, 'invalid-request', '"ticker" inválido.');
   }
 
-  const { assets: allAssets, operations: allOperations } = await loadUserPortfolio(db, auth.uid);
-  let assets = allAssets;
-  if (typeFilter) assets = assets.filter((asset) => asset.type === typeFilter);
+  // Recortes baratos (cota do Firestore):
+  //  - ?summary=1: só ativos, sem operações nem posição (summary: null);
+  //  - ?limit=&cursor=: página de ativos na ordem de hoje, operações só da
+  //    página (summary passa a ser só da página: summaryScope "page");
+  //  - ?type=/?ticker=: operações só dos ativos filtrados;
+  //  - ?includeOperations=0: omite o array (posição continua calculada);
+  //  - sem parâmetros: carteira completa, como antes.
+  const summaryOnly = parseBooleanQueryParam(req.query.summary, 'summary', false);
+  const includeOperations = parseBooleanQueryParam(
+    req.query.includeOperations,
+    'includeOperations',
+    true
+  );
+  const limit = parseInvestmentsLimit(req.query.limit);
+  const cursorRaw = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : '';
+  const cursor = cursorRaw ? decodeInvestmentsCursor(cursorRaw) : null;
+  const paginated = limit !== null || cursor !== null;
+  const pageLimit = limit ?? 50;
+
+  // Ativos são poucos (~dezenas); quem estoura a cota são as operações.
+  // Por isso os ativos vêm todos (ordenação/filtro em memória, como hoje) e
+  // as operações só do recorte final.
+  const { assets: allAssets, docsRead: assetDocsRead } = await loadUserAssets(db, auth.uid);
+  let filteredAssets = allAssets;
+  if (typeFilter) filteredAssets = filteredAssets.filter((asset) => asset.type === typeFilter);
   if (tickerFilter) {
-    assets = assets.filter((asset) => normalizeTicker(asset.ticker || '') === tickerFilter);
+    filteredAssets = filteredAssets.filter(
+      (asset) => normalizeTicker(asset.ticker || '') === tickerFilter
+    );
+  }
+  const sortedAssets = [...filteredAssets].sort(compareInvestmentOrder);
+  const totalCount = sortedAssets.length;
+
+  const { page: pageAssets, hasMore, nextCursor } = paginated
+    ? paginateInvestments(sortedAssets, pageLimit, cursor)
+    : { page: sortedAssets, hasMore: false, nextCursor: null };
+
+  if (summaryOnly) {
+    const countsByType = INVESTMENT_TYPE_ORDER.map((type) => ({
+      type,
+      label: INVESTMENT_TYPE_LABELS[type] || type,
+      count: sortedAssets.filter((asset) => asset.type === type).length,
+    })).filter((entry) => entry.count > 0);
+    logApiUsage(
+      'GET /investments?summary=1',
+      { estimatedReads: assetDocsRead, estimatedWrites: 0 },
+      { assets: pageAssets.length }
+    );
+    ok(res, 200, {
+      valuationDate: todayIsoSP(),
+      count: pageAssets.length,
+      totalCount,
+      hasMore,
+      nextCursor,
+      // Sem operações não há posição para somar: summary financeiro é null
+      // e countsByType cobre o recorte filtrado inteiro (não só a página).
+      summary: null,
+      countsByType,
+      investments: pageAssets.map((asset) => serializeBasicInvestment(asset)),
+      warnings: [],
+    });
+    return;
   }
 
-  const assetIds = new Set(assets.map((asset) => asset.id));
-  const operations = allOperations.filter((op) => assetIds.has(op.investmentId));
-  const evaluation = await safeEvaluateInvestments(assets, operations);
+  const { operations, docsRead: operationDocsRead } = await loadOperationsForAssets(
+    db,
+    auth.uid,
+    pageAssets.map((asset) => asset.id)
+  );
+  const evaluation = await safeEvaluateInvestments(pageAssets, operations);
 
   const opsByAsset = new Map<string, OperationRecord[]>();
   for (const op of operations) {
@@ -3694,29 +4236,39 @@ async function handleListInvestments(
     opsByAsset.set(op.investmentId, list);
   }
 
-  const sortedAssets = [...assets].sort((a, b) => {
-    const typeDiff =
-      INVESTMENT_TYPE_ORDER.indexOf(a.type) - INVESTMENT_TYPE_ORDER.indexOf(b.type);
-    if (typeDiff !== 0) return typeDiff;
-    return a.name.localeCompare(b.name, 'pt-BR');
-  });
-
-  const investments = sortedAssets.map((asset) => {
+  const investments = pageAssets.map((asset) => {
     const ops = opsByAsset.get(asset.id) || [];
     const metrics =
       evaluation.metricsByAsset.get(asset.id) ||
       computeAssetMetrics(asset, ops, null, {});
-    return serializeInvestment(asset, ops, metrics, evaluation.marketByAsset.get(asset.id));
+    return serializeInvestment(
+      asset,
+      ops,
+      metrics,
+      evaluation.marketByAsset.get(asset.id),
+      includeOperations
+    );
   });
 
   const summary = serializePortfolioSummary(
-    summarizePortfolio(assets, evaluation.metricsByAsset),
-    assets
+    summarizePortfolio(pageAssets, evaluation.metricsByAsset),
+    pageAssets
   );
 
+  logApiUsage(
+    'GET /investments',
+    { estimatedReads: assetDocsRead + operationDocsRead, estimatedWrites: 0 },
+    { assets: pageAssets.length, operations: operations.length, paginated: paginated ? 1 : 0 }
+  );
   ok(res, 200, {
     valuationDate: todayIsoSP(),
     count: investments.length,
+    totalCount,
+    hasMore,
+    nextCursor,
+    // Paginando, o resumo financeiro cobre só a página entregue; sem
+    // paginação cobre o recorte filtrado inteiro (comportamento de hoje).
+    summaryScope: paginated ? 'page' : 'all',
     summary,
     investments,
     warnings: evaluation.warnings,
@@ -4134,6 +4686,10 @@ async function handleCreateInvestmentOperation(
   res: VercelResponse
 ): Promise<void> {
   requireScope(auth, 'investments:write');
+  // Resposta enxuta por padrão (operation + warnings, sem investment):
+  // montar o detalhe exigia ler todas as operações do ativo. ?detail=1
+  // mantém a resposta completa de antes.
+  const detail = parseBooleanQueryParam(req.query.detail, 'detail', false);
   const body = readBody(req);
   const reservation = await reserveIdempotency(db, auth, req);
   if (reservation.replay) {
@@ -4141,100 +4697,478 @@ async function handleCreateInvestmentOperation(
     return;
   }
 
+  const usage: ApiUsageEstimate = {
+    estimatedReads: reservation.ref ? 1 : 0,
+    estimatedWrites: reservation.ref ? 2 : 0,
+  };
+
   try {
     const asset = await loadOwnedInvestment(db, auth.uid, id);
-    const existingOps = await loadAssetOperations(db, auth.uid, id);
+    usage.estimatedReads += 1;
     const externalId = readString(body, 'externalId', { max: 100, fallback: '' });
 
+    // Operações do ativo só quando necessárias: validação de venda/ajuste
+    // ou detalhe completo pedido. Compra/provento/opção/evento corporativo
+    // não leem o histórico.
+    let existingOps: OperationRecord[] | null = null;
+    const loadOps = async (): Promise<OperationRecord[]> => {
+      if (!existingOps) {
+        const loaded = await loadOperationsForAssets(db, auth.uid, [id]);
+        existingOps = loaded.operations;
+        usage.estimatedReads += loaded.docsRead;
+      }
+      return existingOps;
+    };
+
+    const respondDuplicate = async (duplicate: OperationRecord): Promise<void> => {
+      const responseBody: Record<string, unknown> = {
+        ok: true,
+        duplicate: true,
+        operation: serializeOperation(duplicate),
+        warnings: [],
+      };
+      if (detail) {
+        const detailResult = await buildInvestmentDetail(asset, await loadOps());
+        responseBody.investment = detailResult.investment;
+        responseBody.warnings = detailResult.warnings;
+      }
+      logApiUsage('POST /investments/:id/operations', usage, { duplicate: 1, detail: detail ? 1 : 0 });
+      await completeIdempotency(reservation, 200, responseBody);
+      res.status(200).json(responseBody);
+    };
+
+    let tombstonedDeterministicIds = new Map<string, Timestamp>();
     if (externalId) {
-      const duplicate = existingOps.find((op) => (op.externalId || '') === externalId);
+      // Dedup pontual (userId+investmentId+externalId), sem varrer o ativo.
+      const lookup = await findOperationByExternalId(db, auth.uid, id, externalId);
+      usage.estimatedReads += lookup.docsRead;
+      tombstonedDeterministicIds = lookup.tombstonedDeterministicIds;
+      const duplicate = lookup.liveByKey.get(operationDedupKey(id, externalId));
       if (duplicate) {
-        const detail = await buildInvestmentDetail(asset, existingOps);
-        const responseBody = {
-          ok: true,
-          duplicate: true,
-          operation: serializeOperation(duplicate),
-          investment: detail.investment,
-          warnings: detail.warnings,
-        };
-        await completeIdempotency(reservation, 200, responseBody);
-        res.status(200).json(responseBody);
+        await respondDuplicate(duplicate);
         return;
       }
     }
 
+    const rawType = typeof body.type === 'string' ? body.type : 'buy';
+    const needsOps = detail || rawType === 'sell' || rawType === 'adjust';
+    const opsForDraft = needsOps ? await loadOps() : [];
+
     const draft = await parseOperationDraft(asset, null, body, {
       defaultType: 'buy',
-      operations: existingOps,
+      operations: opsForDraft,
     });
+    if (draft.brokerId && hasOwnField(body, 'brokerId') && body.brokerId === draft.brokerId) {
+      usage.estimatedReads += 1;
+    }
     await assertBrokerConfigured(db, auth.uid, body, draft.brokerId);
-    await assertSellAllowed(asset, existingOps, null, draft);
+    await assertSellAllowed(asset, opsForDraft, null, draft);
 
     const now = Timestamp.now();
-    const opRef = db.collection('investmentOperations').doc();
-    const opData: DocumentData = {
-      userId: auth.uid,
-      investmentId: id,
-      type: draft.type,
-      date: Timestamp.fromDate(draft.date),
-      quantity: draft.quantity,
-      unitPrice: draft.unitPrice,
-      amount: draft.amount,
-      createdAt: now,
-      updatedAt: FieldValue.serverTimestamp(),
-    };
-    if (draft.quotaDate) opData.quotaDate = draft.quotaDate;
-    if (draft.contractedRate != null) opData.contractedRate = draft.contractedRate;
-    if (externalId) opData.externalId = externalId;
-    if (draft.adjustMode) opData.adjustMode = draft.adjustMode;
-    if (draft.type === 'income') opData.incomeKind = draft.incomeKind ?? 'other';
-    if (draft.type === 'corporate') opData.corporateKind = draft.corporateKind ?? 'bonus';
-    if (draft.type === 'derivative') {
-      opData.derivativeKind = 'option';
-      opData.derivativeCode = draft.derivativeCode;
-      opData.derivativeSide = draft.derivativeSide;
-      opData.optionType = draft.optionType;
-      opData.derivativeExpiry = draft.derivativeExpiry;
-      opData.derivativeUnderlying = draft.derivativeUnderlying;
-    }
-    if (draft.derivativeExerciseCode) {
-      opData.derivativeExerciseCode = draft.derivativeExerciseCode;
-    }
-    if (draft.brokerId) opData.brokerId = draft.brokerId;
-    opData.source = parseSourceField(
-      body,
-      externalId.startsWith('recon2026-') ? 'b3' : 'manual'
-    );
-    if (draft.correctionValue !== null && draft.correctionValue !== undefined) {
-      opData.correctionValue = draft.correctionValue;
-    }
-    if (draft.correctionQuantity !== null && draft.correctionQuantity !== undefined) {
-      opData.correctionQuantity = draft.correctionQuantity;
-    }
-    await opRef.set(opData);
+    const opRef = externalId
+      ? db
+          .collection('investmentOperations')
+          .doc(deterministicOperationId(auth.uid, id, externalId))
+      : db.collection('investmentOperations').doc();
+    const opData = buildOperationCreateData(auth.uid, id, draft, body, externalId, now);
 
-    // Ajuste de posição substitui o valor manual do investimento.
-    if (draft.clearManualValue) {
+    const writeOperation = async (
+      resurrectAt: Timestamp | null
+    ): Promise<void> => {
       const batch = db.batch();
-      batch.update(db.collection('investments').doc(id), {
-        manualValue: null,
-        manualValueAt: null,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
+      // create() não sobrescreve: corrida com o mesmo externalId cai no
+      // already-exists e vira duplicate abaixo. Ressurreição de tombstone
+      // usa update com precondition lastUpdateTime: se outra requisição
+      // ressuscitou antes, falha FAILED_PRECONDITION em vez de sobrescrever.
+      if (resurrectAt) {
+        batch.update(
+          opRef,
+          { ...opData, deletedAt: FieldValue.delete() },
+          { lastUpdateTime: resurrectAt }
+        );
+      } else batch.create(opRef, opData);
+      // Ajuste de posição substitui o valor manual do investimento.
+      if (draft.clearManualValue) {
+        batch.update(db.collection('investments').doc(id), {
+          manualValue: null,
+          manualValueAt: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
       await batch.commit();
+      usage.estimatedWrites += draft.clearManualValue ? 2 : 1;
+    };
+
+    try {
+      await writeOperation(tombstonedDeterministicIds.get(opRef.id) ?? null);
+    } catch (error) {
+      if (!externalId || !(isAlreadyExistsError(error) || isPreconditionError(error))) throw error;
+      // Outra requisição gravou o mesmo externalId entre o dedup e o
+      // create: devolve a operação dela como duplicate, sem duplicar.
+      const snap = await opRef.get();
+      usage.estimatedReads += 1;
+      const data = snap.exists ? snap.data() || {} : {};
+      if (
+        snap.exists &&
+        data.userId === auth.uid &&
+        data.investmentId === id &&
+        data.externalId === externalId &&
+        !isTombstoned(data)
+      ) {
+        await respondDuplicate(hydrateOperation(snap.id, data));
+        return;
+      }
+      if (snap.exists && snap.updateTime && isTombstoned(data) && data.userId === auth.uid) {
+        await writeOperation(snap.updateTime);
+      } else {
+        throw new ApiError(
+          409,
+          'duplicate-operation',
+          'Já existe uma operação com este externalId neste investimento.'
+        );
+      }
     }
 
-    // Resposta local com estimativa; o updatedAt gravado é do servidor.
     const opRecord = hydrateOperation(opRef.id, { ...opData, updatedAt: now });
-    const detail = await buildInvestmentDetail(asset, [...existingOps, opRecord]);
     const responseBody: Record<string, unknown> = {
       ok: true,
       operation: serializeOperation(opRecord),
-      investment: detail.investment,
-      warnings: detail.warnings,
+      warnings: [],
     };
+    if (detail) {
+      const detailResult = await buildInvestmentDetail(asset, [...opsForDraft, opRecord]);
+      responseBody.investment = detailResult.investment;
+      responseBody.warnings = detailResult.warnings;
+    }
+    logApiUsage('POST /investments/:id/operations', usage, { created: 1, detail: detail ? 1 : 0 });
     await completeIdempotency(reservation, 201, responseBody);
     res.status(201).json(responseBody);
+  } catch (error) {
+    await releaseIdempotency(reservation);
+    throw error;
+  }
+}
+
+interface BatchOperationResult {
+  index: number;
+  investmentId: string;
+  externalId: string | null;
+  status: 'created' | 'duplicate';
+  operationId: string;
+}
+
+/**
+ * POST /investments/operations:batch — até 400 operações numa requisição.
+ *
+ * Pensado para importação (ex.: opções da B3) sem estourar a cota nem o
+ * rate limit: ativos distintos via getAll, dedup por externalId em queries
+ * `in` de 30, userSettings lido 1x para brokerId, operações existentes só
+ * dos ativos com venda/ajuste (validação sequencial em memória, na ordem
+ * do lote) e um writeBatch (fatiado só se passar de 450 escritas com os
+ * updates de ajuste). Validação é tudo-ou-nada: item inválido aborta o
+ * lote inteiro sem gravar nada; duplicados (já gravados ou repetidos no
+ * lote) são pulados e contados, não são erro.
+ */
+async function handleCreateInvestmentOperationsBatch(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:write');
+  const body = readBody(req, MAX_BATCH_BODY_BYTES);
+  const items = parseBatchOperations(body);
+  const reservation = await reserveIdempotency(db, auth, req);
+  if (reservation.replay) {
+    sendIdempotentReplay(res, reservation.replay);
+    return;
+  }
+
+  const usage: ApiUsageEstimate = {
+    estimatedReads: reservation.ref ? 1 : 0,
+    estimatedWrites: reservation.ref ? 2 : 0,
+  };
+  // Ids já commitados numa tentativa anterior (retry por corrida de
+  // create): na revalidação eles contam como created, não duplicate.
+  const committedOperationIds = new Set<string>();
+  // Id atribuído a cada item (inclusive sem externalId): no retry por
+  // corrida, item já commitado num chunk anterior é reconhecido pelo id
+  // em vez de ser recriado com id novo.
+  const assignedOperationIds = new Map<number, string>();
+
+  try {
+    const distinctAssetIds = [...new Set(items.map((item) => item.investmentId))];
+    const assetSnaps = await db.getAll(
+      ...distinctAssetIds.map((assetId) => db.collection('investments').doc(assetId))
+    );
+    usage.estimatedReads += distinctAssetIds.length;
+    const assetsById = new Map<string, InvestmentRecord>();
+    for (const snap of assetSnaps) {
+      const data = snap.exists ? snap.data() || {} : {};
+      if (!snap.exists || data.userId !== auth.uid || isTombstoned(data)) {
+        const firstIndex = items.find((item) => item.investmentId === snap.id)?.index ?? 0;
+        throw new ApiError(
+          404,
+          'not-found',
+          `operations[${firstIndex}].investmentId não encontrado.`
+        );
+      }
+      assetsById.set(snap.id, hydrateInvestment(snap.id, data));
+    }
+
+    const wrapItemError = (index: number, error: unknown): unknown => {
+      if (error instanceof ApiError) {
+        return new ApiError(
+          error.status,
+          error.code,
+          `operations[${index}]: ${error.message}`,
+          error.details
+        );
+      }
+      return error;
+    };
+
+    const attemptBatch = async (): Promise<BatchOperationResult[]> => {
+      const pairs = items
+        .filter((item) => item.externalId)
+        .map((item) => ({ investmentId: item.investmentId, externalId: item.externalId }));
+      const lookup =
+        pairs.length > 0
+          ? await findOperationsByExternalIds(db, auth.uid, pairs)
+          : {
+              liveByKey: new Map<string, OperationRecord>(),
+              tombstonedDeterministicIds: new Map<string, Timestamp>(),
+              docsRead: 0,
+            };
+      usage.estimatedReads += lookup.docsRead;
+
+      const results: Array<BatchOperationResult | null> = items.map(() => null);
+      const firstIndexByKey = new Map<string, number>();
+      const pending: BatchOperationInput[] = [];
+      for (const item of items) {
+        const assignedId = assignedOperationIds.get(item.index);
+        if (assignedId && committedOperationIds.has(assignedId)) {
+          results[item.index] = {
+            index: item.index,
+            investmentId: item.investmentId,
+            externalId: item.externalId || null,
+            status: 'created',
+            operationId: assignedId,
+          };
+          continue;
+        }
+        if (item.externalId) {
+          const key = operationDedupKey(item.investmentId, item.externalId);
+          const existing = lookup.liveByKey.get(key);
+          if (existing) {
+            results[item.index] = {
+              index: item.index,
+              investmentId: item.investmentId,
+              externalId: item.externalId,
+              status: committedOperationIds.has(existing.id) ? 'created' : 'duplicate',
+              operationId: existing.id,
+            };
+            continue;
+          }
+          if (firstIndexByKey.has(key)) {
+            results[item.index] = {
+              index: item.index,
+              investmentId: item.investmentId,
+              externalId: item.externalId,
+              status: 'duplicate',
+              operationId: deterministicOperationId(auth.uid, item.investmentId, item.externalId),
+            };
+            continue;
+          }
+          firstIndexByKey.set(key, item.index);
+        }
+        pending.push(item);
+      }
+
+      // Histórico só dos ativos com venda/ajuste pendente; compra, provento,
+      // opção e evento corporativo não leem operações existentes.
+      const needOpsAssetIds = [
+        ...new Set(
+          pending
+            .filter((item) => item.body.type === 'sell' || item.body.type === 'adjust')
+            .map((item) => item.investmentId)
+        ),
+      ];
+      const opsByAsset = new Map<string, OperationRecord[]>();
+      for (const assetId of needOpsAssetIds) opsByAsset.set(assetId, []);
+      if (needOpsAssetIds.length > 0) {
+        const loaded = await loadOperationsForAssets(db, auth.uid, needOpsAssetIds);
+        usage.estimatedReads += loaded.docsRead;
+        for (const op of loaded.operations) {
+          opsByAsset.get(op.investmentId)?.push(op);
+        }
+      }
+
+      const now = Timestamp.now();
+      const prepared: Array<{
+        item: BatchOperationInput;
+        draft: OperationDraft;
+        opId: string;
+        opData: DocumentData;
+      }> = [];
+
+      // Sequencial na ordem do lote: cada operação preparada entra na lista
+      // em memória do ativo, então compra→venda e ajustes enxergam o que
+      // veio antes no mesmo lote.
+      for (const item of pending) {
+        const asset = assetsById.get(item.investmentId) as InvestmentRecord;
+        if (!opsByAsset.has(item.investmentId)) opsByAsset.set(item.investmentId, []);
+        const ops = opsByAsset.get(item.investmentId) as OperationRecord[];
+        let draft: OperationDraft;
+        try {
+          draft = await parseOperationDraft(asset, null, item.body, {
+            defaultType: 'buy',
+            operations: ops,
+          });
+          await assertSellAllowed(asset, ops, null, draft);
+        } catch (error) {
+          throw wrapItemError(item.index, error);
+        }
+        const opId =
+          assignedOperationIds.get(item.index) ??
+          (item.externalId
+            ? deterministicOperationId(auth.uid, item.investmentId, item.externalId)
+            : db.collection('investmentOperations').doc().id);
+        assignedOperationIds.set(item.index, opId);
+        const opData = buildOperationCreateData(
+          auth.uid,
+          item.investmentId,
+          draft,
+          item.body,
+          item.externalId,
+          now
+        );
+        prepared.push({ item, draft, opId, opData });
+        ops.push(hydrateOperation(opId, { ...opData, updatedAt: now }));
+        results[item.index] = {
+          index: item.index,
+          investmentId: item.investmentId,
+          externalId: item.externalId || null,
+          status: 'created',
+          operationId: opId,
+        };
+      }
+
+      // brokerId configurado: userSettings lido uma única vez para o lote.
+      const explicitBrokerIds = new Set<string>();
+      for (const entry of prepared) {
+        if (
+          entry.draft.brokerId &&
+          hasOwnField(entry.item.body, 'brokerId') &&
+          entry.item.body.brokerId === entry.draft.brokerId
+        ) {
+          explicitBrokerIds.add(entry.draft.brokerId);
+        }
+      }
+      if (explicitBrokerIds.size > 0) {
+        const brokers = await loadConfiguredBrokers(db, auth.uid);
+        usage.estimatedReads += 1;
+        assertBrokerIdsConfigured(brokers, explicitBrokerIds);
+      }
+
+      const writeOps: Array<{
+        kind: 'create' | 'resurrect' | 'update';
+        ref: DocumentReference;
+        data: DocumentData;
+        operationId?: string;
+        lastUpdateTime?: Timestamp;
+      }> = prepared.map((entry) => {
+        const resurrectAt = lookup.tombstonedDeterministicIds.get(entry.opId);
+        return {
+          kind: resurrectAt ? ('resurrect' as const) : ('create' as const),
+          ref: db.collection('investmentOperations').doc(entry.opId),
+          data: entry.opData,
+          operationId: entry.opId,
+          lastUpdateTime: resurrectAt,
+        };
+      });
+      const clearManualAssetIds = [
+        ...new Set(
+          prepared
+            .filter((entry) => entry.draft.clearManualValue)
+            .map((entry) => entry.item.investmentId)
+        ),
+      ];
+      for (const assetId of clearManualAssetIds) {
+        writeOps.push({
+          kind: 'update',
+          ref: db.collection('investments').doc(assetId),
+          data: {
+            manualValue: null,
+            manualValueAt: null,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+        });
+      }
+
+      // writeBatch único no caso normal (≤400 operações); fatia em 450 só
+      // quando updates de ajuste empurram o total para perto do limite de
+      // 500 escritas por batch do Firestore.
+      for (const chunk of chunkArray(writeOps, 450)) {
+        const batch = db.batch();
+        for (const writeOp of chunk) {
+          if (writeOp.kind === 'create') batch.create(writeOp.ref, writeOp.data);
+          else if (writeOp.kind === 'resurrect') {
+            // Precondition: corrida de ressurreição falha e revalida como
+            // duplicate, sem sobrescrever a operação vencedora.
+            batch.update(
+              writeOp.ref,
+              { ...writeOp.data, deletedAt: FieldValue.delete() },
+              { lastUpdateTime: writeOp.lastUpdateTime }
+            );
+          } else batch.update(writeOp.ref, writeOp.data);
+        }
+        await batch.commit();
+        usage.estimatedWrites += chunk.length;
+        for (const writeOp of chunk) {
+          if (writeOp.operationId) committedOperationIds.add(writeOp.operationId);
+        }
+      }
+
+      return results as BatchOperationResult[];
+    };
+
+    let results: BatchOperationResult[];
+    try {
+      results = await attemptBatch();
+    } catch (error) {
+      // Corrida: outra requisição gravou um externalId do lote entre o
+      // dedup e o create. Revalida uma vez — o conflitante vira duplicate
+      // e o resto grava, em vez de o lote inteiro falhar para o cliente.
+      if (!(isAlreadyExistsError(error) || isPreconditionError(error))) throw error;
+      results = await attemptBatch();
+    }
+
+    const createdIds = results
+      .filter((result) => result.status === 'created')
+      .map((result) => result.operationId);
+    const duplicateIds = results
+      .filter((result) => result.status === 'duplicate')
+      .map((result) => result.operationId);
+    const responseBody: Record<string, unknown> = {
+      ok: true,
+      total: results.length,
+      created: createdIds.length,
+      duplicates: duplicateIds.length,
+      createdIds,
+      duplicateIds,
+      results,
+      usage: { ...usage },
+      warnings: [],
+    };
+    const status = createdIds.length > 0 ? 201 : 200;
+    logApiUsage('POST /investments/operations:batch', usage, {
+      total: results.length,
+      created: createdIds.length,
+      duplicates: duplicateIds.length,
+    });
+    await completeIdempotency(reservation, status, responseBody);
+    res.status(status).json(responseBody);
   } catch (error) {
     await releaseIdempotency(reservation);
     throw error;
@@ -4628,6 +5562,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     }
 
     if (resource === 'investments') {
+      if (method === 'POST' && id === 'operations:batch' && path.length === 2) {
+        await handleCreateInvestmentOperationsBatch(db, auth, req, res);
+        return;
+      }
       if (method === 'GET' && !id) {
         await handleListInvestments(db, auth, req, res);
         return;

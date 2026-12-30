@@ -1,7 +1,7 @@
 ---
 name: vidi-financas
 description: Use o Vidi (Finanças APP) pela API v1 — lançar despesas/receitas, consultar saldos e vencimentos, registrar pagamento de fatura, marcar débitos como pagos/abertos e gerenciar contas, categorias e investimentos, sempre confirmando com o usuário antes de gravar.
-version: 2026-12-29
+version: 2026-12-30
 ---
 
 # Vidi — Finanças APP (skill para assistentes)
@@ -20,7 +20,7 @@ colar a chave no chat; ela deve ficar guardada no cofre/conector do assistente.
 
 - Base: `https://financas-app-google.vercel.app/api/v1`
 - Autenticação: `Authorization: Bearer <chave>` (também aceita `X-API-Key: <chave>`)
-- Corpo e resposta em JSON. Limite de corpo: 32 KB. Limite: 60 requisições/minuto por chave (HTTP 429 com `Retry-After`).
+- Corpo e resposta em JSON. Limite de corpo: 32 KB (exceção: `POST /investments/operations:batch`, 256 KB). Limite: 60 requisições/minuto por chave (HTTP 429 com `Retry-After`) — o lote conta como 1 requisição.
 - Datas em `YYYY-MM-DD`, fuso `America/Sao_Paulo`. Valores em reais (número, ex.: `47.9`).
 - Primeiro passo em qualquer conversa: `GET /me` para confirmar a chave e os escopos dela. Se faltar escopo para o que o usuário pediu, diga qual falta e peça para ele criar uma chave nova no app com esse escopo — não tente contornar.
 
@@ -192,7 +192,26 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - `GET /investments` — carteira completa: resumo (investido, valor atual,
   lucro/prejuízo, alocação por tipo), cada posição (nome, tipo, ticker,
   quantidade, preço médio, preço atual, valor investido/atual, fonte e hora da
-  cotação) e suas operações. Filtros: `?type=stock|fii|etf|fund|fixed_income&ticker=XXXX11`.
+  cotação) e suas operações. Filtros: `?type=stock|fii|etf|fund|fixed_income&ticker=XXXX11`
+  (com filtro, só as operações dos ativos filtrados são lidas). É a leitura
+  mais cara da API (ativos + todas as operações): prefira os recortes abaixo
+  sempre que bastarem.
+  - `?summary=1` — só os ativos, **sem operações nem posição**: campos
+    básicos (`id`, `name`, `nickname`, `type`, `ticker`, `fundCnpj`,
+    `tesouro`, `manualValue`, `externalId`, datas), `count`/`totalCount`,
+    `summary: null` (sem operações não há valor para somar) e
+    `countsByType` (quantos ativos de cada tipo no recorte filtrado). É o
+    jeito barato de achar o `id` de um ativo antes de lançar operação.
+  - `?limit=50&cursor=...` — pagina os ativos na ordem de sempre (tipo,
+    nome), lendo operações só da página. Resposta traz `totalCount`,
+    `hasMore` e `nextCursor` (passe o `nextCursor` como `cursor` da próxima
+    página; `limit` de 1 a 200, cursor sem limit usa 50). Paginando, o
+    `summary` financeiro cobre **só a página** (`summaryScope: "page"`; sem
+    paginação, `"all"` = recorte filtrado inteiro).
+  - `?includeOperations=0` — omite o array `operations` de cada posição
+    (a posição continua calculada; economiza payload, não leitura).
+  - Os recortes combinam: `?summary=1&type=fii&limit=20`,
+    `?ticker=KNRI11&includeOperations=0` etc.
 - `POST /investments` `{ "name": "KNRI11", "type": "fii", "ticker": "KNRI11", "notes": "..." }`
   — `name` é o nome automático do ativo (ticker, nome oficial do fundo ou
   produto de renda fixa); apelido opcional vai em `"nickname": "..."`
@@ -262,6 +281,53 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   liquidação da ação (tabela clássica sobre o volume total exercido
   nela), fatiada entre as séries liquidadas; sem corretora a taxa
   estimada é zero, com aviso no DARF.
+- **Resposta enxuta ao criar operação:** `POST /investments/:id/operations`
+  devolve por padrão só `{ operation, warnings: [] }` (mais `duplicate: true`
+  quando o `externalId` já existia) — **sem** o objeto `investment` completo.
+  Para a resposta completa de antes (posição recalculada + avisos de
+  cotação), peça `POST /investments/:id/operations?detail=1`. Com
+  `externalId`, o id da operação é determinístico
+  (`ext-<hash de usuário+ativo+externalId>`): repetir a criação devolve a
+  existente como `duplicate: true` em vez de duplicar, inclusive operação
+  antiga gravada com id aleatório e o mesmo `externalId`.
+- **Lote de operações (importação):** `POST /investments/operations:batch`
+  cria até **400 operações numa requisição** (corpo até 256 KB), de ativos
+  diferentes, com os mesmos campos do POST individual mais `investmentId`
+  em cada item:
+
+  ```json
+  { "operations": [
+    { "investmentId": "<id do ativo>", "type": "derivative", "date": "2025-10-17",
+      "quantity": 300, "unitPrice": 0.31, "derivativeCode": "BBASK219",
+      "derivativeSide": "sell", "externalId": "b3-..." },
+    { "investmentId": "<outro ativo>", "type": "buy", "date": "2025-10-17",
+      "quantity": 40, "unitPrice": 142.45, "externalId": "b3-..." }
+  ] }
+  ```
+
+  - Envie `externalId` estável em cada item + header `Idempotency-Key` do
+    lote (chave nova para cada lote distinto): item já gravado (ou repetido
+    dentro do lote) é pulado e contado em `duplicates`, não é erro —
+    repetir o lote inteiro é seguro. Sem `externalId`, repetir o lote
+    duplica as operações (a `Idempotency-Key` só protege a repetição
+    idêntica da requisição). `brokerId` por item segue a regra de sempre:
+    só id configurado em Ajustes, nunca chute.
+  - Validação é tudo-ou-nada: um item inválido (ativo inexistente, venda
+    maior que a posição, `brokerId` fora da configuração) aborta o lote
+    **sem gravar nada**, com erro apontando `operations[<índice>]`. Corrija
+    e reenvie o lote inteiro.
+  - A ordem importa: venda/ajuste validam contra o histórico mais o que
+    veio antes no mesmo lote (compra antes da venda no lote conta).
+  - Resposta: `total`, `created`, `duplicates`, `createdIds`,
+    `duplicateIds`, `results[]` por item (`index`, `investmentId`,
+    `externalId`, `status: "created"|"duplicate"`, `operationId`) e
+    `usage` com leituras/escritas estimadas no Firestore (sem o custo fixo
+    de autenticação da chave). Status `201` se
+    criou algo, `200` se era tudo duplicado.
+  - Mais de 400 itens → `413 batch-too-large`: fatie em lotes de até 400
+    (não é rate limit; o lote inteiro conta 1 requisição no limite/minuto).
+  - Use o lote para importação em massa em vez de centenas de POSTs
+    individuais — é o que evita estourar a cota de leitura do Firestore.
 - **Ajuste de posição** (`type: "adjust"`, com `adjustMode`):
   - `reconcile` ("Corrigir quantidade"): corrige só a quantidade para bater com
     o extrato, mantém o preço médio. Para divergência pequena com histórico certo.
@@ -339,6 +405,8 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - `409` — nome duplicado, conta/categoria em uso, ou `idempotency-in-progress`
   (a primeira requisição ainda está rodando: espere, não reenvie outra).
 - `429 rate-limited` — espere o `Retry-After`.
+- `413 payload-too-large` / `batch-too-large` — corpo acima do limite
+  (32 KB; 256 KB no lote) ou lote com mais de 400 operações: fatie o lote.
 
 ## Exemplos de pedidos que você deve saber atender
 

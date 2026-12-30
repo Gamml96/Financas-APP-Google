@@ -138,12 +138,14 @@ import {
   b3AssetDocId,
   b3ProposalDocId,
   chunkB3Writes,
+  estimateB3ImportQuota,
   b3ProposalAssetKey,
   b3ProposalUnitPrice,
   resolveB3WriteQuantities,
   type B3InitialPosition,
   type B3Proposal,
 } from '../services/b3Import';
+import { importChunkPauseMs } from '../services/quota';
 import IrDarfCard from './IrDarfCard';
 import {
   lastUsedBrokerId,
@@ -1920,29 +1922,57 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
         });
       }
     }
+    // Estimativa de cota antes de gravar: cada documento custa 1
+    // escrita e volta pelo listener de watermark (+1 leitura/doc).
+    // Telemetria de contagens no console; o feedback de sucesso
+    // repete a estimativa para quem aprovou.
+    const quotaEstimate = estimateB3ImportQuota(writes.length);
+    const chunks = chunkB3Writes(writes);
+    console.info('[b3-import] estimativa de cota Firestore', {
+      ...quotaEstimate,
+      chunks: chunks.length,
+      chunkSize: chunks[0]?.length ?? 0,
+    });
     let written = 0;
     try {
-      for (const chunk of chunkB3Writes(writes)) {
+      for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+        const chunk = chunks[chunkIndex];
         const batch = writeBatch(db);
         for (const write of chunk) batch.set(write.ref, write.data);
         await batch.commit();
         written += chunk.length;
         onProgress?.(written, writes.length);
+        // Backpressure: pausa curta entre lotes para espalhar o pico
+        // de escrita/eco do listener contra a cota (não depois do
+        // último lote). Ids determinísticos seguem valendo no retry.
+        const pauseMs = importChunkPauseMs(chunkIndex, chunks.length);
+        if (pauseMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, pauseMs));
+        }
       }
     } catch (error) {
-      console.error('[b3-import] erro ao gravar lote:', error);
+      console.error('[b3-import] erro ao gravar lote:', error, {
+        written,
+        totalWrites: writes.length,
+        ...quotaEstimate,
+      });
       throw new Error(
         written > 0
           ? `Gravados ${written} de ${writes.length} itens antes do erro. Tente aprovar de novo: o que já gravou não duplica.`
           : 'Não foi possível gravar as propostas aprovadas. Tente novamente.'
       );
     }
+    console.info('[b3-import] gravação concluída', {
+      written,
+      chunks: chunks.length,
+      ...quotaEstimate,
+    });
     await rememberBroker(brokerId);
     setFeedback({
       type: 'success',
       message: `Importação B3: ${proposals.length} ${
         proposals.length === 1 ? 'item gravado' : 'itens gravados'
-      }.`,
+      } (estimativa de cota: ${quotaEstimate.writes} escritas + ${quotaEstimate.estimatedReads} leituras do eco do listener).`,
     });
   };
 

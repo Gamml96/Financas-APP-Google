@@ -17,7 +17,7 @@ import { BottomNav, ErrorBoundary, LazyFallback, Logo } from './components/layou
 import { SummaryCard } from './components/ui';
 import { OperationType, Timestamp, User, addDoc, auth, collection, db, deleteDoc, doc, getDoc, getDocs, handleFirestoreError, onAuthStateChanged, onSnapshot, orderBy, query, setDoc, signInWithGoogle, updateDoc, where, writeBatch } from './firebase';
 import { signOut } from 'firebase/auth';
-import { clearIndexedDbPersistence, terminate, waitForPendingWrites } from 'firebase/firestore';
+import { clearIndexedDbPersistence, limit, terminate, waitForPendingWrites } from 'firebase/firestore';
 import { clearInvestmentCache, defaultInvestmentCacheStorage, resumeInvestmentCachePersist } from './services/investmentCache';
 import { runLogoutFlow } from './services/logoutFlow';
 import { useBodyScrollLock } from './hooks/useBodyScrollLock';
@@ -31,6 +31,7 @@ import { type FaturaTransaction } from './services/faturaService';
 import { invoiceKey, summarizeInvoices, toDateKey } from './services/invoicePayments';
 import { appliesToPaidStatus, defaultPaidForNewTx, effectiveBalanceDate, isOpen } from './services/paidStatus';
 import { buildCashFlowSeries } from './services/cashFlow';
+import { TRANSACTIONS_LISTENER_LIMIT, isTransactionsListenerAtLimit } from './services/quota';
 import { type PushStatus, disablePush, enablePush, syncPush } from './services/pushNotifications';
 import { type Account, type AccountInput, type Budget, type Category, type CategoryInput, type Transaction, type TransactionFormData, type TransactionPayload, type UserProfile, type UserProfileUpdate } from './types';
 import { cn } from './utils/cn';
@@ -129,6 +130,9 @@ function AppContent() {
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  // Aviso de teto do listener de transações: uma vez por sessão,
+  // não a cada snapshot (ver o listener e services/quota.ts).
+  const transactionsLimitWarnedRef = useRef(false);
   const [learnedCategories, setLearnedCategories] = useState<Record<string, string>>({});
 
   // Salva um mapeamento aprendido (descrição normalizada -> categoria) no Firestore
@@ -578,16 +582,40 @@ function AppContent() {
   }, []);
 
   // Transactions Listener
+  //
+  // Sem janela de data, de propósito: o saldo (totalCurrentBalance)
+  // soma TODAS as transações desde o initialBalance de cada conta —
+  // janela quebraria o saldo em silêncio. O limit alto é só teto de
+  // segurança contra a abertura fria ler a coleção inteira sem bound
+  // (listener >30min desconectado é cobrado como query nova sobre
+  // todo o resultado). Abaixo do teto nada muda e o saldo segue
+  // exato; o limit não economiza cota nessa faixa. Se o teto for
+  // atingido, vêm as mais recentes (orderBy date desc) e saldo/
+  // histórico podem ficar parciais — por isso o aviso no console em
+  // vez de truncar calado. Tradeoff completo em services/quota.ts.
   useEffect(() => {
     if (!user || !isAuthReady) return;
 
     const q = query(
       collection(db, 'transactions'),
       where('userId', '==', user.uid),
-      orderBy('date', 'desc')
+      orderBy('date', 'desc'),
+      limit(TRANSACTIONS_LISTENER_LIMIT)
     );
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
+      if (
+        isTransactionsListenerAtLimit(snapshot.size) &&
+        !transactionsLimitWarnedRef.current
+      ) {
+        transactionsLimitWarnedRef.current = true;
+        console.warn(
+          `[quota] listener de transações atingiu o teto de ${TRANSACTIONS_LISTENER_LIMIT} documentos: ` +
+            'só as transações mais recentes estão carregadas e o saldo pode estar parcial ' +
+            '(transações antigas fora da soma desde o saldo inicial). ' +
+            'Ver TRANSACTIONS_LISTENER_LIMIT em src/services/quota.ts.'
+        );
+      }
       const txs = snapshot.docs.map(doc => ({
         id: doc.id,
         ...doc.data()
