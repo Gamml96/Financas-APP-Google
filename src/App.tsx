@@ -36,7 +36,7 @@ import { type Account, type AccountInput, type Budget, type Category, type Categ
 import { cn } from './utils/cn';
 import { addDays, addMonths, addWeeks, addYears, eachDayOfInterval, endOfDay, endOfMonth, format, isAfter, isBefore, isSameDay, isToday, isWithinInterval, parseISO, startOfDay, startOfMonth, subDays, subMonths } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
-import { AlertCircle, AlertTriangle, BarChart3, ArrowDownRight, ArrowUpRight, Bell, BellOff, Calendar, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CreditCard, Eye, EyeOff, FileText, Filter, Layers, LayoutDashboard, List, LogOut, Moon, PieChart as PieChartIcon, Plus, RefreshCcw, Search, Settings, Shield, Sun, Tag, TrendingUp, Wallet, Wifi, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, BarChart3, ArrowDownRight, ArrowUpRight, Bell, BellOff, Calendar, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CreditCard, Eye, EyeOff, FileText, Filter, Layers, LayoutDashboard, List, LogOut, Moon, PieChart as PieChartIcon, Plus, Receipt, RefreshCcw, Search, Settings, Shield, Sun, Tag, TrendingUp, Wallet, Wifi, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import React from 'react';
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
@@ -178,7 +178,7 @@ function AppContent() {
   );
   useSheetDrag();
 
-  const [activeView, setActiveView] = useState<'dashboard' | 'invoices' | 'debit_audit' | 'investments' | 'analysis'>('dashboard');
+  const [activeView, setActiveView] = useState<'dashboard' | 'invoices' | 'debit_audit' | 'investments' | 'analysis' | 'darf'>('dashboard');
   const [listMode, setListMode] = useState<'detailed' | 'compact'>('compact');
   const [filterMonth, setFilterMonth] = useState(new Date());
   const [dateRange, setDateRange] = useState<{ start: string; end: string } | null>(null);
@@ -1958,6 +1958,16 @@ function AppContent() {
                 <span className="text-sm font-medium">Investimentos</span>
               </button>
               <button 
+                onClick={() => setActiveView('darf')}
+                className={cn(
+                  "hidden md:flex items-center gap-2 px-3 py-2 rounded-lg transition-colors",
+                  activeView === 'darf' ? "text-indigo-600 bg-indigo-50 dark:bg-indigo-900/20" : "text-slate-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-50 dark:hover:bg-slate-800"
+                )}
+              >
+                <Receipt className="w-4 h-4" />
+                <span className="text-sm font-medium">IR/DARF</span>
+              </button>
+              <button 
                 onClick={() => setActiveView('invoices')}
                 className={cn(
                   "hidden md:flex items-center gap-2 px-3 py-2 rounded-lg transition-colors",
@@ -2649,13 +2659,14 @@ function AppContent() {
           formatCurrencyCompact={formatCurrencyCompact}
         />
       </Suspense>
-    ) : activeView === 'investments' ? (
+    ) : activeView === 'investments' || activeView === 'darf' ? (
       <Suspense fallback={<LazyFallback />}>
         <InvestmentsView
-          key={user.uid}
+          key={`${user.uid}-${activeView}`}
           userId={user.uid}
           formatCurrency={formatCurrency}
           isPrivateMode={isPrivateMode}
+          section={activeView === 'darf' ? 'darf' : 'investments'}
         />
       </Suspense>
     ) : (
@@ -2728,6 +2739,7 @@ function AppContent() {
         onBudgets={() => setShowBudgetModal(true)}
         onInvestments={() => setActiveView('investments')}
         onAnalysis={() => setActiveView('analysis')}
+        onDarf={() => setActiveView('darf')}
       />
 
       {/* Modals */}

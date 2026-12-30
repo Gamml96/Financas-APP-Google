@@ -174,6 +174,12 @@ interface InvestmentsViewProps {
   userId: string;
   formatCurrency: (value: number) => string;
   isPrivateMode?: boolean;
+  /**
+   * 'investments' (padrão): carteira. 'darf': só a seção IR/DARF,
+   * acessada pelo menu Mais — mesma carga/cache de ativos e operações,
+   * sem poluir a página de Investimentos.
+   */
+  section?: 'investments' | 'darf';
 }
 
 interface Feedback {
@@ -354,7 +360,7 @@ function pnlToneClass(value: number): string {
   return 'text-slate-500 dark:text-slate-400';
 }
 
-export default function InvestmentsView({ userId, formatCurrency }: InvestmentsViewProps) {
+export default function InvestmentsView({ userId, formatCurrency, section = 'investments' }: InvestmentsViewProps) {
   // Hidratação instantânea do cache local deste usuário: a carteira
   // aparece de imediato (e continua visível se o listener falhar, ex.:
   // cota de leituras estourada) enquanto o Firestore sincroniza por trás.
@@ -2090,6 +2096,56 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
   const detailQuote = detailAsset ? getAssetQuote(detailAsset) : undefined;
   const detailFundQuote = detailAsset ? getAssetFundQuote(detailAsset) : undefined;
 
+  // Seção IR/DARF (menu Mais): reusa a carga/cache acima e mostra só a
+  // apuração, sem cotações, gráficos ou lista de posições.
+  if (section === 'darf') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">IR / DARF</h1>
+          <p className="text-slate-500 dark:text-slate-400 mt-0.5">
+            Apuração mensal do imposto sobre os investimentos (código 6015).
+          </p>
+          {!isOnline ? (
+            <p className="flex items-center gap-1.5 text-xs text-amber-600 dark:text-amber-400 mt-1">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              Sem conexão — exibindo a cópia salva neste aparelho, que pode estar desatualizada.
+            </p>
+          ) : isSyncing ? (
+            <p className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mt-1">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Sincronizando com o servidor…
+            </p>
+          ) : bothCollectionsSynced ? (
+            <p className="flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400 mt-1">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              Sincronizado
+            </p>
+          ) : null}
+        </div>
+        {loadError && (
+          <div className="flex items-start gap-2 p-4 rounded-2xl bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800/50 text-rose-700 dark:text-rose-300 text-sm">
+            <AlertCircle className="w-5 h-5 mt-0.5 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+        )}
+        {indexNotice && (
+          <div className="flex items-start gap-2 p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 text-amber-700 dark:text-amber-300 text-sm">
+            <AlertTriangle className="w-5 h-5 mt-0.5 shrink-0" />
+            <span>{indexNotice}</span>
+          </div>
+        )}
+        {cacheNotice && (
+          <div className="flex items-start gap-2 p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 text-amber-700 dark:text-amber-300 text-sm">
+            <AlertTriangle className="w-5 h-5 mt-0.5 shrink-0" />
+            <span>{cacheNotice}</span>
+          </div>
+        )}
+        <IrDarfCard userId={userId} assets={assets} operations={operations} brokers={brokers} brokersError={brokersLoadError} formatCurrency={formatCurrency} isDataSynced={bothCollectionsSynced} />
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -2298,9 +2354,6 @@ export default function InvestmentsView({ userId, formatCurrency }: InvestmentsV
             onClassFilterChange={setPerfClassFilter}
             formatCurrency={formatCurrency}
           />
-
-          {/* IR / DARF mensal */}
-          <IrDarfCard userId={userId} assets={assets} operations={operations} brokers={brokers} brokersError={brokersLoadError} formatCurrency={formatCurrency} isDataSynced={bothCollectionsSynced} />
 
           {/* Distribuição por classe */}
           {summary.byType.length > 0 && (

@@ -966,8 +966,19 @@ describe('fiação no app (fonte)', () => {
     expect(view).not.toContain('setIndexNotice');
   });
 
-  it('key={user.uid} remonta a tela por usuário', () => {
-    expect(app).toContain('key={user.uid}');
+  it('key por usuário+seção remonta a tela por usuário', () => {
+    expect(app).toContain('key={`${user.uid}-${activeView}`}');
+  });
+
+  it('IR/DARF fica na seção do menu Mais, fora da página de Investimentos', () => {
+    const layout = readFileSync('src/components/layout.tsx', 'utf8');
+    const view = readFileSync('src/components/InvestmentsView.tsx', 'utf8');
+    expect(layout).toContain("{ label: 'IR/DARF', icon: Receipt, onClick: onDarf }");
+    expect(app).toContain("onDarf={() => setActiveView('darf')}");
+    expect(app).toContain("section={activeView === 'darf' ? 'darf' : 'investments'}");
+    // O card só renderiza na seção darf (um único uso no arquivo).
+    expect(view.match(/<IrDarfCard/g)).toHaveLength(1);
+    expect(view).toContain("if (section === 'darf')");
   });
 
   it('toda escrita de investimentos do app carimba updatedAt com serverTimestamp', () => {

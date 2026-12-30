@@ -1,6 +1,6 @@
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
 import { cn } from '../utils/cn';
-import { AlertTriangle, BarChart3, CreditCard, LayoutDashboard, Loader2, MoreHorizontal, PieChart as PieChartIcon, Plus, Settings, Tag, TrendingUp, Wallet } from 'lucide-react';
+import { AlertTriangle, BarChart3, CreditCard, LayoutDashboard, Loader2, MoreHorizontal, PieChart as PieChartIcon, Plus, Receipt, Settings, Tag, TrendingUp, Wallet } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import React from 'react';
 import { Component, useState } from 'react';
@@ -80,9 +80,9 @@ export function Logo({ className, iconClassName }: { className?: string, iconCla
   );
 }
 
-export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories, onSettings, onInvoices, onBudgets, onInvestments, onAnalysis }: {
+export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCategories, onSettings, onInvoices, onBudgets, onInvestments, onAnalysis, onDarf }: {
   activeView: string,
-  setActiveView: (v: 'dashboard' | 'invoices' | 'debit_audit' | 'investments' | 'analysis') => void,
+  setActiveView: (v: 'dashboard' | 'invoices' | 'debit_audit' | 'investments' | 'analysis' | 'darf') => void,
   onAdd: () => void,
   onAccounts: () => void,
   onCategories: () => void,
@@ -90,13 +90,15 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
   onInvoices: () => void,
   onBudgets: () => void,
   onInvestments: () => void,
-  onAnalysis: () => void
+  onAnalysis: () => void,
+  onDarf: () => void
 }) {
   const [showMore, setShowMore] = useState(false);
   useBodyScrollLock(showMore);
 
   const moreItems = [
     { label: 'Análises', icon: BarChart3, onClick: onAnalysis },
+    { label: 'IR/DARF', icon: Receipt, onClick: onDarf },
     { label: 'Contas', icon: Wallet, onClick: onAccounts },
     { label: 'Categorias', icon: Tag, onClick: onCategories },
     { label: 'Orçamentos', icon: PieChartIcon, onClick: onBudgets },
@@ -105,7 +107,7 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
 
   return (
     <>
-      {/* "Mais" sheet: acesso a Análises, Contas, Categorias, Orçamentos e Ajustes no celular */}
+      {/* "Mais" sheet: acesso a Análises, IR/DARF, Contas, Categorias, Orçamentos e Ajustes no celular */}
       <AnimatePresence>
         {showMore && (
           <div className="md:hidden fixed inset-0 z-50">
@@ -124,7 +126,7 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
               className="absolute bottom-0 left-0 right-0 bg-white dark:bg-slate-900 rounded-t-3xl p-4 pb-[calc(1.25rem+var(--sab,0px))] shadow-2xl"
             >
               <div className="w-10 h-1 bg-slate-200 dark:bg-slate-700 rounded-full mx-auto mb-4" />
-              <div className="grid grid-cols-5 gap-2">
+              <div className="grid grid-cols-3 gap-2">
                 {moreItems.map((item) => (
                   <button
                     key={item.label}
@@ -193,7 +195,7 @@ export function BottomNav({ activeView, setActiveView, onAdd, onAccounts, onCate
           onClick={() => setShowMore(true)}
           className={cn(
             "flex flex-col items-center gap-1 flex-1 transition-colors",
-            (showMore || activeView === 'analysis') ? "text-indigo-600" : "text-slate-400 dark:text-slate-500"
+            (showMore || activeView === 'analysis' || activeView === 'darf') ? "text-indigo-600" : "text-slate-400 dark:text-slate-500"
           )}
         >
           <MoreHorizontal className="w-5 h-5" />
