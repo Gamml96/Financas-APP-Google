@@ -151,3 +151,79 @@ export function filterDuplicates(
 
   return { newTransactions, skipped };
 }
+
+/** Teto de valores por consulta `in` do Firestore. */
+export const FATURA_DEDUP_IN_LIMIT = 30;
+
+export interface FaturaDedupQueryPlan {
+  /** groupIds das parceladas, fatiados para consultas `in` de até 30. */
+  groupIdChunks: string[][];
+  /**
+   * Janela de datas das compras extraídas (inclusive), para a consulta
+   * por data das avulsas. Null quando nenhuma data é válida.
+   */
+  dateWindow: { start: string; end: string } | null;
+}
+
+/**
+ * Plano de consultas da deduplicação da fatura, sem ler a coleção
+ * inteira: parceladas são buscadas pelo groupId determinístico
+ * (`fatura-<descrição>-<total>`, gravado na importação) e avulsas pela
+ * janela de datas das compras desta fatura. O estado já carregado no
+ * app entra como complemento (legado/manual sem groupId) sem custo de
+ * leitura. Antes era um `getDocs` de TODAS as transações do usuário a
+ * cada importação — com milhares de lançamentos, milhares de leituras
+ * para deduplicar uma fatura de dezenas de linhas.
+ */
+export function buildFaturaDedupQueryPlan(
+  transactions: DedupTransaction[]
+): FaturaDedupQueryPlan {
+  const groupIds = new Set<string>();
+  let start = '';
+  let end = '';
+  for (const tx of transactions) {
+    const { current, total } = installmentInfo(tx);
+    if (current > 0 && total > 1) groupIds.add(hashGroupId(tx));
+    const dateKey = toDateKey(tx.date);
+    if (dateKey) {
+      if (!start || dateKey < start) start = dateKey;
+      if (!end || dateKey > end) end = dateKey;
+    }
+  }
+  const groupIdChunks: string[][] = [];
+  const ids = [...groupIds];
+  for (let i = 0; i < ids.length; i += FATURA_DEDUP_IN_LIMIT) {
+    groupIdChunks.push(ids.slice(i, i + FATURA_DEDUP_IN_LIMIT));
+  }
+  // Janela absurda (datas espalhadas por anos num PDF estranho) não
+  // vira consulta gigante: sem janela, a dedup das avulsas fica com o
+  // estado local e a das parceladas com o groupId.
+  const spanDays =
+    start && end
+      ? (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000
+      : Number.POSITIVE_INFINITY;
+  return {
+    groupIdChunks,
+    dateWindow: start && end && spanDays <= 366 ? { start, end } : null,
+  };
+}
+
+/**
+ * Acumula um lançamento existente nos conjuntos de deduplicação
+ * (mesma regra para o que veio da consulta alvo e do estado local).
+ */
+export function addExistingForDedup(
+  existingGroups: Map<string, number[]>,
+  existingByDate: Map<string, boolean>,
+  tx: DedupTransaction
+): void {
+  const total = Number(tx.totalInstallments ?? tx.installmentTotal ?? 0);
+  if (total > 1) {
+    const key = hashGroupId(tx);
+    const amt = Number(tx.amount || 0);
+    const list = existingGroups.get(key) || [];
+    if (!list.some((a) => Math.abs(a - amt) < 0.005)) list.push(amt);
+    existingGroups.set(key, list);
+  }
+  existingByDate.set(transactionKey(tx), true);
+}

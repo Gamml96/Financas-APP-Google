@@ -38,13 +38,84 @@ service cloud.firestore {
       return isAuthenticated() && request.resource.data.userId == request.auth.uid;
     }
 
-    function isValidUser(data) {
-      return data.email is string && data.email.size() > 0 &&
-        (!('displayName' in data) || data.displayName == null || data.displayName is string) &&
-        (!('photoURL' in data) || data.photoURL == null || data.photoURL is string) &&
+    // Perfil (users/{uid}): criação só com campos conhecidos e válidos;
+    // update só mexe nos campos do cliente e valida os que mudaram
+    // (legado com campo estranho não trava o dono). Campos do servidor
+    // (lastPushDate/lastPushAt/lastReminderCheckDate/snoozeUntil) não
+    // são graváveis pelo cliente — quem grava é o Admin SDK do cron.
+    // Sem isso, qualquer conta Google autenticada (mesmo fora da
+    // whitelist) criava perfil com reminderDaysBefore absurdo e
+    // pushSubscriptions gigante, e o cron horário lia esse perfil e
+    // consultava uma janela enorme de lançamentos: cota queimada por
+    // quem nem tem acesso ao app. Por isso create/update também
+    // exigem isAuthorized(), como a leitura já exigia.
+    function isValidUserProfileFields(data) {
+      return (!('displayName' in data) || data.displayName == null ||
+          (data.displayName is string && data.displayName.size() <= 120)) &&
+        (!('photoURL' in data) || data.photoURL == null ||
+          (data.photoURL is string && data.photoURL.size() <= 2048)) &&
+        (!('currency' in data) || data.currency == null || data.currency == 'BRL') &&
+        (!('reminderDaysBefore' in data) || data.reminderDaysBefore == null ||
+          (data.reminderDaysBefore is int &&
+           data.reminderDaysBefore >= 0 && data.reminderDaysBefore <= 30)) &&
+        (!('reminderTime' in data) || data.reminderTime == null ||
+          (data.reminderTime is string &&
+           data.reminderTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$'))) &&
+        (!('pushEnabled' in data) || data.pushEnabled == null ||
+          data.pushEnabled is bool) &&
+        (!('pushSubscriptions' in data) || data.pushSubscriptions == null ||
+          (data.pushSubscriptions is map &&
+           data.pushSubscriptions.size() <= 20)) &&
+        (!('updatedAt' in data) || data.updatedAt == null ||
+          data.updatedAt is timestamp);
+    }
+    function isValidUserCreate(data) {
+      return data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL',
+          'createdAt', 'currency', 'reminderDaysBefore', 'reminderTime',
+          'role', 'lastLogin', 'updatedAt']) &&
+        data.email is string && data.email.size() > 0 &&
+        data.email.size() <= 254 &&
+        'email' in request.auth.token && request.auth.token.email != null &&
+        data.email.lower() == request.auth.token.email.lower() &&
+        (!('uid' in data) || data.uid == request.auth.uid) &&
         (!('role' in data) || data.role in ['admin', 'user']) &&
-        (!('lastLogin' in data) || data.lastLogin == null || data.lastLogin is timestamp) &&
-        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp);
+        (!('lastLogin' in data) || data.lastLogin == null ||
+          data.lastLogin is timestamp) &&
+        (!('createdAt' in data) || data.createdAt == null ||
+          data.createdAt is timestamp) &&
+        isValidUserProfileFields(data);
+    }
+    function isValidUserUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let data = request.resource.data;
+      // Valida só o que mudou: campo legado inválido já gravado não
+      // pode travar as outras escritas do dono (ex.: salvar push com
+      // reminderDaysBefore antigo fora da faixa continua possível;
+      // corrigir o próprio campo exige valor válido).
+      return changed.hasOnly(['displayName', 'photoURL', 'currency',
+          'reminderDaysBefore', 'reminderTime', 'pushSubscriptions',
+          'pushEnabled', 'updatedAt', 'role']) &&
+        (!changed.hasAny(['displayName']) || data.get('displayName', null) == null ||
+          (data.get('displayName', null) is string && data.get('displayName', null).size() <= 120)) &&
+        (!changed.hasAny(['photoURL']) || data.get('photoURL', null) == null ||
+          (data.get('photoURL', null) is string && data.get('photoURL', null).size() <= 2048)) &&
+        (!changed.hasAny(['currency']) || data.get('currency', null) == null ||
+          data.get('currency', null) == 'BRL') &&
+        (!changed.hasAny(['reminderDaysBefore']) ||
+          data.get('reminderDaysBefore', null) == null ||
+          (data.get('reminderDaysBefore', null) is int &&
+           data.get('reminderDaysBefore', null) >= 0 && data.get('reminderDaysBefore', null) <= 30)) &&
+        (!changed.hasAny(['reminderTime']) || data.get('reminderTime', null) == null ||
+          (data.get('reminderTime', null) is string &&
+           data.get('reminderTime', null).matches('^([01][0-9]|2[0-3]):[0-5][0-9]$'))) &&
+        (!changed.hasAny(['pushEnabled']) || data.get('pushEnabled', null) == null ||
+          data.get('pushEnabled', null) is bool) &&
+        (!changed.hasAny(['pushSubscriptions']) ||
+          data.get('pushSubscriptions', null) == null ||
+          (data.get('pushSubscriptions', null) is map &&
+           data.get('pushSubscriptions', null).size() <= 20)) &&
+        (!changed.hasAny(['updatedAt']) || data.get('updatedAt', null) == null ||
+          data.get('updatedAt', null) is timestamp);
     }
 
     function isValidAccount(data) {
@@ -291,11 +362,13 @@ service cloud.firestore {
 
     match /users/{userId} {
       allow read: if (isOwner(userId) || isAdmin()) && isAuthorized();
-      allow create: if isOwner(userId) && isValidUser(request.resource.data) &&
+      allow create: if isOwner(userId) && isAuthorized() &&
+        isValidUserCreate(request.resource.data) &&
         (!('role' in request.resource.data) || request.resource.data.role == 'user' || isAdmin());
-      allow update: if isOwner(userId) && isValidUser(request.resource.data) &&
+      allow update: if isOwner(userId) && isAuthorized() &&
+        isValidUserUpdate() &&
         (!('role' in request.resource.data) || request.resource.data.role == resource.data.get('role', 'user') || isAdmin());
-      allow delete: if isAdmin();
+      allow delete: if isAdmin() && isAuthorized();
     }
 
     match /accounts/{accountId} {

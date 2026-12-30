@@ -25,13 +25,15 @@ import { useSheetDrag } from './hooks/useSheetDrag';
 import { ADMIN_EMAIL, APP_ICON, DEFAULT_CATEGORIES, FINANCIAL_TIPS, safeStorage } from './lib/appShared';
 import { normalizeDescription } from './services/categorySuggestion';
 import { calculateDueDate } from './services/dueDate';
-import { filterDuplicates, hashGroupId, transactionKey } from './services/faturaDedup';
+import { addExistingForDedup, buildFaturaDedupQueryPlan, filterDuplicates, hashGroupId } from './services/faturaDedup';
+import { chunkSpreadsheetWrites, planSpreadsheetImport } from './services/spreadsheetImport';
+import { clampReminderDays, shouldLearnCategory } from './services/quotaGuards';
 import { buildFaturaSchedule } from './services/faturaSchedule';
 import { type FaturaTransaction } from './services/faturaService';
 import { invoiceKey, summarizeInvoices, toDateKey } from './services/invoicePayments';
 import { appliesToPaidStatus, defaultPaidForNewTx, effectiveBalanceDate, isOpen } from './services/paidStatus';
 import { buildCashFlowSeries } from './services/cashFlow';
-import { type PushStatus, disablePush, enablePush, syncPush } from './services/pushNotifications';
+import { type PushStatus, disablePush, enablePush, getDeviceId, syncPush } from './services/pushNotifications';
 import { type Account, type AccountInput, type Budget, type Category, type CategoryInput, type Transaction, type TransactionFormData, type TransactionPayload, type UserProfile, type UserProfileUpdate } from './types';
 import { cn } from './utils/cn';
 import { addDays, addMonths, addWeeks, addYears, eachDayOfInterval, endOfDay, endOfMonth, format, isAfter, isBefore, isSameDay, isToday, isWithinInterval, parseISO, startOfDay, startOfMonth, subDays, subMonths } from 'date-fns';
@@ -127,20 +129,34 @@ export default function App() {
 function AppContent() {
   const [user, setUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const userProfileRef = useRef<UserProfile | null>(null);
+  const userProfileUidRef = useRef<string | null>(null);
+  const [loadedProfileUid, setLoadedProfileUid] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [learnedCategories, setLearnedCategories] = useState<Record<string, string>>({});
+  // Espelho síncrono para a guarda no-op não depender do timing do estado.
+  const learnedCategoriesRef = useRef<Record<string, string>>({});
 
-  // Salva um mapeamento aprendido (descrição normalizada -> categoria) no Firestore
+  // Salva um mapeamento aprendido (descrição normalizada -> categoria) no Firestore.
+  // Guarda no-op: mapeamento já igual não regrava (era 1 escrita por
+  // lançamento criado/editado, mesmo sem mudar nada).
   const handleLearnCategory = async (description: string, category: string) => {
     if (!user) return;
     const key = normalizeDescription(description);
-    if (!key) return;
+    if (!shouldLearnCategory(learnedCategoriesRef.current, key, category)) return;
+    learnedCategoriesRef.current = { ...learnedCategoriesRef.current, [key]: category };
     try {
       const ref = doc(db, 'userSettings', user.uid);
       await setDoc(ref, { categoryMappings: { [key]: category } }, { merge: true });
       setLearnedCategories((prev) => ({ ...prev, [key]: category }));
     } catch (e) {
+      // Escrita falhou: desfaz o espelho para uma próxima tentativa gravar.
+      if (learnedCategoriesRef.current[key] === category) {
+        const next = { ...learnedCategoriesRef.current };
+        delete next[key];
+        learnedCategoriesRef.current = next;
+      }
       console.warn('Falha ao salvar categoria aprendida:', e);
     }
   };
@@ -367,12 +383,28 @@ function AppContent() {
     }
   }, []);
 
+  // Assinatura push deste aparelho já salva no perfil (para a guarda
+  // no-op: sincronizar sem mudança não grava nada).
+  const knownPushState = () => {
+    const profile = userProfileRef.current;
+    // Perfil de outro usuário (troca de conta sem recarregar) não vale
+    // como conhecido: a assinatura salva é a dele, não a do atual.
+    if (!profile || userProfileUidRef.current !== user?.uid) return undefined;
+    return {
+      subscription: profile.pushSubscriptions?.[getDeviceId()] ?? null,
+      pushEnabled: profile.pushEnabled,
+    };
+  };
+
   // Sincroniza a assinatura de push (notificações com o app fechado).
   // Só assina automaticamente se a permissão já tiver sido concedida.
+  // Espera o perfil carregar: com a assinatura conhecida, a abertura do
+  // app não regrava a mesma assinatura (era 1 escrita por abertura).
+  const profileLoaded = userProfile !== null && loadedProfileUid === user?.uid;
   useEffect(() => {
-    if (!user || !isAuthReady) return;
+    if (!user || !isAuthReady || !profileLoaded) return;
     let cancelled = false;
-    syncPush(user.uid)
+    syncPush(user.uid, knownPushState())
       .then((status) => {
         if (cancelled) return;
         setPushStatus(status);
@@ -384,14 +416,14 @@ function AppContent() {
     return () => {
       cancelled = true;
     };
-  }, [user?.uid, isAuthReady]);
+  }, [user?.uid, isAuthReady, profileLoaded]);
 
   // O navegador pode renovar a assinatura; nesse caso salvamos de novo.
   useEffect(() => {
     if (!('serviceWorker' in navigator) || !user) return;
     const handleMessage = (event: MessageEvent) => {
       if (event.data?.type === 'PUSH_SUBSCRIPTION_CHANGED') {
-        syncPush(user.uid).then(setPushStatus).catch(() => {});
+        syncPush(user.uid, knownPushState()).then(setPushStatus).catch(() => {});
       }
     };
     navigator.serviceWorker.addEventListener('message', handleMessage);
@@ -402,7 +434,7 @@ function AppContent() {
     if (!user) return;
     setPushBusy(true);
     try {
-      const result = await enablePush(user.uid);
+      const result = await enablePush(user.uid, knownPushState());
       setPushStatus(result.status);
 
       if (result.status === 'enabled') {
@@ -438,7 +470,7 @@ function AppContent() {
     if (!user) return;
     setPushBusy(true);
     try {
-      const result = await disablePush(user.uid);
+      const result = await disablePush(user.uid, knownPushState());
       setPushStatus(result.status);
       setToast({ message: result.message, type: 'info' });
     } finally {
@@ -466,7 +498,7 @@ function AppContent() {
         return;
       }
 
-      const reminderDays = userProfile?.reminderDaysBefore !== undefined ? userProfile.reminderDaysBefore : 3;
+      const reminderDays = clampReminderDays(userProfile?.reminderDaysBefore);
       const futureDate = endOfDay(addDays(now, reminderDays));
       const startRange = startOfDay(now);
 
@@ -610,7 +642,10 @@ function AppContent() {
 
     const unsubscribe = onSnapshot(doc(db, 'users', user.uid), (docSnap) => {
       if (docSnap.exists()) {
-        setUserProfile(docSnap.data() as UserProfile);
+        userProfileRef.current = docSnap.data() as UserProfile;
+        userProfileUidRef.current = user.uid;
+        setLoadedProfileUid(user.uid);
+        setUserProfile(userProfileRef.current);
       } else {
         // Create initial profile if it doesn't exist
         setDoc(doc(db, 'users', user.uid), {
@@ -642,8 +677,10 @@ function AppContent() {
     const unsubscribe = onSnapshot(ref, (snap) => {
       if (snap.exists()) {
         const data = snap.data() as { categoryMappings?: Record<string, string> } | undefined;
-        setLearnedCategories(data?.categoryMappings || {});
+        learnedCategoriesRef.current = data?.categoryMappings || {};
+        setLearnedCategories(learnedCategoriesRef.current);
       } else {
+        learnedCategoriesRef.current = {};
         setLearnedCategories({});
       }
     }, () => setLearnedCategories({}));
@@ -1348,37 +1385,52 @@ function AppContent() {
     const creditAccount = accounts.find(acc => acc.id === accountId);
     const createFuture = options.createFutureInstallments !== false;
 
-    // 🔒 Deduplicação: lê as transações existentes DIRETO do Firestore (não do estado
-    // React), para não depender do timing do onSnapshot — se a importação anterior
-    // acabou de gravar as parcelas futuras, o estado pode ainda estar desatualizado.
+    // 🔒 Deduplicação SEM scan total: antes lia TODAS as transações do
+    // usuário a cada importação. Agora une (a) o estado já carregado no
+    // app (zero leituras; cobre legado/manual sem groupId) com
+    // (b) consultas alvo no servidor — parceladas pelo groupId
+    // determinístico e avulsas pela janela de datas da fatura — para
+    // não depender do timing do onSnapshot se a importação anterior
+    // acabou de gravar as parcelas futuras. Falha numa consulta alvo
+    // (ex.: índice ainda não publicado) degrada para o estado local,
+    // como o fallback antigo, sem bloquear a importação.
     const existingGroups = new Map<string, number[]>();
     const existingByDate = new Map<string, boolean>();
-    try {
-      const snap = await getDocs(query(collection(db, 'transactions'), where('userId', '==', user.uid)));
-      snap.forEach((docSnap) => {
-        const tx = { id: docSnap.id, ...docSnap.data() } as Transaction & { installmentTotal?: number };
-        const total = Number(tx.totalInstallments ?? tx.installmentTotal ?? 0);
-        if (total > 1) {
-          const key = hashGroupId(tx);
-          const amt = Number(tx.amount || 0);
-          const list = existingGroups.get(key) || [];
-          if (!list.some((a) => Math.abs(a - amt) < 0.005)) list.push(amt);
-          existingGroups.set(key, list);
-        }
-        existingByDate.set(transactionKey(tx), true);
-      });
-    } catch (e) {
-      console.warn('[dedup] falha ao ler Firestore, usando estado local:', e);
-      transactions.forEach((tx) => {
-        const total = Number(tx.totalInstallments ?? (tx as Transaction & { installmentTotal?: number }).installmentTotal ?? 0);
-        if (total > 1) {
-          const key = hashGroupId(tx);
-          const amt = Number(tx.amount || 0);
-          const list = existingGroups.get(key) || [];
-          if (!list.some((a) => Math.abs(a - amt) < 0.005)) list.push(amt);
-          existingGroups.set(key, list);
-        }
-        existingByDate.set(transactionKey(tx), true);
+    transactions.forEach((tx) => addExistingForDedup(existingGroups, existingByDate, tx));
+    const dedupPlan = buildFaturaDedupQueryPlan(extractedTransactions);
+    const dedupQueries: Array<ReturnType<typeof query>> = [];
+    for (const chunk of dedupPlan.groupIdChunks) {
+      dedupQueries.push(
+        query(
+          collection(db, 'transactions'),
+          where('userId', '==', user.uid),
+          where('groupId', 'in', chunk)
+        )
+      );
+    }
+    if (dedupPlan.dateWindow) {
+      dedupQueries.push(
+        query(
+          collection(db, 'transactions'),
+          where('userId', '==', user.uid),
+          where('accountId', '==', accountId),
+          where('date', '>=', Timestamp.fromDate(startOfDay(parseISO(dedupPlan.dateWindow.start)))),
+          where('date', '<', Timestamp.fromDate(addDays(startOfDay(parseISO(dedupPlan.dateWindow.end)), 1)))
+        )
+      );
+    }
+    const dedupResults = await Promise.allSettled(dedupQueries.map((q) => getDocs(q)));
+    for (const result of dedupResults) {
+      if (result.status === 'rejected') {
+        console.warn('[dedup] consulta alvo falhou, seguindo com o estado local:', result.reason);
+        continue;
+      }
+      result.value.forEach((docSnap) => {
+        addExistingForDedup(
+          existingGroups,
+          existingByDate,
+          docSnap.data() as Transaction & { installmentTotal?: number }
+        );
       });
     }
 
@@ -1911,7 +1963,7 @@ function AppContent() {
                   if (tx.paymentType !== 'credit' && tx.isPaid === true) return false;
                   const dueDate = tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : new Date(tx.dueDate!);
                   const now = new Date();
-                  const reminderDays = userProfile?.reminderDaysBefore !== undefined ? userProfile.reminderDaysBefore : 3;
+                  const reminderDays = clampReminderDays(userProfile?.reminderDaysBefore);
                   const futureDate = endOfDay(addDays(now, reminderDays));
                   return dueDate >= startOfDay(now) && dueDate <= futureDate;
                 }) && (
@@ -2951,20 +3003,40 @@ function AppContent() {
                 <ImportModal 
                   accounts={accounts}
                   categories={allCategories}
-                  onImport={async (transactions) => {
-                    if (!user) return;
+                  onImport={async (imported) => {
+                    if (!user) throw new Error('Sessão expirada. Faça login novamente.');
+                    // Plano antes de gravar: teto de linhas, deduplicação
+                    // contra o estado já carregado (zero leituras) e id
+                    // determinístico — reimportar não duplica e repetir
+                    // após erro parcial regrava o mesmo documento.
+                    // Escrita em lotes de 400, não 1 addDoc por linha.
+                    const plan = planSpreadsheetImport(user.uid, imported, transactions);
                     try {
-                      for (const tx of transactions) {
-                        await addDoc(collection(db, 'transactions'), {
-                          ...tx,
-                          userId: user.uid,
-                          createdAt: Timestamp.now()
-                        });
+                      for (const chunk of chunkSpreadsheetWrites(plan.writes)) {
+                        const batch = writeBatch(db);
+                        for (const { id, row } of chunk) {
+                          batch.set(doc(db, 'transactions', id), {
+                            ...row,
+                            userId: user.uid,
+                            createdAt: Timestamp.now(),
+                          });
+                        }
+                        await batch.commit();
                       }
-                      setShowImportModal(false);
                     } catch (error) {
                       handleFirestoreError(error, OperationType.WRITE, 'transactions');
+                      throw new Error(
+                        'Não foi possível salvar os lançamentos. Importar o mesmo arquivo de novo é seguro: linhas já gravadas são deduplicadas.'
+                      );
                     }
+                    setShowImportModal(false);
+                    setToast({
+                      message:
+                        plan.skippedDuplicates > 0
+                          ? `Importação concluída: ${plan.writes.length} lançamento(s) novo(s), ${plan.skippedDuplicates} duplicado(s) ignorado(s).`
+                          : `Importação concluída: ${plan.writes.length} lançamento(s).`,
+                      type: 'success',
+                    });
                   }}
                   onCancel={() => setShowImportModal(false)}
                 />
@@ -3194,7 +3266,7 @@ function AppContent() {
               <div className="flex-1 overflow-y-auto p-6 bg-slate-50/50 dark:bg-slate-950/50">
                 {(() => {
                   const now = new Date();
-                  const reminderDays = userProfile?.reminderDaysBefore !== undefined ? userProfile.reminderDaysBefore : 3;
+                  const reminderDays = clampReminderDays(userProfile?.reminderDaysBefore);
                   const futureDate = endOfDay(addDays(now, reminderDays));
                   const startRange = startOfDay(now);
 
@@ -3299,7 +3371,7 @@ function AppContent() {
               
               <div className="p-4 bg-white dark:bg-slate-900 border-t border-slate-100 dark:border-slate-800 text-center">
                 <p className="text-[10px] text-slate-400 dark:text-slate-500 font-medium">
-                  Você será notificado {userProfile?.reminderDaysBefore || 3} dias antes do vencimento.
+                  Você será notificado {clampReminderDays(userProfile?.reminderDaysBefore)} dias antes do vencimento.
                 </p>
               </div>
             </motion.div>

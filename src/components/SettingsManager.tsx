@@ -2,6 +2,7 @@ import { Timestamp, auth, collection, db, deleteDoc, doc, onSnapshot, setDoc } f
 import { ADMIN_EMAIL, APP_ICON } from '../lib/appShared';
 import { API_SCOPES, type ApiKeySummary, type CreatedApiKey, DEFAULT_API_SCOPES, createApiKey, listApiKeys, revokeApiKey } from '../services/apiKeys';
 import { type PushStatus } from '../services/pushNotifications';
+import { clampReminderDays } from '../services/quotaGuards';
 import { type AllowedUser, type UserProfile, type UserProfileUpdate } from '../types';
 import { cn } from '../utils/cn';
 import { AlertTriangle, Bell, Bot, Calendar, Check, Copy, Download, Key, Landmark, Loader2, RefreshCcw, Trash2, User as UserIcon } from 'lucide-react';
@@ -10,7 +11,7 @@ import { useEffect, useState } from 'react';
 
 export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pushStatus, pushBusy, onEnablePush, onDisablePush }: { userProfile: UserProfile | null, onUpdateProfile: (data: UserProfileUpdate) => Promise<void>, onResetData: () => void, pushStatus: PushStatus, pushBusy: boolean, onEnablePush: () => void | Promise<void>, onDisablePush: () => void | Promise<void> }) {
   const [name, setName] = useState(userProfile?.displayName || '');
-  const [reminderDays, setReminderDays] = useState(userProfile?.reminderDaysBefore || 3);
+  const [reminderDays, setReminderDays] = useState(clampReminderDays(userProfile?.reminderDaysBefore));
   const [reminderTime, setReminderTime] = useState(userProfile?.reminderTime || '09:00');
   const [isSavingName, setIsSavingName] = useState(false);
   const [isSavingReminders, setIsSavingReminders] = useState(false);
@@ -21,7 +22,7 @@ export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pus
       setName(userProfile.displayName);
     }
     if (userProfile?.reminderDaysBefore !== undefined) {
-      setReminderDays(userProfile.reminderDaysBefore);
+      setReminderDays(clampReminderDays(userProfile.reminderDaysBefore));
     }
     if (userProfile?.reminderTime) {
       setReminderTime(userProfile.reminderTime);
@@ -41,8 +42,8 @@ export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pus
     setIsSavingReminders(true);
     try {
       await onUpdateProfile({ 
-        reminderDaysBefore: reminderDays,
-        reminderTime: reminderTime
+        reminderDaysBefore: clampReminderDays(reminderDays),
+        reminderTime: /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(reminderTime) ? reminderTime : '09:00'
       });
     } finally {
       setIsSavingReminders(false);
@@ -169,7 +170,7 @@ export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pus
                 value={reminderDays}
                 onChange={(e) => {
                   const val = e.target.value === '' ? 0 : parseInt(e.target.value);
-                  setReminderDays(isNaN(val) ? 0 : val);
+                  setReminderDays(clampReminderDays(isNaN(val) ? 0 : val));
                 }}
                 className="w-full px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500 outline-none transition-all text-slate-900 dark:text-slate-100"
                 disabled={isSavingReminders}
