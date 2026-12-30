@@ -87,6 +87,11 @@ export interface UserProfile {
   email?: string | null;
   reminderDaysBefore?: number;
   reminderTime?: string;
+  pushEnabled?: boolean;
+  pushSubscriptions?: Record<
+    string,
+    { endpoint?: string; keys?: { p256dh?: string; auth?: string } } | null
+  >;
   [key: string]: unknown;
 }
 

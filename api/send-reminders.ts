@@ -235,13 +235,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     id: doc.id,
     data: doc.data(),
   }));
-  const { eligible, users, skipped, today } = eligibleUsers(userDocs, now);
+  const { eligible, users, skipped, today, expiredSnoozeIds } = eligibleUsers(userDocs, now);
   const userRefs = new Map(usersSnap.docs.map((doc) => [doc.id, doc.ref]));
 
   const summary = {
     date: today,
     localTime: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
     users,
+    checkedNoBills: 0,
     notified: 0,
     sent: 0,
     removed: 0,
@@ -255,6 +256,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     devices: number;
     items: Array<{ kind: string; description: string; amount: number; due: string; transactions: number }>;
   }> = [];
+
+  // Snooze vencido em dia anterior expirou: limpa uma vez (1 escrita)
+  // para não ficar liberando elegibilidade nem sujando o perfil.
+  // Dry-run não escreve nada.
+  if (!isDry && expiredSnoozeIds.length) {
+    await Promise.allSettled(
+      expiredSnoozeIds.map((uid) =>
+        userRefs.get(uid)?.update({ snoozeUntil: null })
+      )
+    );
+  }
 
   if (!eligible.length) {
     return res.status(200).json({ ok: true, ...summary, ...(isDry ? { dryRun } : {}) });
@@ -316,6 +328,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     if (!bills.length) {
       summary.skipped += 1;
+      summary.checkedNoBills += 1;
+      // Marca verificado hoje (1 escrita): sem isso, o cron de hora em
+      // hora reconsultava a janela de lançamentos o dia inteiro para
+      // quem não tinha conta nenhuma a vencer. Um snooze novo ainda
+      // libera nova verificação/envio no mesmo dia. Dry-run não grava.
+      if (!isDry) {
+        try {
+          await userRefs.get(user.id)!.update({
+            lastReminderCheckDate: today,
+            ...(user.snoozeDue ? { snoozeUntil: null } : {}),
+          });
+        } catch (error) {
+          // Falhar a marcação não pode derrubar o cron para os demais;
+          // na próxima hora ele tenta de novo.
+          console.error('Falha ao marcar lembrete verificado:', error);
+        }
+      }
       continue;
     }
 
@@ -390,6 +419,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       await userRefs.get(user.id)!.update({
         lastPushDate: today,
         lastPushAt: Timestamp.now(),
+        lastReminderCheckDate: today,
         snoozeUntil: null,
       });
     }

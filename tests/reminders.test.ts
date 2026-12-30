@@ -3,6 +3,7 @@ import {
   billsInWindow,
   buildBillsByUser,
   eligibleUsers,
+  reminderDaysOf,
   reminderWindow,
 } from '../api/_lib/reminders';
 import type { ReminderDoc } from '../api/_lib/reminders';
@@ -66,6 +67,56 @@ describe('eligibleUsers — quem pode receber nesta execução', () => {
     const r = eligibleUsers([user('u1', {})], NOW);
     expect(r.today).toBe(TODAY);
     expect(r.eligible[0].reminderDays).toBe(3);
+  });
+
+  it('reminderDays tem teto 0–30 (valor absurdo não abre janela gigante)', () => {
+    expect(reminderDaysOf({ reminderDaysBefore: 3650 })).toBe(30);
+    expect(reminderDaysOf({ reminderDaysBefore: -5 })).toBe(0);
+    expect(reminderDaysOf({ reminderDaysBefore: 7 })).toBe(7);
+    expect(reminderDaysOf({ reminderDaysBefore: 2.9 })).toBe(2);
+    expect(reminderDaysOf({})).toBe(3);
+    expect(reminderDaysOf({ reminderDaysBefore: 'não é número' })).toBe(3);
+    const r = eligibleUsers([user('u1', { reminderDaysBefore: 3650 })], NOW);
+    expect(r.eligible[0].reminderDays).toBe(30);
+    // Janela máxima: hoje + 31 dias (exclusivo), não anos.
+    expect(reminderWindow(TODAY, r.eligible).endDay).toBe('2027-01-28');
+  });
+
+  it('verificado hoje sem contas não é reconsultado de hora em hora', () => {
+    const r = eligibleUsers([user('u1', { lastReminderCheckDate: TODAY })], NOW);
+    expect(r.skipped).toBe(1);
+    expect(r.eligible).toHaveLength(0);
+  });
+
+  it('snooze vencido hoje libera mesmo após verificação sem contas', () => {
+    const r = eligibleUsers(
+      [
+        user('u1', {
+          lastReminderCheckDate: TODAY,
+          snoozeUntil: new Date(NOW.getTime() - 60_000),
+        }),
+      ],
+      NOW
+    );
+    expect(r.eligible).toHaveLength(1);
+    expect(r.eligible[0].snoozeDue).toBe(true);
+    expect(r.expiredSnoozeIds).toEqual([]);
+  });
+
+  it('snooze vencido em dia anterior expira: não libera e é listado p/ limpar', () => {
+    const yesterday = new Date(NOW.getTime() - 24 * 3600_000);
+    const r = eligibleUsers(
+      [user('u1', { lastPushDate: TODAY, snoozeUntil: yesterday })],
+      NOW
+    );
+    expect(r.eligible).toHaveLength(0);
+    expect(r.expiredSnoozeIds).toEqual(['u1']);
+    // Sem push hoje, continua elegível pelo fluxo normal (1x), com o
+    // snooze expirado listado para limpeza — não elegível para sempre.
+    const normal = eligibleUsers([user('u1', { snoozeUntil: yesterday })], NOW);
+    expect(normal.eligible).toHaveLength(1);
+    expect(normal.eligible[0].snoozeDue).toBe(false);
+    expect(normal.expiredSnoozeIds).toEqual(['u1']);
   });
 });
 
