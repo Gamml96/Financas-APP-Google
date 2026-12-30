@@ -232,7 +232,10 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   (também aceito no `PATCH`, `null` limpa) e é o que aparece em destaque no app.
 - `GET|PATCH|DELETE /investments/:id` — excluir investimento/operação é
   definitivo para a API (depois responde `404` e some das listas; por dentro
-  é tombstone para o app sincronizar a exclusão). A API **não** muda o `type` de posição
+  é tombstone para o app sincronizar a exclusão). Excluir investimento com
+  mais de 2.000 operações (incluindo já excluídas) responde
+  `413 quota-budget-exceeded` sem gravar nada: exclua operações em lotes ou
+  expurgue tombstones antigos antes. A API **não** muda o `type` de posição
   que já tem operações. Para corrigir o tipo: leia a posição e as operações,
   crie a substituta com o tipo certo, copie todas as operações, confira
   quantidade/investido/valor atual e só então exclua a antiga.

@@ -20,7 +20,9 @@ import {
 import { cn } from '../utils/cn';
 import { extractFaturaFromPdf, computeNetTotal, FaturaResult, FaturaTransaction } from '../services/faturaService';
 import { extractPdfPages } from '../services/pdfText';
+import { importFileTooLarge, MAX_FATURA_IMPORT_FILE_BYTES, MAX_FATURA_IMPORT_FILE_LABEL } from '../services/importFile';
 import { assessUserQuotaBudget, estimateTransactionImportQuota, type QuotaUsage } from '../services/quota';
+import { buildFaturaDedupQueryPlan } from '../services/faturaDedup';
 
 export interface ImportSummary {
   imported: number;
@@ -36,6 +38,8 @@ export interface ImportSummary {
     totalInstallments: number;
     dueDate: string;
   }>;
+  /** Dedup no servidor bateu no teto de leituras ou falhou (estado local valeu) */
+  dedupTruncated?: boolean;
 }
 
 interface FaturaImportModalProps {
@@ -185,8 +189,8 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
       setStep('error');
       return;
     }
-    if (selected.size > 20 * 1024 * 1024) {
-      setError('O PDF é grande demais (máx: 20 MB).');
+    if (importFileTooLarge(selected, MAX_FATURA_IMPORT_FILE_BYTES)) {
+      setError(`O PDF é grande demais (máx: ${MAX_FATURA_IMPORT_FILE_LABEL}).`);
       setStep('error');
       return;
     }
@@ -307,12 +311,19 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
   }, 0);
 
   // Estimativa de cota: lançamentos + parcelas futuras (teto; dedup
-  // pode gravar menos) contra o orçamento diário do usuário.
+  // pode gravar menos) + leituras das consultas alvo de dedup pelo
+  // teto do plano (groupIds + janela das avulsas), contra o orçamento
+  // diário do usuário. Antes a dedup não entrava na estimativa e uma
+  // janela movimentada gastava leituras sem aviso.
+  const dedupReadCeiling = result
+    ? buildFaturaDedupQueryPlan(result.transactions).dedupReadCeiling
+    : 0;
   const quotaAssessment = assessUserQuotaBudget(
     quotaUsage,
     estimateTransactionImportQuota(
       (result?.transactions.length || 0) +
-        (createFutureInstallments ? futureInstallmentCount : 0)
+        (createFutureInstallments ? futureInstallmentCount : 0),
+      { dedupReads: dedupReadCeiling }
     )
   );
 
@@ -353,7 +364,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
               </div>
               <div>
                 <p className="font-semibold text-slate-900 dark:text-slate-100 text-sm">Clique para selecionar o PDF da fatura</p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">PDF oficial do banco, até 20 MB</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">PDF oficial do banco, até {MAX_FATURA_IMPORT_FILE_LABEL}</p>
               </div>
             </label>
           </div>
@@ -901,6 +912,12 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
           {summary.futureInstallments > 0 && (
             <p className="text-[11px] text-slate-500 dark:text-slate-400 px-1">
               As parcelas futuras foram lançadas nos meses seguintes. Quando as próximas faturas chegarem, esses lançamentos serão reconhecidos e ignorados automaticamente.
+            </p>
+          )}
+
+          {summary.dedupTruncated && (
+            <p className="text-[11px] text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 rounded-xl p-3">
+              A conferência de duplicados no servidor atingiu o limite de leituras (ou falhou) e seguiu com os lançamentos já carregados no aparelho. Se esta fatura também foi importada em outro aparelho agora há pouco, confira se não entrou duplicada.
             </p>
           )}
 

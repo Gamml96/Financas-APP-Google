@@ -26,6 +26,7 @@ import {
 } from '../services/b3Import';
 import { CORPORATE_KIND_LABEL, INCOME_KIND_LABEL, formatQuantity, type Investment, type InvestmentOperation } from '../services/investments';
 import { parseSpreadsheet } from '../services/spreadsheet';
+import { assertImportFileSize } from '../services/importFile';
 import type { BrokerFeeConfig } from '../services/brokerFees';
 
 interface B3ImportModalProps {
@@ -196,6 +197,7 @@ export function B3ImportModal({
     setLoading(true);
     setDoneCount(0);
     try {
+      assertImportFileSize(file);
       const data = await file.arrayBuffer();
       const rows = await parseSpreadsheet(data);
       const built = buildB3Proposals(rows, assets, operations);
@@ -217,7 +219,9 @@ export function B3ImportModal({
       );
     } catch (err) {
       console.error('[b3-import] erro ao ler arquivo:', err);
-      setError('Não foi possível ler o arquivo. Confira se é o Excel (.xlsx) da B3.');
+      setProposals(null);
+      setFileName('');
+      setError(err instanceof Error && err.message.includes('grande demais') ? err.message : 'Não foi possível ler o arquivo. Confira se é o Excel (.xlsx) da B3.');
     } finally {
       setLoading(false);
     }
