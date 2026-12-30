@@ -183,6 +183,14 @@ export function reminderDaysOf(data: Record<string, unknown>): number {
  * configurado, não está em "lembrar mais tarde" e ainda não recebeu hoje
  * (salvo snooze vencido, que libera um novo envio). `users` conta os
  * inscritos e `skipped` os inscritos pulados — mesmos contadores de antes.
+ *
+ * Auto-cura do desativado: quem está com `pushEnabled: false` ou com
+ * `pushSubscriptions` não-nulo mas sem nenhuma assinatura válida
+ * (ex.: `{aparelho: null}` depois de desativar, ou só entradas
+ * mortas) entra em `pushCleanupIds` — o handler grava
+ * `pushSubscriptions: null` uma única vez e o cron deixa de ler esse
+ * usuário de hora em hora para sempre (a query é `!= null`).
+ * Desativado também não recebe, mesmo com assinatura válida sobrando.
  */
 export function eligibleUsers(
   users: ReminderDoc[],
@@ -194,18 +202,31 @@ export function eligibleUsers(
   today: string;
   /** Snooze vencido em dia anterior: o handler limpa (1 escrita, uma vez). */
   expiredSnoozeIds: string[];
+  /** Push desativado/resíduo: o handler limpa as assinaturas (1 escrita). */
+  pushCleanupIds: string[];
 } {
   const { date: today, hour, minute } = getZonedParts(now, REMINDER_TZ);
   const eligible: EligibleUser[] = [];
   const expiredSnoozeIds: string[] = [];
+  const pushCleanupIds: string[] = [];
   let counted = 0;
   let skipped = 0;
 
   for (const userDoc of users) {
     const data = userDoc.data;
     const subscriptions = normalizeSubscriptions(data.pushSubscriptions);
-    if (!subscriptions.length) continue;
+    if (!subscriptions.length) {
+      // A query do cron só traz pushSubscriptions != null: sem
+      // assinatura válida é resíduo de desativação/expiração.
+      if (data.pushSubscriptions != null) pushCleanupIds.push(userDoc.id);
+      continue;
+    }
     counted += 1;
+    if (data.pushEnabled === false) {
+      skipped += 1;
+      pushCleanupIds.push(userDoc.id);
+      continue;
+    }
 
     const reminderTime = typeof data.reminderTime === 'string' ? data.reminderTime : '09:00';
     if (!timeReached(hour, minute, reminderTime)) {
@@ -249,7 +270,7 @@ export function eligibleUsers(
     });
   }
 
-  return { eligible, users: counted, skipped, today, expiredSnoozeIds };
+  return { eligible, users: counted, skipped, today, expiredSnoozeIds, pushCleanupIds };
 }
 
 /**

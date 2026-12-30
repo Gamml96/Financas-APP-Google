@@ -91,7 +91,12 @@ const operation = (id: string, extra: Record<string, unknown> = {}): InvestmentO
   }) as InvestmentOperation;
 
 const NOW = 1_700_000_300_000;
-const META = { cursor: { seconds: 1_700_000_200, nanoseconds: 0 }, lastFullSyncAt: NOW };
+const META = {
+  cursor: { seconds: 1_700_000_200, nanoseconds: 0, docId: 'a1' },
+  lastFullSyncAt: NOW,
+};
+/** Documento confirmado candidato ao cursor composto. */
+const wmDoc = (id: string, updatedAt: unknown) => ({ id, updatedAt });
 
 describe('serialização do cache (Timestamp)', () => {
   it('round-trip preserva seconds/nanoseconds aninhados', () => {
@@ -355,7 +360,7 @@ describe('logout limpa cache e vence o flush de desmontagem', () => {
 describe('watermark: plano e avanço do cursor', () => {
   const meta = (extra: Partial<InvestmentCollectionCacheMeta>): InvestmentCollectionCacheMeta => ({
     savedAt: 1000,
-    cursor: { seconds: 1_700_000_200, nanoseconds: 0 },
+    cursor: { seconds: 1_700_000_200, nanoseconds: 0, docId: 'a1' },
     lastFullSyncAt: 1_700_000_300_000,
     cursorlessReconciled: false,
     hasCache: true,
@@ -367,7 +372,7 @@ describe('watermark: plano e avanço do cursor', () => {
     expect(planInvestmentSync(meta({ hasCache: false, cursor: null })).reason).toBe('no-cache');
     const plan = planInvestmentSync(meta({}), { now: 1_700_000_300_000 + 1000 });
     expect(plan.mode).toBe('watermark');
-    expect(plan.cursor).toEqual({ seconds: 1_700_000_200, nanoseconds: 0 });
+    expect(plan.cursor).toEqual({ seconds: 1_700_000_200, nanoseconds: 0, docId: 'a1' });
   });
 
   it('reconciliação vencida (7 dias) ou manual => completa', () => {
@@ -407,48 +412,80 @@ describe('watermark: plano e avanço do cursor', () => {
 
   it('avanço a partir do epoch: sem candidato mantém, com updatedAt vira cursor real', () => {
     expect(advanceWatermark(LEGACY_EPOCH_CURSOR, [])).toEqual(LEGACY_EPOCH_CURSOR);
-    expect(advanceWatermark(LEGACY_EPOCH_CURSOR, [null, undefined])).toEqual(
-      LEGACY_EPOCH_CURSOR
-    );
     expect(
-      advanceWatermark(LEGACY_EPOCH_CURSOR, [fakeTimestamp(1_700_000_200, 500_000_000)])
-    ).toEqual({ seconds: 1_700_000_200, nanoseconds: 400_000_000 });
+      advanceWatermark(LEGACY_EPOCH_CURSOR, [wmDoc('x', null), wmDoc('y', undefined)])
+    ).toEqual(LEGACY_EPOCH_CURSOR);
+    expect(
+      advanceWatermark(LEGACY_EPOCH_CURSOR, [
+        wmDoc('doc1', fakeTimestamp(1_700_000_200, 500_000_000)),
+      ])
+    ).toEqual({ seconds: 1_700_000_200, nanoseconds: 500_000_000, docId: 'doc1' });
     // updatedAt futuro envenenado não avança nem derruba o epoch.
     expect(
-      advanceWatermark(LEGACY_EPOCH_CURSOR, [fakeTimestamp(1_800_000_000, 0)], {
+      advanceWatermark(LEGACY_EPOCH_CURSOR, [wmDoc('futuro', fakeTimestamp(1_800_000_000, 0))], {
         now: 1_700_000_300_000,
       })
     ).toEqual(LEGACY_EPOCH_CURSOR);
   });
 
-  it('avanço usa o maior updatedAt menos a folga de 100 ms e é estável', () => {
+  it('avanço composto sem folga: mesmo instante desempata por docId e é estável', () => {
     const cursor = advanceWatermark(null, [
-      fakeTimestamp(1_700_000_200, 500_000_000),
-      fakeTimestamp(1_700_000_100, 0),
-      null,
-      undefined,
-      'lixo',
+      wmDoc('b', fakeTimestamp(1_700_000_200, 500_000_000)),
+      wmDoc('a', fakeTimestamp(1_700_000_200, 500_000_000)),
+      wmDoc('z', fakeTimestamp(1_700_000_100, 0)),
+      wmDoc('sem-data', null),
+      wmDoc('lixo', 'lixo'),
     ]);
-    expect(cursor).toEqual({ seconds: 1_700_000_200, nanoseconds: 400_000_000 });
-    // Reabertura sem mudança relê o doc da folga e o cursor não anda.
-    expect(advanceWatermark(cursor, [fakeTimestamp(1_700_000_200, 500_000_000)])).toEqual(cursor);
+    // Sem overlap: o cursor é exatamente o par mais adiante; o
+    // startAfter da próxima abertura não relê nem 'a' nem 'b'.
+    expect(cursor).toEqual({
+      seconds: 1_700_000_200,
+      nanoseconds: 500_000_000,
+      docId: 'b',
+    });
+    expect(
+      advanceWatermark(cursor, [wmDoc('b', fakeTimestamp(1_700_000_200, 500_000_000))])
+    ).toEqual(cursor);
+    // Documento gravado depois no MESMO instante com docId maior entra
+    // (era o caso que a folga de 100 ms cobria relendo); com docId
+    // menor, o startAfter já o exclui e o cursor não regride.
+    expect(
+      advanceWatermark(cursor, [wmDoc('c', fakeTimestamp(1_700_000_200, 500_000_000))])
+    ).toEqual({ seconds: 1_700_000_200, nanoseconds: 500_000_000, docId: 'c' });
+    expect(
+      advanceWatermark(cursor, [wmDoc('a', fakeTimestamp(1_700_000_200, 500_000_000))])
+    ).toEqual(cursor);
     // Sem candidato, mantém; candidato velho não regride.
     expect(advanceWatermark(cursor, [])).toEqual(cursor);
-    expect(advanceWatermark(cursor, [fakeTimestamp(1_600_000_000, 0)])).toEqual(cursor);
-    // Folga atravessando a fronteira do segundo.
-    expect(advanceWatermark(null, [fakeTimestamp(100, 50_000_000)])).toEqual({
-      seconds: 99,
-      nanoseconds: 950_000_000,
-    });
+    expect(advanceWatermark(cursor, [wmDoc('velho', fakeTimestamp(1_600_000_000, 0))])).toEqual(
+      cursor
+    );
+    // Cursor legado sem docId migra para o piso '' do mesmo instante.
+    expect(
+      advanceWatermark({ seconds: 1_700_000_200, nanoseconds: 500_000_000 }, [])
+    ).toEqual({ seconds: 1_700_000_200, nanoseconds: 500_000_000, docId: '' });
   });
 
   it('watermarkFromValue aceita Timestamp, forma do cache, Date e ISO', () => {
-    expect(watermarkFromValue(fakeTimestamp(10, 20))).toEqual({ seconds: 10, nanoseconds: 20 });
-    expect(watermarkFromValue({ seconds: 10, nanoseconds: 20 })).toEqual({ seconds: 10, nanoseconds: 20 });
-    expect(watermarkFromValue(new Date(10_500))).toEqual({ seconds: 10, nanoseconds: 500_000_000 });
+    expect(watermarkFromValue(fakeTimestamp(10, 20))).toEqual({
+      seconds: 10,
+      nanoseconds: 20,
+      docId: '',
+    });
+    expect(watermarkFromValue({ seconds: 10, nanoseconds: 20 })).toEqual({
+      seconds: 10,
+      nanoseconds: 20,
+      docId: '',
+    });
+    expect(watermarkFromValue(new Date(10_500))).toEqual({
+      seconds: 10,
+      nanoseconds: 500_000_000,
+      docId: '',
+    });
     expect(watermarkFromValue('1970-01-01T00:00:10.500Z')).toEqual({
       seconds: 10,
       nanoseconds: 500_000_000,
+      docId: '',
     });
     expect(watermarkFromValue(null)).toBeNull();
     expect(watermarkFromValue({ seconds: 'x', nanoseconds: 0 })).toBeNull();
@@ -628,55 +665,59 @@ describe('simulação honesta de leituras (regra dos 30 min + watermark)', () =>
 describe('teto anti-futuro do cursor e reset na reconciliação', () => {
   const legit = fakeTimestamp(1_700_000_200, 500_000_000);
   const future = fakeTimestamp(1_700_000_200 + 86_400, 0); // +1 dia vs NOW
-  const poisonedCursor = { seconds: 1_700_000_200 + 86_400, nanoseconds: 0 };
+  const poisonedCursor = { seconds: 1_700_000_200 + 86_400, nanoseconds: 0, docId: 'veneno' };
 
   it('updatedAt futuro não avança o cursor além do teto (nem clampar)', () => {
     // Só o futuro: cursor não nasce.
-    expect(advanceWatermark(null, [future], { now: NOW })).toBeNull();
-    // Futuro + legítimo: vale o legítimo menos a folga.
-    expect(advanceWatermark(null, [future, legit], { now: NOW })).toEqual({
-      seconds: 1_700_000_200,
-      nanoseconds: 400_000_000,
-    });
+    expect(advanceWatermark(null, [wmDoc('futuro', future)], { now: NOW })).toBeNull();
+    // Futuro + legítimo: vale o legítimo exato, sem folga.
+    expect(
+      advanceWatermark(null, [wmDoc('futuro', future), wmDoc('ok', legit)], { now: NOW })
+    ).toEqual({ seconds: 1_700_000_200, nanoseconds: 500_000_000, docId: 'ok' });
     // Cursor são + só futuro: fica onde estava (doc futuro relê depois).
-    const cursor = { seconds: 1_700_000_200, nanoseconds: 400_000_000 };
-    expect(advanceWatermark(cursor, [future], { now: NOW })).toEqual(cursor);
+    const cursor = { seconds: 1_700_000_200, nanoseconds: 500_000_000, docId: 'ok' };
+    expect(advanceWatermark(cursor, [wmDoc('futuro', future)], { now: NOW })).toEqual(cursor);
   });
 
   it('skew pequeno (relógio do servidor adiantado) ainda avança', () => {
     const slightlyAhead = fakeTimestamp(NOW / 1000 + 60, 0);
-    expect(advanceWatermark(null, [slightlyAhead], { now: NOW })).toEqual({
-      seconds: NOW / 1000 + 59,
-      nanoseconds: 900_000_000,
+    expect(advanceWatermark(null, [wmDoc('ok', slightlyAhead)], { now: NOW })).toEqual({
+      seconds: NOW / 1000 + 60,
+      nanoseconds: 0,
+      docId: 'ok',
     });
   });
 
   it('cursor já envenenado perde o piso: sem candidato são vira null', () => {
     expect(advanceWatermark(poisonedCursor, [], { now: NOW })).toBeNull();
-    expect(advanceWatermark(poisonedCursor, [future], { now: NOW })).toBeNull();
+    expect(advanceWatermark(poisonedCursor, [wmDoc('futuro', future)], { now: NOW })).toBeNull();
     // Com candidato são, reseta para ele em vez de manter o veneno.
-    expect(advanceWatermark(poisonedCursor, [legit], { now: NOW })).toEqual({
+    expect(advanceWatermark(poisonedCursor, [wmDoc('ok', legit)], { now: NOW })).toEqual({
       seconds: 1_700_000_200,
-      nanoseconds: 400_000_000,
+      nanoseconds: 500_000_000,
+      docId: 'ok',
     });
   });
 
   it('reconciliação completa reseta: regride, esvazia e ignora futuro', () => {
-    const highCursor = { seconds: 1_700_000_250, nanoseconds: 0 };
+    const highCursor = { seconds: 1_700_000_250, nanoseconds: 0, docId: 'alto' };
     // Avanço normal nunca regride...
-    expect(advanceWatermark(highCursor, [legit], { now: NOW })).toEqual(highCursor);
+    expect(advanceWatermark(highCursor, [wmDoc('ok', legit)], { now: NOW })).toEqual(highCursor);
     // ...mas o reset a partir do conjunto autoritativo regride.
-    expect(resetWatermarkForReconciliation([legit], { now: NOW })).toEqual({
+    expect(resetWatermarkForReconciliation([wmDoc('ok', legit)], { now: NOW })).toEqual({
       seconds: 1_700_000_200,
-      nanoseconds: 400_000_000,
+      nanoseconds: 500_000_000,
+      docId: 'ok',
     });
     expect(
-      advanceWatermark(highCursor, [legit], { now: NOW, reset: true })
-    ).toEqual({ seconds: 1_700_000_200, nanoseconds: 400_000_000 });
+      advanceWatermark(highCursor, [wmDoc('ok', legit)], { now: NOW, reset: true })
+    ).toEqual({ seconds: 1_700_000_200, nanoseconds: 500_000_000, docId: 'ok' });
     // Coleção vazia / só futuro / só legado sem updatedAt: sem cursor.
     expect(resetWatermarkForReconciliation([], { now: NOW })).toBeNull();
-    expect(resetWatermarkForReconciliation([future], { now: NOW })).toBeNull();
-    expect(resetWatermarkForReconciliation([null, undefined], { now: NOW })).toBeNull();
+    expect(resetWatermarkForReconciliation([wmDoc('futuro', future)], { now: NOW })).toBeNull();
+    expect(
+      resetWatermarkForReconciliation([wmDoc('x', null), wmDoc('y', undefined)], { now: NOW })
+    ).toBeNull();
   });
 
   it('gravar nunca persiste cursor futuro/malformado', () => {
@@ -734,6 +775,8 @@ describe('cursor corrompido vira erro/recuperação, não silêncio', () => {
       { cursor: { seconds: 1_700_000_200.5, nanoseconds: 0 } },
       { cursor: { seconds: 1_700_000_200, nanoseconds: 1_000_000_000 } },
       { cursor: { seconds: -5, nanoseconds: 0 } },
+      { cursor: { seconds: 1_700_000_200, nanoseconds: 0, docId: 42 } },
+      { cursor: { seconds: 1_700_000_200, nanoseconds: 0, docId: 'a/b' } },
       { lastFullSyncAt: null },
       { lastFullSyncAt: NOW + 86_400_000 },
     ]) {
@@ -744,6 +787,19 @@ describe('cursor corrompido vira erro/recuperação, não silêncio', () => {
       expect(loaded.assetsMeta.corruption).toBe('invalid-cursor');
       expect(planInvestmentSync(loaded.assetsMeta, { now: NOW }).reason).toBe('corrupt-cursor');
     }
+  });
+
+  it('cursor legado sem docId migra para o piso do instante, sem corrupção', () => {
+    const storage = new FakeStorage();
+    putAssets(storage, { cursor: { seconds: 1_700_000_200, nanoseconds: 0 } });
+    const loaded = loadInvestmentCache(storage, 'user-1', { now: NOW });
+    expect(loaded.assetsMeta.corruption).toBeNull();
+    expect(loaded.assetsMeta.cursor).toEqual({
+      seconds: 1_700_000_200,
+      nanoseconds: 0,
+      docId: '',
+    });
+    expect(planInvestmentSync(loaded.assetsMeta, { now: NOW }).mode).toBe('watermark');
   });
 
   it('payload/itens corrompidos: corrupt-cache, sem fingir que não havia cache', () => {
@@ -941,9 +997,20 @@ describe('fiação no app (fonte)', () => {
   const firebase = readFileSync(new URL('../src/firebase.ts', import.meta.url), 'utf8');
   const api = readFileSync(new URL('../api/v1.ts', import.meta.url), 'utf8');
 
-  it('listener de watermark com includeMetadataChanges e flush no pagehide', () => {
-    expect(view).toContain("where(\n                'updatedAt',\n                '>',");
+  it('listener de watermark composto com includeMetadataChanges e flush no pagehide', () => {
+    // Query composta sem overlap: orderBy(updatedAt) +
+    // orderBy(documentId()) + startAfter(updatedAt, docId), sem o
+    // where('updatedAt', '>', cursor) antigo (que relia a folga).
     expect(view).toContain("orderBy('updatedAt')");
+    expect(view).toContain('orderBy(documentId())');
+    expect(view).toContain('startAfter(');
+    expect(view).toContain('runtime.cursor.docId');
+    expect(view).not.toContain("'updatedAt',\n                '>',");
+    expect(app).toContain('orderBy(documentId())');
+    expect(app).toContain('startAfter(');
+    expect(app).toContain('runtime.cursor.docId');
+    expect(firebase).toContain('documentId');
+    expect(firebase).toContain('startAfter');
     expect(view).toContain('{ includeMetadataChanges: true }');
     expect(view).toContain("window.addEventListener('pagehide', onPageHide)");
     expect(view).toContain('planInvestmentSync');

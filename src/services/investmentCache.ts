@@ -3,15 +3,22 @@
  *
  * Como a leitura cobrada cai de verdade:
  *
- * 1. **Watermark (`updatedAt > cursor`)** — depois da primeira
+ * 1. **Watermark composto (`updatedAt` + docId)** — depois da primeira
  *    sincronização completa, o listener de cada coleção
  *    (`investments`/`investmentOperations`) ouve só
- *    `where('userId','==',uid) + where('updatedAt','>',cursor) +
- *    orderBy('updatedAt')`. O cursor é o maior `updatedAt` confirmado
- *    pelo servidor (menos uma folga de 100 ms, ver
- *    `WATERMARK_OVERLAP_MS`), salvo por usuário/coleção junto do cache
- *    local. Reabrir a tela cobra só os documentos alterados desde o
- *    cursor (mínimo de 1 leitura por query), não a coleção inteira.
+ *    `where('userId','==',uid) + orderBy('updatedAt') +
+ *    orderBy(documentId()) + startAfter(cursor.updatedAt, cursor.docId)`.
+ *    O cursor é o par (`updatedAt`, docId) do documento confirmado pelo
+ *    servidor mais adiante nessa ordem, salvo por usuário/coleção junto
+ *    do cache local. Sem folga/overlap: documento no mesmo instante do
+ *    cursor mas com docId maior entra; o próprio documento do cursor e
+ *    os anteriores no mesmo instante não são relidos a cada abertura.
+ *    Reabrir a tela cobra só os documentos alterados desde o cursor
+ *    (mínimo de 1 leitura por query), não a coleção inteira. Cursor
+ *    legado salvo sem docId migra com `docId: ''`: `startAfter(ts, '')`
+ *    relê uma única vez os documentos daquele instante exato (o cursor
+ *    antigo já era o maior `updatedAt` menos 100 ms) e o avanço seguinte
+ *    grava o par composto exato.
  *    É isto — e não o cache persistente do Firestore — que economiza
  *    na reabertura típica: pela regra de billing, listener desconectado
  *    por mais de 30 minutos é cobrado como query nova sobre o conjunto
@@ -39,7 +46,7 @@
  * só de legados, ou vazia), não há cursor para nascer — sem marca
  * explícita, toda abertura repetiria a sync completa para sempre.
  * Nesse caso persiste `cursorlessReconciled` e a abertura seguinte
- * ouve watermark desde o epoch (`updatedAt > 0`): os legados já
+ * ouve watermark desde o epoch (`startAfter(epoch, '')`): os legados já
  * cacheados ficam, e qualquer escrita atual (app com
  * `serverTimestamp()`, API v1) carimba `updatedAt` e entra por essa
  * query, avançando o cursor de verdade. O que escapar (legado
@@ -49,7 +56,7 @@
  * Cursor envenenado: `updatedAt` muito no futuro (relógio adulterado,
  * escrita via Admin SDK, que ignora as rules) NÃO avança o cursor além
  * do teto `agora + WATERMARK_MAX_FUTURE_SKEW_MS` — senão toda escrita
- * real seguinte ficaria `<= cursor` e invisível até a reconciliação.
+ * real seguinte ficaria atrás do cursor e invisível até a reconciliação.
  * O documento futuro é relido a cada abertura (1 leitura) até ser
  * reescrito com `updatedAt` são. Cursor salvo já futuro/corrompido
  * vira estado de erro/recuperação (`meta.corruption`): itens válidos
@@ -80,10 +87,24 @@ export interface InvestmentCacheStorage {
 
 export type InvestmentCacheCollection = 'assets' | 'operations';
 
-/** Cursor de watermark: maior `updatedAt` confirmado (precisão de ns). */
+/**
+ * Cursor de watermark composto: par (`updatedAt`, docId) mais adiante
+ * confirmado pelo servidor, na ordem `orderBy('updatedAt') +
+ * orderBy(documentId())` da query. `docId` é opcional só para ler
+ * cursor legado persistido antes do cursor composto (migra para `''`,
+ * ver cabeçalho); todo cursor produzido por `advanceWatermark` traz o
+ * docId exato.
+ */
 export interface InvestmentWatermark {
   seconds: number;
   nanoseconds: number;
+  docId?: string;
+}
+
+/** Documento confirmado pelo servidor candidato a avançar o cursor. */
+export interface WatermarkDoc {
+  id: string;
+  updatedAt: unknown;
 }
 
 /**
@@ -153,15 +174,6 @@ export const MAX_CACHE_TOTAL_CHARS = 4_000_000;
 /** Reconciliação completa automática quando a última passa disto. */
 export const FULL_RECONCILIATION_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 /**
- * Folga subtraída do cursor ao avançar. A query é `updatedAt > cursor`;
- * sem folga, um documento gravado no mesmo instante (ns) do maior já
- * visto, mas fora daquele snapshot, ficaria para trás para sempre.
- * Com 100 ms de folga ele é relido na próxima abertura (custo: os
- * documentos alterados nos últimos 100 ms antes do cursor, em geral
- * 1) e o cursor continua estável entre aberturas sem mudança.
- */
-export const WATERMARK_OVERLAP_MS = 100;
-/**
  * Teto anti-futuro do cursor: `updatedAt` além de `agora + 5 min` é
  * tratado como envenenado e não avança (nem é aceito vindo do disco).
  * 5 min cobre o skew normal relógio do aparelho × servidor (o
@@ -172,13 +184,13 @@ export const WATERMARK_OVERLAP_MS = 100;
 export const WATERMARK_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 /**
  * Cursor-sentinela da coleção reconciliada sem nenhum `updatedAt`
- * (só legados/vazia): a query vira `updatedAt > epoch`, que devolve
+ * (só legados/vazia): a query vira `startAfter(epoch, '')`, que devolve
  * qualquer documento que ganhe `updatedAt` daqui em diante sem reler
  * os legados já cacheados. Não é cursor de verdade: nunca persiste
  * (o payload guarda `cursor: null` + `cursorlessReconciled`) e some
  * assim que um `updatedAt` são avança o cursor real.
  */
-export const LEGACY_EPOCH_CURSOR: InvestmentWatermark = { seconds: 0, nanoseconds: 0 };
+export const LEGACY_EPOCH_CURSOR: InvestmentWatermark = { seconds: 0, nanoseconds: 0, docId: '' };
 
 export function investmentCacheKey(userId: string, collection: InvestmentCacheCollection): string {
   return `${KEY_PREFIX}:v1:${userId}:${collection}`;
@@ -375,6 +387,20 @@ export function cacheValuesEqual(a: unknown, b: unknown): boolean {
 // Watermark
 // ---------------------------------------------------------------------------
 
+/**
+ * docId aceitável num cursor: `''` é o piso de migração/epoch (qualquer
+ * id real é maior); id real segue as regras do Firestore (sem `/`, sem
+ * ser `.`/`..`, sem o padrão reservado `__.*__`, até 1.500 bytes).
+ * Ausente (`undefined`) é cursor legado pré-composto, não corrupção.
+ */
+function isValidCursorDocId(value: unknown): value is string | undefined {
+  if (value === undefined || value === '') return true;
+  if (typeof value !== 'string') return false;
+  if (value === '.' || value === '..' || value.includes('/')) return false;
+  if (/^__.*__$/.test(value)) return false;
+  return new TextEncoder().encode(value).length <= 1500;
+}
+
 function isValidWatermark(value: unknown): value is InvestmentWatermark {
   if (!value || typeof value !== 'object') return false;
   const wm = value as Record<string, unknown>;
@@ -384,16 +410,17 @@ function isValidWatermark(value: unknown): value is InvestmentWatermark {
     typeof wm.nanoseconds === 'number' &&
     Number.isInteger(wm.nanoseconds) &&
     wm.nanoseconds >= 0 &&
-    wm.nanoseconds < 1_000_000_000
+    wm.nanoseconds < 1_000_000_000 &&
+    isValidCursorDocId(wm.docId)
   );
 }
 
 /**
  * Cursor aceitável: forma válida, depois do epoch e dentro da faixa
  * de Timestamp do Firestore. Cursor negativo/zero ou absurdo é
- * corrupção, não watermark (a query `> cursor` leria tudo ou nada).
+ * corrupção, não watermark (o `startAfter` leria tudo ou nada).
  */
-function isValidCursorWatermark(value: unknown): value is InvestmentWatermark {
+export function isValidWatermarkCursor(value: unknown): value is InvestmentWatermark {
   return (
     isValidWatermark(value) &&
     value.seconds >= 0 &&
@@ -402,11 +429,30 @@ function isValidCursorWatermark(value: unknown): value is InvestmentWatermark {
   );
 }
 
+const isValidCursorWatermark = isValidWatermarkCursor;
+
+/**
+ * Forma canônica do cursor: docId sempre presente (`''` quando o
+ * cursor legado não tinha). Null para forma inválida/epoch — epoch é
+ * sentinela em memória, nunca cursor persistido.
+ */
+export function normalizeWatermarkCursor(
+  value: unknown
+): InvestmentWatermark | null {
+  if (!isValidWatermarkCursor(value)) return null;
+  return { seconds: value.seconds, nanoseconds: value.nanoseconds, docId: value.docId ?? '' };
+}
+
 /** Sentinela de legado reconciliado sem `updatedAt` (ver constante). */
 export function isLegacyEpochCursor(
   value: InvestmentWatermark | null | undefined
 ): value is InvestmentWatermark {
-  return Boolean(value && value.seconds === 0 && value.nanoseconds === 0);
+  return Boolean(
+    value &&
+      value.seconds === 0 &&
+      value.nanoseconds === 0 &&
+      (value.docId === undefined || value.docId === '')
+  );
 }
 
 export function watermarkToMs(wm: InvestmentWatermark): number {
@@ -422,15 +468,43 @@ export function isFutureWatermark(
   return watermarkToMs(wm) > now + maxFutureSkewMs;
 }
 
-/** `updatedAt` (Timestamp/Date/forma do cache/ISO) -> watermark, ou null. */
+/**
+ * `updatedAt` (Timestamp/Date/forma do cache/ISO) -> parte temporal do
+ * watermark (docId `''`), ou null. Para cursor de documento, ver
+ * `watermarkFromDoc`.
+ */
 export function watermarkFromValue(value: unknown): InvestmentWatermark | null {
   const parts = timestampParts(value);
-  if (parts && isValidWatermark(parts)) return parts;
+  if (parts && isValidWatermark(parts)) return { ...parts, docId: '' };
   if (typeof value === 'string' || typeof value === 'number') {
     const ms = typeof value === 'number' ? value : Date.parse(value);
     if (Number.isFinite(ms)) return watermarkFromValue(new Date(ms));
   }
   return null;
+}
+
+/** Par composto (`updatedAt`, docId) de um documento, ou null. */
+export function watermarkFromDoc(doc: WatermarkDoc): InvestmentWatermark | null {
+  if (!doc || !isValidCursorDocId(doc.id) || !doc.id) return null;
+  const wm = watermarkFromValue(doc.updatedAt);
+  return wm ? { ...wm, docId: doc.id } : null;
+}
+
+/**
+ * Ordem de docId do Firestore é por bytes UTF-8 do id; comparar por
+ * code unit UTF-16 divergiria em id com caractere fora do BMP/acentuado
+ * e o cursor poderia pular/relêr documento no mesmo instante.
+ */
+function compareDocIds(a: string, b: string): number {
+  if (a === b) return 0;
+  const encoder = new TextEncoder();
+  const bytesA = encoder.encode(a);
+  const bytesB = encoder.encode(b);
+  const length = Math.min(bytesA.length, bytesB.length);
+  for (let i = 0; i < length; i++) {
+    if (bytesA[i] !== bytesB[i]) return bytesA[i] < bytesB[i] ? -1 : 1;
+  }
+  return bytesA.length < bytesB.length ? -1 : 1;
 }
 
 export function compareWatermarks(
@@ -439,7 +513,7 @@ export function compareWatermarks(
 ): number {
   if (a.seconds !== b.seconds) return a.seconds < b.seconds ? -1 : 1;
   if (a.nanoseconds !== b.nanoseconds) return a.nanoseconds < b.nanoseconds ? -1 : 1;
-  return 0;
+  return compareDocIds(a.docId ?? '', b.docId ?? '');
 }
 
 export function watermarksEqual(
@@ -450,44 +524,29 @@ export function watermarksEqual(
   return compareWatermarks(a, b) === 0;
 }
 
-function subtractOverlap(wm: InvestmentWatermark): InvestmentWatermark {
-  const overlapNs = WATERMARK_OVERLAP_MS * 1_000_000;
-  let { seconds, nanoseconds } = wm;
-  nanoseconds -= overlapNs;
-  while (nanoseconds < 0) {
-    seconds -= 1;
-    nanoseconds += 1_000_000_000;
-  }
-  // Nunca abaixo do epoch: cursor negativo seria rejeitado na leitura
-  // do cache e viraria "corrupção" a cada abertura.
-  if (seconds < 0) return { seconds: 0, nanoseconds: 0 };
-  return { seconds, nanoseconds };
-}
-
 export interface AdvanceWatermarkOptions {
   /** Epoch ms de referência do teto anti-futuro (injetável p/ teste). */
   now?: number;
   maxFutureSkewMs?: number;
   /**
-   * Reconciliação completa: `updatedAtValues` é o conjunto
-   * AUTORITATIVO inteiro, então o cursor é resetado a partir dele —
-   * pode regredir (documento de maior `updatedAt` apagado de verdade,
-   * cursor envenenado) ou virar null (coleção vazia/sem `updatedAt`
-   * são). Sem reset, o avanço é monotônico sobre o subconjunto que a
-   * query de watermark devolveu.
+   * Reconciliação completa: `docs` é o conjunto AUTORITATIVO inteiro,
+   * então o cursor é resetado a partir dele — pode regredir (documento
+   * mais adiante apagado de verdade, cursor envenenado) ou virar null
+   * (coleção vazia/sem `updatedAt` são). Sem reset, o avanço é
+   * monotônico sobre o subconjunto que a query de watermark devolveu.
    */
   reset?: boolean;
 }
 
-/** Maior `updatedAt` são (válido, > epoch, dentro do teto) ou null. */
+/** Par composto são mais adiante (válido, > epoch, dentro do teto) ou null. */
 function maxSaneWatermark(
-  updatedAtValues: readonly unknown[],
+  docs: readonly WatermarkDoc[],
   now: number,
   maxFutureSkewMs: number
 ): InvestmentWatermark | null {
   let max: InvestmentWatermark | null = null;
-  for (const value of updatedAtValues) {
-    const wm = watermarkFromValue(value);
+  for (const doc of docs) {
+    const wm = watermarkFromDoc(doc);
     if (!wm || !isValidCursorWatermark(wm)) continue;
     // Futuro além do teto: ignora o candidato em vez de clampar —
     // clampar para agora+skew esconderia escritas reais dos próximos
@@ -499,10 +558,15 @@ function maxSaneWatermark(
 }
 
 /**
- * Avança o cursor a partir dos `updatedAt` de um snapshot confirmado
- * pelo servidor (quem chama garante isso; snapshot de cache/pendente
- * nunca avança). Sem candidato maior que o cursor atual, devolve o
- * próprio cursor — é o que torna a abertura sem mudanças estável.
+ * Avança o cursor composto a partir dos documentos de um snapshot
+ * confirmado pelo servidor (quem chama garante isso; snapshot de
+ * cache/pendente nunca avança). Sem folga: o cursor é exatamente o par
+ * (`updatedAt`, docId) mais adiante, e o `startAfter` da próxima
+ * abertura exclui esse documento e todos os anteriores — inclusive os
+ * do mesmo instante com docId menor — sem esconder documento do mesmo
+ * instante com docId maior gravado depois. Sem candidato mais adiante
+ * que o cursor atual, devolve o próprio cursor (normalizado) — é o que
+ * torna a abertura sem mudanças estável e sem releitura.
  *
  * Teto anti-futuro: candidato além de `now + skew` não avança nada.
  * Cursor atual já envenenado (futuro/malformado) perde o piso
@@ -513,30 +577,24 @@ function maxSaneWatermark(
  */
 export function advanceWatermark(
   cursor: InvestmentWatermark | null,
-  updatedAtValues: readonly unknown[],
+  docs: readonly WatermarkDoc[],
   options: AdvanceWatermarkOptions = {}
 ): InvestmentWatermark | null {
   const now = options.now ?? Date.now();
   const maxFutureSkewMs = options.maxFutureSkewMs ?? WATERMARK_MAX_FUTURE_SKEW_MS;
-  const max = maxSaneWatermark(updatedAtValues, now, maxFutureSkewMs);
-  if (options.reset) {
-    if (!max) return null;
-    const reset = subtractOverlap(max);
-    return isValidCursorWatermark(reset) ? reset : null;
-  }
+  const max = maxSaneWatermark(docs, now, maxFutureSkewMs);
+  if (options.reset) return max;
   const floor =
-    cursor &&
-    (isLegacyEpochCursor(cursor) ||
-      (isValidCursorWatermark(cursor) && !isFutureWatermark(cursor, now, maxFutureSkewMs)))
-      ? cursor
-      : null;
+    cursor && isLegacyEpochCursor(cursor)
+      ? LEGACY_EPOCH_CURSOR
+      : cursor &&
+          isValidCursorWatermark(cursor) &&
+          !isFutureWatermark(cursor, now, maxFutureSkewMs)
+        ? normalizeWatermarkCursor(cursor)
+        : null;
   if (!max) return floor;
-  const next = subtractOverlap(max);
-  if (floor && compareWatermarks(next, floor) <= 0) return floor;
-  // Cursor resultante no epoch (max dentro da folga) não é cursor de
-  // verdade: mantém o piso (epoch sentinela ou null, que força sync
-  // completa) em vez de inventar um cursor real no epoch.
-  return isValidCursorWatermark(next) ? next : floor;
+  if (floor && compareWatermarks(max, floor) <= 0) return floor;
+  return max;
 }
 
 /**
@@ -545,10 +603,10 @@ export function advanceWatermark(
  * É o que cura cursor envenenado/futuro e coleção que esvaziou.
  */
 export function resetWatermarkForReconciliation(
-  updatedAtValues: readonly unknown[],
+  docs: readonly WatermarkDoc[],
   options: Omit<AdvanceWatermarkOptions, 'reset'> = {}
 ): InvestmentWatermark | null {
-  return advanceWatermark(null, updatedAtValues, { ...options, reset: true });
+  return advanceWatermark(null, docs, { ...options, reset: true });
 }
 
 export type InvestmentSyncMode = 'full' | 'watermark';
@@ -578,7 +636,8 @@ export interface InvestmentSyncPlan {
  *   reconciliação em dia => watermark desde o epoch: legado já
  *   cacheado não força sync completa a cada abertura, e documento
  *   que ganhar `updatedAt` entra pela query;
- * - com cursor são e reconciliação em dia => só `updatedAt > cursor`.
+ * - com cursor são e reconciliação em dia => só depois do par
+ *   composto (`updatedAt`, docId) do cursor (`startAfter`).
  * O cursor é revalidado aqui (não só na leitura do disco) para meta
  * montada em memória com cursor envenenado também cair em recuperação.
  * O epoch sentinela em memória não é corrupção.
@@ -601,7 +660,8 @@ export function planInvestmentSync(
   ) {
     return { mode: 'full', reason: 'corrupt-cursor', cursor: null };
   }
-  if (options.forceFull) return { mode: 'full', reason: 'manual', cursor: meta.cursor };
+  if (options.forceFull)
+    return { mode: 'full', reason: 'manual', cursor: normalizeWatermarkCursor(meta.cursor) };
   if (!meta.hasCache) return { mode: 'full', reason: 'no-cache', cursor: null };
   const reconciliationDue =
     meta.lastFullSyncAt === null ||
@@ -617,9 +677,9 @@ export function planInvestmentSync(
     return { mode: 'full', reason: 'legacy-no-cursor', cursor: null };
   }
   if (reconciliationDue) {
-    return { mode: 'full', reason: 'periodic', cursor: meta.cursor };
+    return { mode: 'full', reason: 'periodic', cursor: normalizeWatermarkCursor(meta.cursor) };
   }
-  return { mode: 'watermark', reason: 'watermark', cursor: meta.cursor };
+  return { mode: 'watermark', reason: 'watermark', cursor: normalizeWatermarkCursor(meta.cursor) };
 }
 
 /** Documento excluído (tombstone): fora da tela/cache, mas avança cursor. */
@@ -929,7 +989,8 @@ function loadCollection<T extends { id: string; userId: string }>(
       // Cursor sem reconciliação válida que o sustente não é confiável.
       corruption = 'invalid-cursor';
     } else {
-      cursor = parsed.cursor;
+      // Legado sem docId migra para docId '' (ver cabeçalho).
+      cursor = normalizeWatermarkCursor(parsed.cursor);
     }
   } else if (parsed.lastFullSyncAt !== null && parsed.lastFullSyncAt !== undefined && lastFullSyncAt === null) {
     corruption = 'invalid-cursor';
@@ -1040,7 +1101,7 @@ export function saveInvestmentCacheCollection(
       isValidCursorWatermark(options.cursor) &&
       !isFutureWatermark(options.cursor, now) &&
       lastFullSyncAt !== null
-        ? options.cursor
+        ? normalizeWatermarkCursor(options.cursor)
         : null;
     const payload: CachePayload = {
       version: CACHE_PAYLOAD_VERSION,
