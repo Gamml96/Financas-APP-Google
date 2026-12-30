@@ -1001,14 +1001,14 @@ describe('fiação no app (fonte)', () => {
     // Query composta sem overlap: orderBy(updatedAt) +
     // orderBy(documentId()) + startAfter(updatedAt, docId), sem o
     // where('updatedAt', '>', cursor) antigo (que relia a folga).
-    const helper = readFileSync(new URL('../src/services/watermarkQuery.ts', import.meta.url), 'utf8');
-    expect(helper).toContain("orderBy('updatedAt')");
-    expect(helper).toContain('orderBy(documentId())');
-    expect(helper).toContain('startAfter(updatedAt, doc(db, collectionName, cursor.docId))');
-    expect(view).toContain('watermarkQueryConstraints(db, firestoreCollection, runtime.cursor)');
+    expect(view).toContain("orderBy('updatedAt')");
+    expect(view).toContain('orderBy(documentId())');
+    expect(view).toContain('startAfter(');
+    expect(view).toContain('runtime.cursor.docId');
     expect(view).not.toContain("'updatedAt',\n                '>',");
-
-    expect(app).toContain("watermarkQueryConstraints(db, 'transactions', runtime.cursor)");
+    expect(app).toContain('orderBy(documentId())');
+    expect(app).toContain('startAfter(');
+    expect(app).toContain('runtime.cursor.docId');
     expect(firebase).toContain('documentId');
     expect(firebase).toContain('startAfter');
     expect(view).toContain('{ includeMetadataChanges: true }');

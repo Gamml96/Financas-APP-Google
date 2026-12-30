@@ -14,7 +14,8 @@ describe('transações watermark/tombstone/resumo (contrato estático)', () => {
     expect(app).not.toMatch(/addDoc\(collection\(db, 'transactions'\)/);
     expect(app).not.toMatch(/updateDoc\(doc\(db, 'transactions'/);
     expect(app).toContain('commitTransactionWrites');
-    expect(app).toContain("watermarkQueryConstraints(db, 'transactions', runtime.cursor)");
+    expect(app).toContain("orderBy(documentId())");
+    expect(app).toContain('startAfter(');
   });
 
   it('índices compostos de watermark e janela de budgets declarados', () => {

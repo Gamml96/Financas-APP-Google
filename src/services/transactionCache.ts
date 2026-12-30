@@ -7,7 +7,7 @@
  * payload vive em IndexedDB (sem o teto ~5 MB do localStorage) em vez
  * de localStorage. A economia de leitura cobrada vem da query de
  * watermark composto (`userId == uid + orderBy('updatedAt') +
- * orderBy(documentId()) + startAfter(cursor.updatedAt, doc(db, coleção, cursor.docId))`)
+ * orderBy(documentId()) + startAfter(cursor.updatedAt, cursor.docId)`)
  * depois da primeira sincronização completa; o cache sozinho só
  * hidrata/offline.
  *
