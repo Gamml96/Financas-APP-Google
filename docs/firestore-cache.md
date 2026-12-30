@@ -22,7 +22,7 @@ Depois da primeira sincronização completa, cada coleção é ouvida com:
 
 ```
 where('userId', '==', uid) + orderBy('updatedAt') + orderBy(documentId())
-  + startAfter(cursor.updatedAt, doc(db, coleção, cursor.docId))
+  + startAfter(cursor.updatedAt, cursor.docId)
 ```
 
 - O **cursor** é o par composto (`updatedAt`, docId) do documento
@@ -34,7 +34,7 @@ where('userId', '==', uid) + orderBy('updatedAt') + orderBy(documentId())
   usuário/coleção no cache local (`src/services/investmentCache.ts`,
   payload v2 com itens + cursor + data da última reconciliação).
   Cursor legado salvo sem docId migra com `docId: ''`
-  (`startAt(ts)` relê uma única vez os documentos daquele
+  (`startAfter(ts, '')` relê uma única vez os documentos daquele
   instante exato) e o avanço seguinte grava o par exato.
 - Reabrir cobra só os documentos alterados desde o cursor (mínimo de
   1 leitura por query vazia; são 2 queries). Query com um único campo
@@ -44,7 +44,7 @@ where('userId', '==', uid) + orderBy('updatedAt') + orderBy(documentId())
   watermark na mesma sessão. Se a reconciliação não acha nenhum
   documento com `updatedAt` são (só legados, ou coleção vazia), não há
   cursor para nascer: persiste a marca `cursorlessReconciled` e as
-  aberturas seguintes ouvem watermark desde o epoch (`startAt(epoch)`)
+  aberturas seguintes ouvem watermark desde o epoch (`startAfter(epoch, '')`)
   com a reconciliação em dia — legado já cacheado não força sync
   completa a cada abertura. Documentos legados sem `updatedAt` já
   cacheados continuam válidos: toda escrita atual carimba `updatedAt`

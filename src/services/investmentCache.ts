@@ -7,7 +7,7 @@
  *    sincronização completa, o listener de cada coleção
  *    (`investments`/`investmentOperations`) ouve só
  *    `where('userId','==',uid) + orderBy('updatedAt') +
- *    orderBy(documentId()) + startAfter(cursor.updatedAt, doc(db, coleção, cursor.docId))`.
+ *    orderBy(documentId()) + startAfter(cursor.updatedAt, cursor.docId)`.
  *    O cursor é o par (`updatedAt`, docId) do documento confirmado pelo
  *    servidor mais adiante nessa ordem, salvo por usuário/coleção junto
  *    do cache local. Sem folga/overlap: documento no mesmo instante do
@@ -15,7 +15,7 @@
  *    os anteriores no mesmo instante não são relidos a cada abertura.
  *    Reabrir a tela cobra só os documentos alterados desde o cursor
  *    (mínimo de 1 leitura por query), não a coleção inteira. Cursor
- *    legado salvo sem docId migra com `docId: ''`: `startAt(ts)`
+ *    legado salvo sem docId migra com `docId: ''`: `startAfter(ts, '')`
  *    relê uma única vez os documentos daquele instante exato (o cursor
  *    antigo já era o maior `updatedAt` menos 100 ms) e o avanço seguinte
  *    grava o par composto exato.
@@ -46,7 +46,7 @@
  * só de legados, ou vazia), não há cursor para nascer — sem marca
  * explícita, toda abertura repetiria a sync completa para sempre.
  * Nesse caso persiste `cursorlessReconciled` e a abertura seguinte
- * ouve watermark desde o epoch (`startAt(epoch)`): os legados já
+ * ouve watermark desde o epoch (`startAfter(epoch, '')`): os legados já
  * cacheados ficam, e qualquer escrita atual (app com
  * `serverTimestamp()`, API v1) carimba `updatedAt` e entra por essa
  * query, avançando o cursor de verdade. O que escapar (legado
@@ -184,7 +184,7 @@ export const FULL_RECONCILIATION_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 export const WATERMARK_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 /**
  * Cursor-sentinela da coleção reconciliada sem nenhum `updatedAt`
- * (só legados/vazia): a query vira `startAt(epoch)`, que devolve
+ * (só legados/vazia): a query vira `startAfter(epoch, '')`, que devolve
  * qualquer documento que ganhe `updatedAt` daqui em diante sem reler
  * os legados já cacheados. Não é cursor de verdade: nunca persiste
  * (o payload guarda `cursor: null` + `cursorlessReconciled`) e some

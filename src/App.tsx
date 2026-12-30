@@ -16,7 +16,6 @@ import { TransactionList } from './components/TransactionList';
 import { BottomNav, ErrorBoundary, LazyFallback, Logo } from './components/layout';
 import { SummaryCard } from './components/ui';
 import { OperationType, Timestamp, User, addDoc, auth, collection, db, deleteDoc, doc, documentId, getDoc, getDocs, handleFirestoreError, increment, limit, onAuthStateChanged, onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, signInWithGoogle, startAfter, updateDoc, where, writeBatch } from './firebase';
-import { watermarkQueryConstraints } from './services/watermarkQuery';
 import { signOut } from 'firebase/auth';
 import { clearIndexedDbPersistence, terminate, waitForPendingWrites } from 'firebase/firestore';
 import { advanceWatermark, classifyInvestmentSyncError, initialInvestmentSyncState, isLegacyEpochCursor, transitionInvestmentSync, watermarksEqual, LEGACY_EPOCH_CURSOR, type InvestmentSyncState, type InvestmentWatermark } from './services/investmentCache';
@@ -770,7 +769,12 @@ function AppContent() {
           ? query(
               collection(db, 'transactions'),
               where('userId', '==', uid),
-              ...watermarkQueryConstraints(db, 'transactions', runtime.cursor)
+              orderBy('updatedAt'),
+              orderBy(documentId()),
+              startAfter(
+                new Timestamp(runtime.cursor.seconds, runtime.cursor.nanoseconds),
+                runtime.cursor.docId ?? ''
+              )
             )
           : query(collection(db, 'transactions'), where('userId', '==', uid));
       let firstServerSnapshot = true;
