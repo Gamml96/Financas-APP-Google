@@ -338,6 +338,10 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
     e reenvie o lote inteiro.
   - A ordem importa: venda/ajuste validam contra o histórico mais o que
     veio antes no mesmo lote (compra antes da venda no lote conta).
+  - A deduplicação por `externalId` tem orçamento de leituras: lote com
+    tombstones/duplicados legados demais responde
+    `413 quota-budget-exceeded` sem gravar — divida o lote ou limpe os
+    tombstones antigos e reenvie.
   - Resposta: `total`, `created`, `duplicates`, `createdIds`,
     `duplicateIds`, `results[]` por item (`index`, `investmentId`,
     `externalId`, `status: "created"|"duplicate"`, `operationId`) e

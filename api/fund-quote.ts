@@ -30,6 +30,12 @@ import { authorizeMarketRequest } from './_lib/sessionAuth.js';
 export const config = { maxDuration: 45 };
 
 const MAX_BATCH = 20;
+/**
+ * Piso de data: sem ele, variar datas antigas (1900-01, 1900-02...)
+ * forçava download/404 da CVM e leitura do cache mês a mês. Informe
+ * diário útil para o app não vai antes disto.
+ */
+export const FUND_QUOTE_MIN_DATE = '2005-01-01';
 
 function firstString(value: string | string[] | undefined): string {
   if (Array.isArray(value)) return value[0] || '';
@@ -64,6 +70,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
     if (dateParam > todayIso) {
       return res.status(400).json({ error: 'future-date' });
+    }
+    if (dateParam < FUND_QUOTE_MIN_DATE) {
+      return res.status(400).json({ error: 'date-before-floor', minDate: FUND_QUOTE_MIN_DATE });
     }
   }
 
@@ -106,6 +115,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
     const quote = await getFundQuote({ cnpj, date: dateParam || null, subclass });
     if (!quote) {
+      // 404 cacheável no cliente: repetir CNPJ/data sem cota não pode
+      // custar CVM+Firestore toda vez. Histórico é imutável (1 dia);
+      // mês corrente pode publicar depois (1 hora).
+      res.setHeader(
+        'Cache-Control',
+        dateParam && dateParam < todayIso.slice(0, 8) + '01'
+          ? 'private, max-age=86400'
+          : 'private, max-age=3600'
+      );
       return res.status(404).json({ error: 'quote-not-found' });
     }
     if (dateParam && dateParam < todayIso) {

@@ -1,8 +1,9 @@
-import { Timestamp, auth, collection, db, deleteDoc, doc, getDocs, limit, query, setDoc } from '../firebase';
+import { Timestamp, auth, collection, db, doc, getDocs, limit, query, setDoc } from '../firebase';
 import { ADMIN_EMAIL, APP_ICON } from '../lib/appShared';
 import { API_SCOPES, type ApiKeySummary, type CreatedApiKey, DEFAULT_API_SCOPES, createApiKey, listApiKeys, revokeApiKey } from '../services/apiKeys';
 import { type PushStatus } from '../services/pushNotifications';
 import { clampReminderDays } from '../services/quotaGuards';
+import { sessionHeaders } from '../services/sessionHeaders';
 import { type AllowedUser, type UserProfile, type UserProfileUpdate } from '../types';
 import { cn } from '../utils/cn';
 import { AlertTriangle, Bell, Bot, Calendar, Check, Copy, Download, Key, Landmark, Loader2, RefreshCcw, Trash2, User as UserIcon } from 'lucide-react';
@@ -614,7 +615,13 @@ export function AllowedUsersManager() {
 
   const handleRemoveUser = async (userEmail: string) => {
     try {
-      await deleteDoc(doc(db, 'allowed_users', userEmail));
+      // Servidor: sair da whitelist revoga chaves de API e limpa push,
+      // não só apaga o documento allowed_users.
+      const response = await fetch(
+        `/api/v1/admin/allowed-users/${encodeURIComponent(userEmail)}`,
+        { method: 'DELETE', headers: await sessionHeaders() }
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       setAllowedUsers((prev) => prev.filter((u) => u.id !== userEmail));
     } catch (error) {
       console.error("Erro ao remover usuário:", error);

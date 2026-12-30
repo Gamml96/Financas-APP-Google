@@ -117,6 +117,7 @@ import {
 } from './_lib/derivatives.js';
 import { isValidBrokerId, normalizeBrokerFees } from './_lib/brokerFees.js';
 import {
+  ADMIN_EMAIL,
   SessionAuthError,
   getServerAdmin,
   isCrossProjectEnvironment,
@@ -127,6 +128,9 @@ import {
   AUTH_CACHE_TTL_MS,
   AUTH_NEGATIVE_CACHE_TTL_MS,
   LocalRateLimiter,
+  PREAUTH_IP_LIMIT_PER_MINUTE,
+  PREAUTH_MISS_GLOBAL_LIMIT_PER_MINUTE,
+  PREAUTH_MISS_IP_LIMIT_PER_MINUTE,
   SESSION_RATE_LIMIT_PER_MINUTE,
   TtlCache,
 } from './_lib/apiQuota.js';
@@ -217,6 +221,7 @@ const DEFAULT_CATEGORIES: Array<{ name: string; type: 'income' | 'expense' | 'bo
 
 interface AuthInfo {
   uid: string;
+  email?: string;
   kind: 'key' | 'session';
   keyId?: string;
   label?: string;
@@ -508,6 +513,7 @@ function extractToken(req: VercelRequest): string {
  */
 interface CachedApiKey {
   uid: string;
+  ownerEmail: string;
   label?: string;
   hint: string;
   scopes: Scope[];
@@ -528,6 +534,23 @@ const localRateLimiter = new LocalRateLimiter();
 function forgetCachedApiKey(keyId: string): void {
   apiKeyCache.delete(keyId);
   apiKeyNegativeCache.delete(keyId);
+}
+
+/**
+ * Dono da chave ainda está na whitelist? Positivo cacheado 5 min por
+ * processo; negativo nunca (reentrar na lista vale na hora). Admin
+ * dispensa. Sem isto, sair da whitelist não revogava a chave de API:
+ * ela seguia lendo/escrevendo fora do app.
+ */
+const ownerWhitelistCache = new TtlCache<boolean>(1_000);
+async function isKeyOwnerAllowed(db: Firestore, ownerEmail: string): Promise<boolean> {
+  const email = ownerEmail.trim().toLowerCase();
+  if (!email) return false;
+  if (email === ADMIN_EMAIL) return true;
+  if (ownerWhitelistCache.get(email)) return true;
+  const snap = await db.collection('allowed_users').doc(email).get();
+  if (snap.exists) ownerWhitelistCache.set(email, true, 5 * 60 * 1000);
+  return snap.exists;
 }
 
 /** Último uso conhecido: memória desta instância ou valor legado. */
@@ -570,6 +593,18 @@ async function authenticate(req: VercelRequest, db: Firestore): Promise<AuthInfo
 
     const [, keyId, secret] = match;
 
+    // Pré-auth: sem isto, variar keyId/segredo queimava 1 leitura do
+    // Firestore (cache miss) + 1 scrypt por requisição, sem teto.
+    const clientIp =
+      firstHeader(req.headers['x-forwarded-for']).split(',')[0].trim() ||
+      req.socket?.remoteAddress ||
+      'unknown';
+    const preAuth = localRateLimiter.consume(
+      `preauth-ip:${clientIp}`,
+      PREAUTH_IP_LIMIT_PER_MINUTE
+    );
+    if (!preAuth.allowed) throw rateLimitedError(preAuth);
+
     // Sem leitura nem escrita no Firestore no caminho quente: cache
     // positivo (30 s) + contador local. Só o cache miss lê 1 documento.
     // Tradeoff de revogação entre instâncias: docs/api-quota.md.
@@ -577,6 +612,19 @@ async function authenticate(req: VercelRequest, db: Firestore): Promise<AuthInfo
     if (!cached) {
       const refused = apiKeyNegativeCache.get(keyId);
       if (refused) throw new ApiError(401, 'invalid-key', refused);
+
+      // Cache miss é quem lê o Firestore: teto próprio por IP e global
+      // nesta instância, antes da leitura.
+      const missIp = localRateLimiter.consume(
+        `preauth-miss-ip:${clientIp}`,
+        PREAUTH_MISS_IP_LIMIT_PER_MINUTE
+      );
+      if (!missIp.allowed) throw rateLimitedError(missIp);
+      const missGlobal = localRateLimiter.consume(
+        'preauth-miss-global',
+        PREAUTH_MISS_GLOBAL_LIMIT_PER_MINUTE
+      );
+      if (!missGlobal.allowed) throw rateLimitedError(missGlobal);
 
       const snap = await db.collection('apiKeys').doc(keyId).get();
       if (!snap.exists) {
@@ -596,8 +644,18 @@ async function authenticate(req: VercelRequest, db: Firestore): Promise<AuthInfo
         );
         throw new ApiError(401, 'invalid-key', 'Chave de API revogada.');
       }
+      let ownerEmail =
+        typeof data.ownerEmail === 'string' ? data.ownerEmail.toLowerCase() : '';
+      if (!ownerEmail && data.uid) {
+        // Chave legada sem ownerEmail: resolve pelo perfil (1 leitura
+        // só no cache miss; depois fica na ficha cacheada).
+        const profile = await db.collection('users').doc(String(data.uid)).get();
+        const profileEmail = profile.data()?.email;
+        ownerEmail = typeof profileEmail === 'string' ? profileEmail.toLowerCase() : '';
+      }
       cached = {
         uid: String(data.uid || ''),
+        ownerEmail,
         label: typeof data.label === 'string' ? data.label : undefined,
         hint: typeof data.hint === 'string' ? data.hint : '',
         scopes: Array.isArray(data.scopes)
@@ -628,6 +686,18 @@ async function authenticate(req: VercelRequest, db: Firestore): Promise<AuthInfo
       // Segredo errado não envenena o cache: a chave legítima segue
       // autenticando sem reler o Firestore.
       throw new ApiError(401, 'invalid-key', 'Chave de API inválida.');
+    }
+
+    if (!(await isKeyOwnerAllowed(db, cached.ownerEmail))) {
+      // Saiu da whitelist: revoga a chave de verdade, não só recusa.
+      await db
+        .collection('apiKeys')
+        .doc(keyId)
+        .set({ revoked: true, revokedAt: Timestamp.now() }, { merge: true })
+        .catch(() => undefined);
+      forgetCachedApiKey(keyId);
+      apiKeyNegativeCache.set(keyId, 'Chave de API revogada.', AUTH_NEGATIVE_CACHE_TTL_MS);
+      throw new ApiError(403, 'not-allowed', 'Esta conta não está autorizada a usar o Vidi.');
     }
 
     const decision = localRateLimiter.consume(`key:${keyId}`, cached.limitPerMinute);
@@ -663,6 +733,7 @@ async function authenticate(req: VercelRequest, db: Firestore): Promise<AuthInfo
     if (!decision.allowed) throw rateLimitedError(decision);
     return {
       uid: session.uid,
+      email: session.email,
       kind: 'session',
       scopes: [...ALL_SCOPES],
       rate: {
@@ -3803,8 +3874,9 @@ interface ExternalIdLookup {
 
 /**
  * Dedup pontual de UM externalId dentro do ativo (query com índice
- * userId+investmentId+externalId, sem limit (tombstones legados não
- * podem esconder a operação viva fora de uma janela arbitrária)). Pega legado (id
+ * userId+investmentId+externalId). Limit = orçamento+1: tombstones
+ * legados não escondem a operação viva dentro do orçamento, e acima
+ * dele a rota recusa (413) em vez de varrer sem teto. Pega legado (id
  * aleatório) e determinístico, pois os dois gravam o campo externalId.
  */
 async function findOperationByExternalId(
@@ -3818,7 +3890,15 @@ async function findOperationByExternalId(
     .where('userId', '==', uid)
     .where('investmentId', '==', investmentId)
     .where('externalId', '==', externalId)
+    .limit(API_QUOTA_BUDGETS.operationsDedupReads + 1)
     .get();
+  if (snap.size > API_QUOTA_BUDGETS.operationsDedupReads) {
+    throw new ApiError(
+      413,
+      'quota-budget-exceeded',
+      'Deduplicação excedeu o orçamento de leituras; limpe tombstones antigos e tente de novo.'
+    );
+  }
   const lookup: ExternalIdLookup = {
     liveByKey: new Map(),
     tombstonedDeterministicIds: new Map(),
@@ -3854,22 +3934,49 @@ async function findOperationsByExternalIds(
     docsRead: 0,
   };
   const wanted = new Set(pairs.map((pair) => operationDedupKey(pair.investmentId, pair.externalId)));
-  const distinctExternalIds = [...new Set(pairs.map((pair) => pair.externalId))];
-  for (const chunk of chunkArray(distinctExternalIds, FIRESTORE_IN_CHUNK)) {
+  // Agrupa por ativo: query userId+investmentId+externalId in não lê
+  // o mesmo externalId em outros ativos, e o limit cumulativo impõe o
+  // orçamento de dedup do lote inteiro (antes: sem limit, tombstones/
+  // duplicados legados faziam a leitura crescer sem teto).
+  const externalIdsByAsset = new Map<string, Set<string>>();
+  for (const pair of pairs) {
+    let set = externalIdsByAsset.get(pair.investmentId);
+    if (!set) externalIdsByAsset.set(pair.investmentId, (set = new Set()));
+    set.add(pair.externalId);
+  }
+  for (const [investmentId, externalIds] of externalIdsByAsset) {
+   for (const chunk of chunkArray([...externalIds], FIRESTORE_IN_CHUNK)) {
+    const remaining = API_QUOTA_BUDGETS.operationsDedupReads - lookup.docsRead;
+    if (remaining <= 0) {
+      throw new ApiError(
+        413,
+        'quota-budget-exceeded',
+        'Deduplicação do lote excedeu o orçamento de leituras; divida o lote ou limpe tombstones antigos.'
+      );
+    }
     const snap = await db
       .collection('investmentOperations')
       .where('userId', '==', uid)
+      .where('investmentId', '==', investmentId)
       .where('externalId', 'in', chunk)
+      .limit(remaining + 1)
       .get();
+    if (snap.size > remaining) {
+      throw new ApiError(
+        413,
+        'quota-budget-exceeded',
+        'Deduplicação do lote excedeu o orçamento de leituras; divida o lote ou limpe tombstones antigos.'
+      );
+    }
     lookup.docsRead += Math.max(1, snap.size);
     for (const doc of snap.docs) {
       const data = doc.data();
-      const investmentId = String(data.investmentId || '');
+      const docInvestmentId = String(data.investmentId || '');
       const externalId = typeof data.externalId === 'string' ? data.externalId : '';
-      const key = operationDedupKey(investmentId, externalId);
+      const key = operationDedupKey(docInvestmentId, externalId);
       if (!wanted.has(key)) continue;
       if (isTombstoned(data)) {
-        if (doc.id === deterministicOperationId(uid, investmentId, externalId)) {
+        if (doc.id === deterministicOperationId(uid, docInvestmentId, externalId)) {
           lookup.tombstonedDeterministicIds.set(doc.id, doc.updateTime);
         }
         continue;
@@ -3878,6 +3985,7 @@ async function findOperationsByExternalIds(
         lookup.liveByKey.set(key, hydrateOperation(doc.id, data));
       }
     }
+   }
   }
   return lookup;
 }
@@ -6360,6 +6468,7 @@ async function handleCreateKey(
 
   await db.collection('apiKeys').doc(keyId).set({
     uid: auth.uid,
+    ownerEmail: (auth.email || '').toLowerCase(),
     label,
     hint: `vidi_${keyId}_…${secret.slice(-4)}`,
     salt,
@@ -6403,6 +6512,58 @@ async function handleRevokeKey(
   // AUTH_CACHE_TTL_MS (tradeoff em docs/api-quota.md).
   forgetCachedApiKey(id);
   ok(res, 200, { revoked: true, id });
+}
+
+/**
+ * DELETE /admin/allowed-users/:email (só admin, sessão): sair da
+ * whitelist revoga tudo — apaga allowed_users, revoga as chaves de API
+ * do usuário e limpa as assinaturas de push. Antes era só deleteDoc no
+ * cliente: chave e push seguiam vivos fora da whitelist.
+ */
+async function handleRemoveAllowedUser(
+  db: Firestore,
+  auth: AuthInfo,
+  rawEmail: string,
+  res: VercelResponse
+): Promise<void> {
+  requireSession(auth);
+  if ((auth.email || '').toLowerCase() !== ADMIN_EMAIL) {
+    throw new ApiError(403, 'not-allowed', 'Só o administrador gerencia a whitelist.');
+  }
+  const email = decodeURIComponent(rawEmail).trim().toLowerCase();
+  if (!email.includes('@')) throw new ApiError(400, 'invalid-request', 'E-mail inválido.');
+  if (email === ADMIN_EMAIL) {
+    throw new ApiError(400, 'invalid-request', 'O administrador não sai da whitelist.');
+  }
+  const usersSnap = await db
+    .collection('users')
+    .where('email', '==', email)
+    .limit(10)
+    .get();
+  const batch = db.batch();
+  batch.delete(db.collection('allowed_users').doc(email));
+  let revokedKeys = 0;
+  let clearedPush = 0;
+  for (const userDoc of usersSnap.docs) {
+    if (userDoc.data()?.pushSubscriptions) {
+      batch.update(userDoc.ref, { pushSubscriptions: null });
+      clearedPush += 1;
+    }
+    const keysSnap = await db
+      .collection('apiKeys')
+      .where('uid', '==', userDoc.id)
+      .where('revoked', '==', false)
+      .limit(100)
+      .get();
+    for (const keyDoc of keysSnap.docs) {
+      batch.update(keyDoc.ref, { revoked: true, revokedAt: Timestamp.now() });
+      forgetCachedApiKey(keyDoc.id);
+      revokedKeys += 1;
+    }
+  }
+  ownerWhitelistCache.delete(email);
+  await batch.commit();
+  ok(res, 200, { removed: email, revokedKeys, clearedPush });
 }
 
 // ---------------------------------------------------------------------------
@@ -6600,6 +6761,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
           }
         }
       }
+    }
+
+    if (resource === 'admin' && id === 'allowed-users' && path[2] && method === 'DELETE') {
+      await handleRemoveAllowedUser(db, auth, path[2], res);
+      return;
     }
 
     if (resource === 'keys') {

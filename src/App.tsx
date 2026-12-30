@@ -162,12 +162,17 @@ function AppContent() {
   const userSummaryRef = useRef<UserSummary | null>(null);
   const [summaryLoadedUid, setSummaryLoadedUid] = useState<string | null>(null);
   const summaryDirtyRef = useRef(false);
+  // Geração do dirty: reconstrução só limpa o dirty que ela mesma viu;
+  // dirty marcado DURANTE a reconstrução (conta mexida, delta pendente)
+  // sobrevive e dispara nova conferência ao fim do voo.
+  const summaryDirtyGenerationRef = useRef(0);
   const summaryRebuildInFlightRef = useRef(false);
   const [summaryDirtyNonce, setSummaryDirtyNonce] = useState(0);
   const [accountsServerReadyUid, setAccountsServerReadyUid] = useState<string | null>(null);
   const [quotaUsage, setQuotaUsage] = useState<QuotaUsage>({ reads: 0, writes: 0 });
   const markSummaryDirty = () => {
     summaryDirtyRef.current = true;
+    summaryDirtyGenerationRef.current += 1;
     setSummaryDirtyNonce((n) => n + 1);
   };
   const recordUsage = (delta: Partial<QuotaUsage>) => {
@@ -1489,9 +1494,12 @@ function AppContent() {
     if (txSync.status !== 'synced') return;
     if (userSummary && !summaryDirtyRef.current) return;
     if (summaryRebuildInFlightRef.current) return;
+    const dirtyGenerationAtStart = summaryDirtyGenerationRef.current;
     const expected = buildUserSummary(uid, accounts, transactions, (userSummary?.revision ?? 0) + 1);
     if (userSummary && userSummaryMatches(userSummary, expected)) {
-      summaryDirtyRef.current = false;
+      if (summaryDirtyGenerationRef.current === dirtyGenerationAtStart) {
+        summaryDirtyRef.current = false;
+      }
       return;
     }
     summaryRebuildInFlightRef.current = true;
@@ -1511,7 +1519,9 @@ function AppContent() {
             reconciledAt: serverTimestamp(),
           });
         });
-        summaryDirtyRef.current = false;
+        if (summaryDirtyGenerationRef.current === dirtyGenerationAtStart) {
+          summaryDirtyRef.current = false;
+        }
         userSummaryRef.current = expected;
         setUserSummary(expected);
         recordUsage({ writes: 1 });
@@ -1522,6 +1532,11 @@ function AppContent() {
         // Mantém dirty: próxima sincronização/escrita tenta de novo.
       } finally {
         summaryRebuildInFlightRef.current = false;
+        // Dirty que chegou em voo: o efeito rodou e saiu pelo guarda
+        // in-flight; sem novo nonce ninguém reconferia.
+        if (summaryDirtyRef.current && summaryDirtyGenerationRef.current !== dirtyGenerationAtStart) {
+          setSummaryDirtyNonce((n) => n + 1);
+        }
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps

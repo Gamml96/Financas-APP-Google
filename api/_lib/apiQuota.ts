@@ -40,6 +40,18 @@ export const AUTH_NEGATIVE_CACHE_TTL_MS = 10_000;
 export const RATE_LIMIT_WINDOW_MS = 60_000;
 /** Sessão do app: teto local generoso, só contra varredura abusiva. */
 export const SESSION_RATE_LIMIT_PER_MINUTE = 240;
+/**
+ * Pré-auth por IP: variar o keyId furava o cache negativo (cada keyId
+ * novo = 1 leitura no Firestore) e o scrypt. Teto por IP antes de
+ * qualquer leitura/verificação, e teto bem menor só para cache miss
+ * (que é quem lê o Firestore) — chave legítima em cache não paga o
+ * teto de miss.
+ */
+export const PREAUTH_IP_LIMIT_PER_MINUTE = 600;
+export const PREAUTH_MISS_IP_LIMIT_PER_MINUTE = 60;
+export const PREAUTH_MISS_GLOBAL_LIMIT_PER_MINUTE = 600;
+/** Endpoints de mercado: teto por usuário (sessão na whitelist). */
+export const MARKET_RATE_LIMIT_PER_MINUTE = 240;
 
 /**
  * Orçamentos de leitura por requisição (documentos retornados pelo
@@ -74,6 +86,8 @@ export const API_QUOTA_BUDGETS = {
   liveTransactionScan: 2_000,
   /** Tombstones varridos na dedup por externalId antes de desistir. */
   externalIdScan: 500,
+  /** Documentos lidos na dedup de operações (unitária ou lote inteiro). */
+  operationsDedupReads: 2_000,
 } as const;
 
 export interface RateLimitDecision {

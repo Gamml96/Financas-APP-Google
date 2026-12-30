@@ -14,6 +14,7 @@
 
 import { X509Certificate, verify as verifySignature, type KeyObject } from 'node:crypto';
 import { createMemoizedAsync } from './singleFlight.js';
+import { LocalRateLimiter, MARKET_RATE_LIMIT_PER_MINUTE } from './apiQuota.js';
 import { cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 
@@ -473,11 +474,22 @@ export type MarketAuthResult =
  * (auditoria, item 5). Custo para quem já está logado: admin 0R; demais
  * 1R de whitelist por processo a cada 5 min (cache acima).
  */
+const marketRateLimiter = new LocalRateLimiter();
+
 export async function authorizeMarketRequest(
   authorizationHeader: string | string[] | undefined
 ): Promise<MarketAuthResult> {
   try {
-    return { ok: true, session: await requireAllowedSession(authorizationHeader) };
+    const session = await requireAllowedSession(authorizationHeader);
+    // Sessão válida variando parâmetros (CNPJ/data/ticker) forçava
+    // download externo + leitura/escrita no cache a cada chamada, sem
+    // teto. Limite local por usuário, como na API v1.
+    const decision = marketRateLimiter.consume(
+      `market:${session.uid}`,
+      MARKET_RATE_LIMIT_PER_MINUTE
+    );
+    if (!decision.allowed) return { ok: false, status: 429, error: 'rate-limited' };
+    return { ok: true, session };
   } catch (error) {
     if (error instanceof SessionAuthError) {
       return { ok: false, status: error.status, error: error.code };

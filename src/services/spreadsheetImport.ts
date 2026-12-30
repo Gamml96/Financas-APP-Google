@@ -26,6 +26,8 @@ export const SPREADSHEET_IMPORT_BATCH_SIZE = 400;
 export const SPREADSHEET_IMPORT_CONFIRM_THRESHOLD = 400;
 
 export interface SpreadsheetImportRow {
+  /** Id do lançamento existente, quando houver (dedup por id determinístico). */
+  id?: string;
   accountId: string;
   amount: number;
   type: string;
@@ -135,9 +137,11 @@ export function planSpreadsheetImport<T extends SpreadsheetImportRow>(
   }
 
   const existingCount = new Map<string, number>();
+  const existingIds = new Set<string>();
   for (const tx of existing) {
     const key = spreadsheetTransactionKey(tx);
     existingCount.set(key, (existingCount.get(key) || 0) + 1);
+    if (tx.id) existingIds.add(tx.id);
   }
 
   const occurrenceByKey = new Map<string, number>();
@@ -151,7 +155,16 @@ export function planSpreadsheetImport<T extends SpreadsheetImportRow>(
       skippedDuplicates += 1;
       continue;
     }
-    writes.push({ id: spreadsheetImportDocId(userId, row, occurrence), row });
+    const id = spreadsheetImportDocId(userId, row, occurrence);
+    // Lançamento importado e depois EDITADO muda de chave de conteúdo,
+    // mas mantém o id determinístico: reimportar o arquivo não pode
+    // sobrescrever a edição nem aplicar o delta do resumo de novo
+    // (contribuição editada + linha original = duplicado no resumo).
+    if (existingIds.has(id)) {
+      skippedDuplicates += 1;
+      continue;
+    }
+    writes.push({ id, row });
   }
 
   return { writes, skippedDuplicates, estimate };

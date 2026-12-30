@@ -47,6 +47,7 @@ import {
 } from './_lib/reminders.js';
 import type { ReminderDoc, StoredSubscription } from './_lib/reminders.js';
 import {
+  ADMIN_EMAIL,
   SessionAuthError,
   assertServerFirestoreProject,
 } from './_lib/sessionAuth.js';
@@ -242,6 +243,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     .collection('users')
     .where('pushSubscriptions', '!=', null)
     .select(
+      'email',
       'pushSubscriptions',
       'reminderTime',
       'reminderDaysBefore',
@@ -254,8 +256,41 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     id: doc.id,
     data: doc.data(),
   }));
-  const { eligible, users, skipped, today, expiredSnoozeIds } = eligibleUsers(userDocs, now);
+  const { eligible: eligibleBeforeWhitelist, users, skipped, today, expiredSnoozeIds } =
+    eligibleUsers(userDocs, now);
   const userRefs = new Map(usersSnap.docs.map((doc) => [doc.id, doc.ref]));
+  // Fora da whitelist não recebe push — e a assinatura é limpa para
+  // não voltar a ser lida toda hora. Admin dispensa a lista.
+  const emailByUid = new Map(
+    userDocs.map((doc) => [doc.id, String(doc.data?.email || '').toLowerCase()])
+  );
+  const toCheck = eligibleBeforeWhitelist.filter(
+    (user) => emailByUid.get(user.id) && emailByUid.get(user.id) !== ADMIN_EMAIL
+  );
+  const allowedSnaps = toCheck.length
+    ? await db.getAll(
+        ...toCheck.map((user) =>
+          db.collection('allowed_users').doc(emailByUid.get(user.id) as string)
+        )
+      )
+    : [];
+  const allowedUids = new Set(
+    toCheck.filter((_, index) => allowedSnaps[index]?.exists).map((user) => user.id)
+  );
+  const eligible = eligibleBeforeWhitelist.filter((user) => {
+    const email = emailByUid.get(user.id);
+    return email === ADMIN_EMAIL || allowedUids.has(user.id);
+  });
+  const removedFromWhitelist = eligibleBeforeWhitelist.filter(
+    (user) => !eligible.includes(user)
+  );
+  if (!isDry && removedFromWhitelist.length) {
+    await Promise.allSettled(
+      removedFromWhitelist.map((user) =>
+        userRefs.get(user.id)?.update({ pushSubscriptions: null })
+      )
+    );
+  }
 
   const summary = {
     date: today,
