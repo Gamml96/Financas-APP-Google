@@ -1,4 +1,4 @@
-# Cache e leituras do Firestore (investimentos)
+# Cache e leituras do Firestore (investimentos e transações)
 
 Motivação: a cota gratuita de leituras estourou em 29/12/2026. A tela de
 investimentos ouvia duas coleções inteiras (`investments` +
@@ -71,6 +71,19 @@ do índice — mas volta a cobrar a coleção inteira a cada abertura até o
 de investimento/operação (`firestore.rules`); publicar junto. (Mesmo
 sem as rules novas o tombstone passa, pois os validadores não têm
 `hasOnly`, mas o certo é publicar.)
+
+O mesmo arquivo declara os demais compostos das consultas reais —
+`transactions(userId, date DESC)` (listener + listagem da API),
+`accounts(userId, createdAt DESC)` e `transactions(userId, dueDate)` /
+`(userId, invoiceDueDate)` (janela do cron de lembretes, filtrada por
+usuário elegível) — e a isenção de campo único de
+`fundQuotaCache.series` (array grande nunca consultado; indexar cada
+elemento é amplificação de escrita). `users.pushSubscriptions` **não**
+é isento de propósito: o cron filtra `pushSubscriptions != null` para
+não varrer todos os usuários de hora em hora e precisa desse índice.
+Publicar índices **antes** do deploy do cron novo: sem
+`transactions(userId, dueDate)`, a query do cron falha com
+`failed-precondition` e nenhum lembrete sai naquela execução.
 
 ## Cache local (localStorage) e sincronização
 
@@ -146,8 +159,8 @@ da query inteira, e é o preço da rede de segurança contra escrita sem
 - É simulação pelo modelo de billing, não medição em produção. O valor
   real depende de o cache local sobreviver (limpeza do navegador, modo
   privado, troca de aparelho/navegador, logout = abertura completa de
-  novo) e de outros listeners do app (transações, contas etc. no
-  `App.tsx`), que ganham o cache persistente mas não têm watermark.
+  novo) e de outros listeners do app (contas, categorias, perfil),
+  que são pequenos e seguem sem watermark.
 - Tombstones acumulam documentos excluídos no Firestore (contam
   armazenamento e entram na reconciliação completa). Sem rotina de
   expurgo por ora; se um dia pesarem, expurgar tombstone antigo exige
@@ -207,10 +220,16 @@ produção):**
 
 - App (auth + Firestore direto do cliente): tudo no projeto de
   preview, cota e dados separados.
-- `/api/history` e `/api/tesouro` (read-only, dados de mercado):
-  aceitam a sessão do preview. A whitelist é lida no Firestore de
-  preview via REST com o próprio token; admin e qualquer sessão de
-  outro projeto exigem `email_verified`.
+- Endpoints internos de mercado (`/api/history`, `/api/tesouro`,
+  `/api/quotes`, `/api/indices`, `/api/fund-quote`, `/api/fund-search`):
+  todos exigem sessão na whitelist (sem token: 401 antes de qualquer
+  download externo ou escrita no cache CVM — fund-quote não é mais
+  escrita pública) e aceitam a sessão do preview. A whitelist é lida no
+  Firestore de preview via REST com o próprio token (cache positivo de
+  5 min por processo; admin não lê whitelist); admin e qualquer sessão
+  de outro projeto exigem `email_verified`. Caches de processo têm
+  single-flight (rajada idêntica = 1 busca externa) e cache negativo
+  curto para ticker/fundo sem preço.
 - `/api/v1`: **bloqueada** com `503 cross-project-blocked` enquanto o
   projeto da sessão diferir do projeto da service account — vale para
   sessão do preview e para chave de API de produção usada contra a URL
@@ -265,3 +284,100 @@ read-only de mercado funciona, o resto bloqueia com 503.
   projeto de preview.
 - Produção sem as `VITE_FIREBASE_*`: comportamento inalterado (config
   versionada, v1 e cache CVM normais).
+
+
+## Transações: watermark + cache IndexedDB + documento resumo
+
+Mesmo desenho dos investimentos, aplicado à coleção `transactions`
+(`src/services/transactionCache.ts` + listener no `App.tsx`):
+
+- **Antes**: listener `userId == uid + orderBy(date desc) + limit(5000)`
+  relia a coleção inteira em toda abertura fria (>30 min), e exclusão
+  era `deleteDoc` físico.
+- **Agora**: primeira abertura/sem cache/reconciliação vencida (7
+  dias)/botão **"Sincronizar tudo"** = sincronização completa
+  (conjunto autoritativo, cursor nasce dela); depois o listener ouve
+  só `userId == uid + updatedAt > cursor`. O conjunto completo fica em
+  memória e em **IndexedDB próprio** (`vidi-transactions-cache-v1`,
+  por usuário; localStorage não aguentaria o histórico), então saldo,
+  faturas, dedup de importação e histórico seguem exatos sem reler a
+  coleção. Datas hidratam como `Date`; item inválido/outro dono
+  descarta o cache inteiro (sync completa), nunca cache parcial com
+  watermark. Logout arma flag anti-flush e apaga o IndexedDB.
+- **Escritas do cliente** passam por um único caminho
+  (`commitTransactionWrites` no `App.tsx`): `updatedAt:
+  serverTimestamp()` em criar/editar/importar (planilha e fatura),
+  exclusão vira **tombstone** (`deletedAt` + `updatedAt`), desfazer
+  ressuscita o mesmo id (`deletedAt: null`). Reset em lotes de 399
+  (antes um batch só, que estourava o teto de 500). Dedup de fatura
+  ignora tombstone (excluído pode ser reimportado).
+- **Índice obrigatório**: `transactions` (`userId` ASC, `updatedAt`
+  ASC) em `firestore.indexes.json` — publicar junto do app. Sem ele,
+  o app cai para sincronização completa temporária com aviso na tela
+  (não quebra, só volta a cobrar a coleção por abertura).
+- **Rules**: `updatedAt`/`deletedAt` de transação e budget com teto
+  anti-futuro (`request.time + 5 min`, igual investimentos); campos
+  reais opcionais validados sem quebrar legado. O validador de budget
+  foi corrigido para o formato que o app sempre gravou
+  (`category`/`amount`/`month`; antes pedia `categoryId`/`limit`).
+
+### Documento resumo por usuário (`userSummaries/{uid}`)
+
+Um documento por usuário (motor compartilhado em
+`api/_lib/userSummary.ts`, reexportado em `src/services/userSummary.ts`),
+atualizado **no mesmo writeBatch** de cada escrita do cliente **e da
+API v1** via delta com
+`increment()` (centavos inteiros): totais, por conta (contagem,
+receita/despesa/líquido, abertos), saldo inicial/data de cada conta e
+`balanceDays` (líquido por conta/dia de efeito no saldo — crédito no
+vencimento, débito aberto fora, pago no `paidAt`). Com isso o saldo
+de hoje é derivável do resumo sozinho, idêntico à soma sobre as
+transações (`balanceFromSummary`, testado), sem reler a coleção.
+
+Conta criada/editada (saldo inicial)/apagada pela API também atualiza
+a entrada `accounts.{id}` no mesmo batch. O dia civil do resumo é
+sempre America/Sao_Paulo (nunca o TZ da lambda/aparelho).
+
+**Reconciliação**: o resumo é reconstruído do conjunto completo
+quando não existe, quando uma escrita não pôde aplicar delta
+(resumo ausente/inválido) e em toda sincronização completa
+(periódica/manual) se divergir. Só com transações e contas
+confirmadas pelo servidor, e a gravação é transacional com checagem
+de `revision` (delta concorrente aborta a reconstrução em vez de ser
+sobrescrito). Rules: só o dono autorizado, mapas com teto de contas.
+
+Limites honestos:
+
+- A tela **não** usa o resumo como fonte do saldo exibido enquanto
+  tiver o conjunto completo em cache; ele é conferência/base para um
+  dia janelar o histórico. Escrita fora do cliente/API (console,
+  cliente antigo) não aplica delta nem carimba `updatedAt`: o resumo
+  e o watermark ficam defasados até a reconciliação (≤7 dias ou
+  manual). Sem resumo válido, cliente e API pulam o delta (nunca
+  resumo parcial por increment) e a reconciliação constrói do
+  conjunto completo.
+- `balanceDays` cresce com dias distintos com lançamento, não com
+  lançamentos; o teto prático é o documento de 1 MiB do Firestore
+  (anos de uso são milhares de chaves pequenas).
+- Tombstones de transação acumulam como os de investimento; o
+  expurgo manual (`scripts/purge-tombstones.mjs`, retenção ≥90 dias)
+  cobre `transactions` também.
+
+### Budgets em janela e orçamento de cota por usuário
+
+- **Budgets**: o listener ouvia todos os meses para sempre; agora ouve
+  a janela do ano do mês filtrado ± 1 ano (`userId + month` entre
+  `YYYY-01` e `YYYY+2-12`, índice composto declarado). Navegar dentro
+  do ano não relê; cruzar o ano relê só a janela nova. Exclusão vira
+  tombstone filtrado na tela. Sem o índice publicado, cai para a
+  query antiga filtrando a janela no cliente.
+- **Orçamento por usuário** (`src/services/quota.ts`): a cota gratuita
+  é do projeto e compartilhada; o app estima o uso do dia neste
+  aparelho (leituras dos listeners/importações, escritas) e compara
+  com um orçamento suave por usuário (10 mil leituras / 4 mil
+  escritas por dia ≈ um quinto da cota gratuita). Importação de
+  planilha e de fatura mostram a estimativa (lançamentos + resumo por
+  lote + eco de leitura) e pedem confirmação explícita a partir de
+  80% do orçamento projetado. É aviso, não bloqueio: outro
+  aparelho/API não entra na estimativa local, e quem corta de verdade
+  continua sendo o Firestore.

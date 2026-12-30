@@ -1,7 +1,8 @@
-import { Timestamp, auth, collection, db, deleteDoc, doc, onSnapshot, setDoc } from '../firebase';
+import { Timestamp, auth, collection, db, deleteDoc, doc, getDocs, limit, query, setDoc } from '../firebase';
 import { ADMIN_EMAIL, APP_ICON } from '../lib/appShared';
 import { API_SCOPES, type ApiKeySummary, type CreatedApiKey, DEFAULT_API_SCOPES, createApiKey, listApiKeys, revokeApiKey } from '../services/apiKeys';
 import { type PushStatus } from '../services/pushNotifications';
+import { clampReminderDays } from '../services/quotaGuards';
 import { type AllowedUser, type UserProfile, type UserProfileUpdate } from '../types';
 import { cn } from '../utils/cn';
 import { AlertTriangle, Bell, Bot, Calendar, Check, Copy, Download, Key, Landmark, Loader2, RefreshCcw, Trash2, User as UserIcon } from 'lucide-react';
@@ -10,7 +11,7 @@ import { useEffect, useState } from 'react';
 
 export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pushStatus, pushBusy, onEnablePush, onDisablePush }: { userProfile: UserProfile | null, onUpdateProfile: (data: UserProfileUpdate) => Promise<void>, onResetData: () => void, pushStatus: PushStatus, pushBusy: boolean, onEnablePush: () => void | Promise<void>, onDisablePush: () => void | Promise<void> }) {
   const [name, setName] = useState(userProfile?.displayName || '');
-  const [reminderDays, setReminderDays] = useState(userProfile?.reminderDaysBefore || 3);
+  const [reminderDays, setReminderDays] = useState(clampReminderDays(userProfile?.reminderDaysBefore));
   const [reminderTime, setReminderTime] = useState(userProfile?.reminderTime || '09:00');
   const [isSavingName, setIsSavingName] = useState(false);
   const [isSavingReminders, setIsSavingReminders] = useState(false);
@@ -21,7 +22,7 @@ export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pus
       setName(userProfile.displayName);
     }
     if (userProfile?.reminderDaysBefore !== undefined) {
-      setReminderDays(userProfile.reminderDaysBefore);
+      setReminderDays(clampReminderDays(userProfile.reminderDaysBefore));
     }
     if (userProfile?.reminderTime) {
       setReminderTime(userProfile.reminderTime);
@@ -41,8 +42,8 @@ export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pus
     setIsSavingReminders(true);
     try {
       await onUpdateProfile({ 
-        reminderDaysBefore: reminderDays,
-        reminderTime: reminderTime
+        reminderDaysBefore: clampReminderDays(reminderDays),
+        reminderTime: /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(reminderTime) ? reminderTime : '09:00'
       });
     } finally {
       setIsSavingReminders(false);
@@ -169,7 +170,7 @@ export function SettingsManager({ userProfile, onUpdateProfile, onResetData, pus
                 value={reminderDays}
                 onChange={(e) => {
                   const val = e.target.value === '' ? 0 : parseInt(e.target.value);
-                  setReminderDays(isNaN(val) ? 0 : val);
+                  setReminderDays(clampReminderDays(isNaN(val) ? 0 : val));
                 }}
                 className="w-full px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500 outline-none transition-all text-slate-900 dark:text-slate-100"
                 disabled={isSavingReminders}
@@ -572,22 +573,37 @@ export function AllowedUsersManager() {
   const [allowedUsers, setAllowedUsers] = useState<AllowedUser[]>([]);
   const [isAdding, setIsAdding] = useState(false);
 
+  // Leitura única com teto, sem listener: a lista só muda pelas ações
+  // desta tela (add/remove atualizam o estado local, 0 leitura extra).
+  // Listener na coleção inteira relia tudo a cada mudança/reconexão
+  // (auditoria de cota, item 13). Teto alto só como trava anti-scan.
   useEffect(() => {
-    const unsubscribe = onSnapshot(collection(db, 'allowed_users'), (snapshot) => {
-      setAllowedUsers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as AllowedUser));
-    });
-    return () => unsubscribe();
+    let cancelled = false;
+    getDocs(query(collection(db, 'allowed_users'), limit(1000)))
+      .then((snapshot) => {
+        if (!cancelled) {
+          setAllowedUsers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }) as AllowedUser));
+        }
+      })
+      .catch((error) => console.error('Erro ao listar usuários liberados:', error));
+    return () => { cancelled = true; };
   }, []);
 
   const handleAddUser = async () => {
     if (!email || !email.includes('@')) return;
     setIsAdding(true);
     try {
-      await setDoc(doc(db, 'allowed_users', email.toLowerCase().trim()), {
-        email: email.toLowerCase().trim(),
+      const normalized = email.toLowerCase().trim();
+      await setDoc(doc(db, 'allowed_users', normalized), {
+        email: normalized,
         addedAt: Timestamp.now(),
         addedBy: auth.currentUser?.email
       });
+      setAllowedUsers((prev) =>
+        prev.some((u) => u.id === normalized)
+          ? prev
+          : [...prev, { id: normalized, email: normalized } as AllowedUser]
+      );
       setEmail('');
     } catch (error) {
       console.error("Erro ao adicionar usuário:", error);
@@ -599,6 +615,7 @@ export function AllowedUsersManager() {
   const handleRemoveUser = async (userEmail: string) => {
     try {
       await deleteDoc(doc(db, 'allowed_users', userEmail));
+      setAllowedUsers((prev) => prev.filter((u) => u.id !== userEmail));
     } catch (error) {
       console.error("Erro ao remover usuário:", error);
     }

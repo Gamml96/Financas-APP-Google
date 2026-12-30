@@ -147,6 +147,7 @@ import {
 } from '../services/b3Import';
 import { importChunkPauseMs } from '../services/quota';
 import IrDarfCard from './IrDarfCard';
+import { shouldLoadMarketData, shouldRememberBroker } from '../services/quotaGuards';
 import {
   lastUsedBrokerId,
   normalizeBrokerFees,
@@ -363,6 +364,9 @@ function pnlToneClass(value: number): string {
 }
 
 export default function InvestmentsView({ userId, formatCurrency, section = 'investments' }: InvestmentsViewProps) {
+  // Seção IR/DARF não usa cotação nem performance: nada de buscar
+  // cotações/fundos/Tesouro/índices/histórico ao abrir o DARF.
+  const loadMarketData = shouldLoadMarketData(section);
   // Hidratação instantânea do cache local deste usuário: a carteira
   // aparece de imediato (e continua visível se o listener falhar, ex.:
   // cota de leituras estourada) enquanto o Firestore sincroniza por trás.
@@ -443,6 +447,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
   // Corretoras/taxas (Ajustes) + última usada, de userSettings.
   const [brokers, setBrokers] = useState<BrokerFeeConfig[]>([]);
   const [storedLastBrokerId, setStoredLastBrokerId] = useState<string | null>(null);
+  const storedLastBrokerIdRef = useRef<string | null>(null);
   // Falha ao carregar corretoras: aviso próprio (≠ nenhuma cadastrada).
   const [brokersLoadError, setBrokersLoadError] = useState<string | null>(null);
   useEffect(() => {
@@ -453,9 +458,9 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
           ? (snap.data() as { brokerFees?: unknown; lastBrokerId?: unknown })
           : undefined;
         setBrokers(normalizeBrokerFees(data?.brokerFees));
-        setStoredLastBrokerId(
-          typeof data?.lastBrokerId === 'string' ? data.lastBrokerId : null
-        );
+        storedLastBrokerIdRef.current =
+          typeof data?.lastBrokerId === 'string' ? data.lastBrokerId : null;
+        setStoredLastBrokerId(storedLastBrokerIdRef.current);
         setBrokersLoadError(null);
       },
       () => {
@@ -472,8 +477,10 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
       ? storedLastBrokerId
       : lastUsedBrokerId(operations, brokers);
   const rememberBroker = async (brokerId: string | null | undefined) => {
-    if (!brokerId) return;
-    setStoredLastBrokerId(brokerId);
+    // Guarda no-op: última corretora já é essa, não regrava.
+    if (!shouldRememberBroker(storedLastBrokerIdRef.current, brokerId)) return;
+    storedLastBrokerIdRef.current = brokerId!;
+    setStoredLastBrokerId(brokerId!);
     try {
       await setDoc(doc(db, 'userSettings', userId), { lastBrokerId: brokerId }, { merge: true });
     } catch {
@@ -1014,20 +1021,19 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
     return map;
   }, [operations]);
 
-  const tickersKey = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          assets
-            .filter((asset) => isTickerInvestment(asset.type))
-            .map((asset) => normalizeTicker(asset.ticker || ''))
-            .filter(Boolean)
-        )
+  const tickersKey = useMemo(() => {
+    if (!loadMarketData) return '';
+    return Array.from(
+      new Set(
+        assets
+          .filter((asset) => isTickerInvestment(asset.type))
+          .map((asset) => normalizeTicker(asset.ticker || ''))
+          .filter(Boolean)
       )
-        .sort()
-        .join(','),
-    [assets]
-  );
+    )
+      .sort()
+      .join(',');
+  }, [assets, loadMarketData]);
 
   const refreshQuotes = async (force = false) => {
     const tickers = tickersKey ? tickersKey.split(',') : [];
@@ -1064,6 +1070,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
 
   // Fundos com CNPJ válido: cotas oficiais da CVM
   const fundTargets = useMemo<FundQuoteTarget[]>(() => {
+    if (!loadMarketData) return [];
     const map = new Map<string, FundQuoteTarget>();
     for (const asset of assets) {
       if (!isQuotaFundAsset(asset)) continue;
@@ -1072,7 +1079,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
       map.set(fundQuoteKey(cnpj, subclass), { cnpj, subclass });
     }
     return Array.from(map.values());
-  }, [assets]);
+  }, [assets, loadMarketData]);
 
   const fundTargetsKey = useMemo(
     () => fundTargets.map((item) => fundQuoteKey(item.cnpj, item.subclass)).sort().join(','),
@@ -1118,6 +1125,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
 
   // Tesouro Direto: PU oficial dos títulos em carteira
   const tesouroRefs = useMemo<TesouroBondRef[]>(() => {
+    if (!loadMarketData) return [];
     const map = new Map<string, TesouroBondRef>();
     for (const asset of assets) {
       if (asset.type === 'fixed_income' && isValidTesouroBondRef(asset.tesouro)) {
@@ -1125,7 +1133,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
       }
     }
     return Array.from(map.values());
-  }, [assets]);
+  }, [assets, loadMarketData]);
 
   const tesouroKey = useMemo(
     () => tesouroRefs.map(tesouroBondKey).sort().join(','),
@@ -1167,6 +1175,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
   }, [tesouroKey]);
 
   const indicesFrom = useMemo(() => {
+    if (!loadMarketData) return '';
     let earliest = '';
     // Curva do Tesouro IPCA+/Selic também usa as séries do BCB desde a compra
     const curveAssets = assets.filter(
@@ -1186,7 +1195,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
       }
     }
     return earliest;
-  }, [assets, fixedIncomeAssets, operationsByAsset]);
+  }, [assets, fixedIncomeAssets, operationsByAsset, loadMarketData]);
 
   const refreshIndices = async (force = false) => {
     if (!indicesFrom) return;
@@ -1278,7 +1287,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
   const performanceState = usePerformanceData(
     assets,
     operationsByAsset,
-    !loadingAssets && !loadingOperations
+    loadMarketData && !loadingAssets && !loadingOperations
   );
 
   const sparkByAsset = useMemo(() => {

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   MAX_FUND_MONTHS,
-  createNegativeCache,
   exceedsFundMonthsLimit,
   fundMonthsCost,
 } from '../api/history';
@@ -25,27 +24,6 @@ describe('teto fundos x meses do /api/history', () => {
     expect(exceedsFundMonthsLimit(20, '2016-12-28', '2026-12-28')).toBe(true);
     expect(exceedsFundMonthsLimit(20, '2026-01-01', '2026-12-28')).toBe(false);
     expect(exceedsFundMonthsLimit(4, '2016-12-28', '2026-12-28')).toBe(true);
-  });
-});
-
-describe('cache negativo curto de erro', () => {
-  it('repete a falha dentro do TTL e expira depois', () => {
-    const cache = createNegativeCache(60_000);
-    const body = { errors: ['PETR4'] };
-    cache.set('k', body, 1_000);
-    expect(cache.get('k', 1_000)).toBe(body);
-    expect(cache.get('k', 60_999)).toBe(body);
-    expect(cache.get('k', 61_000)).toBeNull();
-    expect(cache.get('outra', 1_000)).toBeNull();
-  });
-
-  it('não cresce sem teto', () => {
-    const cache = createNegativeCache(60_000, 2);
-    cache.set('a', 1, 0);
-    cache.set('b', 2, 0);
-    cache.set('c', 3, 0);
-    expect(cache.get('a', 0)).toBeNull();
-    expect(cache.get('c', 0)).toBe(3);
   });
 });
 

@@ -12,9 +12,19 @@
  *
  * O SGS limita séries diárias a janelas de 10 anos, então o histórico diário
  * é buscado em blocos de até 10 anos (normalmente um único bloco).
+ *
+ * Autenticação obrigatória (sessão na whitelist, como /api/history): sem
+ * ela era proxy público do BCB amplificável variando `from` (auditoria de
+ * cota, item 5). Cache de processo com single-flight por mês inicial
+ * (a busca sempre começa no dia 1 do mês de `from` e a resposta filtra
+ * >= from, então `from` diferentes no mesmo mês compartilham uma busca):
+ * sucesso 1h, parcial/BCB fora 60s (negativo curto). Cache-Control
+ * privado, nunca edge compartilhado.
  */
 
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { authorizeMarketRequest } from './_lib/sessionAuth.js';
+import { createMemoizedAsync } from './_lib/singleFlight.js';
 
 export const config = { maxDuration: 45 };
 
@@ -141,21 +151,21 @@ async function fetchDailySeries(code: number, ranges: DateRange[]): Promise<Arra
   return Array.from(merged.entries()).sort((a, b) => a[0].localeCompare(b[0]));
 }
 
-export default async function handler(req: VercelRequest, res: VercelResponse) {
-  if (req.method && req.method !== 'GET') {
-    res.setHeader('Allow', 'GET');
-    return res.status(405).json({ error: 'method-not-allowed' });
-  }
+interface IndicesPayload {
+  cdi: Array<[string, number]>;
+  selic: Array<[string, number]>;
+  ipca: Array<[string, number]>;
+  /** Alguma série falhou: cache curto para não esconder a série boa. */
+  partial: boolean;
+}
 
-  const rawFrom = Array.isArray(req.query.from) ? req.query.from[0] : req.query.from;
+/** Busca no BCB a partir do dia 1 do mês (`monthStartIso` = YYYY-MM-01). */
+async function fetchIndicesFromMonthStart(
+  monthStartIso: string
+): Promise<IndicesPayload | null> {
   const todayIso = new Date().toISOString().slice(0, 10);
-  let fromIso = parseIsoDate(rawFrom) || `${todayIso.slice(0, 4)}-01-01`;
-  if (Number(fromIso.slice(0, 4)) < MIN_FROM_YEAR) fromIso = `${MIN_FROM_YEAR}-01-01`;
-  if (fromIso > todayIso) fromIso = todayIso;
-
-  // Começa do primeiro dia do mês para aproveitar a série mensal do IPCA
-  const dataInicial = isoToBcbDate(`${fromIso.slice(0, 7)}-01`);
-  const dailyRanges = buildDailyRanges(fromIso, todayIso);
+  const dataInicial = isoToBcbDate(monthStartIso);
+  const dailyRanges = buildDailyRanges(monthStartIso, todayIso);
 
   const [cdi, selic, ipcaResult] = await Promise.all([
     fetchDailySeries(12, dailyRanges),
@@ -166,15 +176,55 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     ),
   ]);
 
-  if (cdi === null && selic === null && ipcaResult === null) {
-    return res.status(502).json({ error: 'bcb-unavailable' });
-  }
-
-  res.setHeader('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-  return res.status(200).json({
+  if (cdi === null && selic === null && ipcaResult === null) return null;
+  return {
     cdi: cdi || [],
     selic: selic || [],
     ipca: ipcaResult || [],
+    partial: cdi === null || selic === null || ipcaResult === null,
+  };
+}
+
+const loadIndices = createMemoizedAsync<IndicesPayload | null>(
+  (monthStartIso) => fetchIndicesFromMonthStart(monthStartIso),
+  {
+    ttlMs: (payload) => (payload && !payload.partial ? 60 * 60 * 1000 : 60_000),
+    maxEntries: 32,
+    staleIfError: true,
+  }
+);
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  if (req.method && req.method !== 'GET') {
+    res.setHeader('Allow', 'GET');
+    return res.status(405).json({ error: 'method-not-allowed' });
+  }
+
+  const auth = await authorizeMarketRequest(req.headers.authorization);
+  if (!auth.ok) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(auth.status).json({ error: auth.error });
+  }
+
+  const rawFrom = Array.isArray(req.query.from) ? req.query.from[0] : req.query.from;
+  const todayIso = new Date().toISOString().slice(0, 10);
+  let fromIso = parseIsoDate(rawFrom) || `${todayIso.slice(0, 4)}-01-01`;
+  if (Number(fromIso.slice(0, 4)) < MIN_FROM_YEAR) fromIso = `${MIN_FROM_YEAR}-01-01`;
+  if (fromIso > todayIso) fromIso = todayIso;
+
+  const payload = await loadIndices(`${fromIso.slice(0, 7)}-01`);
+  if (!payload) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(502).json({ error: 'bcb-unavailable' });
+  }
+
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  return res.status(200).json({
+    // Diárias filtradas ao `from` pedido (o cache guarda desde o dia 1);
+    // IPCA já é mensal e o cliente espera o mês de `from` incluído.
+    cdi: payload.cdi.filter(([date]) => date >= fromIso),
+    selic: payload.selic.filter(([date]) => date >= fromIso),
+    ipca: payload.ipca,
     fetchedAt: new Date().toISOString(),
   });
 }

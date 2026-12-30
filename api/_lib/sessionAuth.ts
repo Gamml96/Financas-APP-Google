@@ -12,7 +12,8 @@
  * dependência.
  */
 
-import { X509Certificate, verify as verifySignature } from 'node:crypto';
+import { X509Certificate, verify as verifySignature, type KeyObject } from 'node:crypto';
+import { createMemoizedAsync } from './singleFlight.js';
 import { cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 
@@ -73,21 +74,47 @@ const GOOGLE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 const CLOCK_SKEW_SECONDS = 60;
 
-let certCache: { certs: Record<string, string>; expiresAt: number } | null = null;
+interface GoogleCerts {
+  certs: Record<string, string>;
+  ttlMs: number;
+}
+
+/**
+ * Certificados do Google com single-flight (N validações concorrentes com o
+ * cache vencido = 1 download, não N) e stale-if-error: se a renovação
+ * falhar, serve o certificado vencido em vez de derrubar toda sessão com
+ * 503 — a assinatura continua sendo verificada criptograficamente; o risco
+ * residual é um kid rotacionado/revogado seguir aceito até a próxima
+ * renovação bem-sucedida (auditoria de cota, itens 12/16).
+ */
+const loadGoogleCerts = createMemoizedAsync<GoogleCerts>(
+  async () => {
+    const response = await fetch(GOOGLE_CERTS_URL, { headers: { accept: 'application/json' } });
+    if (!response.ok) {
+      throw new SessionAuthError(503, 'auth-unavailable', 'Não foi possível validar a sessão agora.');
+    }
+    const certs = (await response.json()) as Record<string, string>;
+    const maxAge = Number(/max-age=(\d+)/.exec(response.headers.get('cache-control') || '')?.[1] || 0);
+    return { certs, ttlMs: maxAge > 0 ? maxAge * 1000 : 30 * 60 * 1000 };
+  },
+  { ttlMs: (value) => value.ttlMs, maxEntries: 1, staleIfError: true }
+);
 
 async function getGoogleCerts(): Promise<Record<string, string>> {
-  const now = Date.now();
-  if (certCache && certCache.expiresAt > now) return certCache.certs;
+  return (await loadGoogleCerts('google-certs')).certs;
+}
 
-  const response = await fetch(GOOGLE_CERTS_URL, { headers: { accept: 'application/json' } });
-  if (!response.ok) {
-    throw new SessionAuthError(503, 'auth-unavailable', 'Não foi possível validar a sessão agora.');
-  }
+// Chave pública parseada por kid: sem isto, cada requisição re-parseava o
+// certificado X.509. Rotação de kid troca a entrada naturalmente.
+const publicKeyCache = new Map<string, KeyObject>();
 
-  const certs = (await response.json()) as Record<string, string>;
-  const maxAge = Number(/max-age=(\d+)/.exec(response.headers.get('cache-control') || '')?.[1] || 0);
-  certCache = { certs, expiresAt: now + (maxAge > 0 ? maxAge * 1000 : 30 * 60 * 1000) };
-  return certs;
+function publicKeyFor(kid: string, certificate: string): KeyObject {
+  const cached = publicKeyCache.get(kid);
+  if (cached) return cached;
+  const key = new X509Certificate(certificate).publicKey;
+  if (publicKeyCache.size >= 8) publicKeyCache.clear();
+  publicKeyCache.set(kid, key);
+  return key;
 }
 
 function base64UrlToBuffer(value: string): Buffer {
@@ -153,7 +180,7 @@ export async function verifyFirebaseIdToken(
     valid = verifySignature(
       'RSA-SHA256',
       Buffer.from(`${headerPart}.${payloadPart}`),
-      new X509Certificate(certificate).publicKey,
+      publicKeyFor(header.kid, certificate),
       base64UrlToBuffer(signaturePart)
     );
   } catch {
@@ -328,6 +355,43 @@ async function isAllowedViaRest(
 }
 
 /**
+ * Cache positivo da whitelist por processo: sem ele, TODA chamada de
+ * endpoint de mercado (history/tesouro/quotes/indices/fund-*) de usuário
+ * não-admin custava 1 leitura de `allowed_users` (auditoria, item 16) —
+ * com quotes/fund/indices autenticados, seriam várias por abertura de
+ * tela. Só positivo é cacheado (usuário recém-liberado entra na hora) e
+ * por 5 min: revogar alguém leva até 5 min para valer neste processo.
+ * Single-flight junto: rajada concorrente do mesmo e-mail = 1 leitura.
+ */
+const WHITELIST_CACHE_TTL_MS = 5 * 60 * 1000;
+const whitelistCache = new Map<string, number>();
+const whitelistInflight = new Map<string, Promise<boolean>>();
+
+async function isWhitelisted(
+  cacheKey: string,
+  check: () => Promise<boolean>
+): Promise<boolean> {
+  const expiresAt = whitelistCache.get(cacheKey);
+  if (expiresAt && expiresAt > Date.now()) return true;
+  const pending = whitelistInflight.get(cacheKey);
+  if (pending) return pending;
+  const promise = (async () => {
+    try {
+      const allowed = await check();
+      if (allowed) {
+        if (whitelistCache.size >= 256) whitelistCache.clear();
+        whitelistCache.set(cacheKey, Date.now() + WHITELIST_CACHE_TTL_MS);
+      }
+      return allowed;
+    } finally {
+      whitelistInflight.delete(cacheKey);
+    }
+  })();
+  whitelistInflight.set(cacheKey, promise);
+  return promise;
+}
+
+/**
  * Exige sessão válida do app na whitelist. Lança SessionAuthError
  * 401 (sem token/token inválido) ou 403 (fora de allowed_users) antes de
  * qualquer trabalho caro de quem chama. Token ausente ou malformado é
@@ -367,20 +431,58 @@ export async function requireAllowedSession(
 
   // Whitelist também no servidor: sessão de conta Google fora de
   // allowed_users não entra. Admin (verificado, acima) dispensa a lista.
+  // Positivo fica no cache de whitelist acima (5 min, single-flight):
+  // autenticar não lê o Firestore a cada requisição. Tradeoff: tirar
+  // alguém da whitelist pode demorar até 5 min para valer neste
+  // processo (ver docs/api-quota.md). Negativo nunca é cacheado —
+  // quem acabou de entrar na lista não espera o TTL.
   if (session.email !== ADMIN_EMAIL) {
     const allowed =
       session.email.length > 0 &&
-      (crossProject
-        ? await isAllowedViaRest(
-            token,
-            projectId,
-            resolveSessionDatabaseId(process.env, true),
-            session.email
-          )
-        : (await db.collection('allowed_users').doc(session.email).get()).exists);
+      (await isWhitelisted(`${projectId}|${session.email}`, () =>
+        crossProject
+          ? isAllowedViaRest(
+              token,
+              projectId,
+              resolveSessionDatabaseId(process.env, true),
+              session.email
+            )
+          : db
+              .collection('allowed_users')
+              .doc(session.email)
+              .get()
+              .then((snap) => snap.exists)
+      ));
     if (!allowed) {
       throw new SessionAuthError(403, 'not-allowed', 'Esta conta não está autorizada a usar o Vidi.');
     }
   }
   return session;
+}
+
+export type MarketAuthResult =
+  | { ok: true; session: SessionInfo }
+  | { ok: false; status: number; error: string };
+
+/**
+ * Autorização dos endpoints internos de mercado (quotes/indices/fund-quote/
+ * fund-search/history/tesouro): sessão na whitelist ANTES de qualquer
+ * download externo ou leitura/escrita no Firestore. Sem isto, fund-quote
+ * era escrita pública no cache CVM (até ~80R+20W por chamada variando
+ * CNPJs) e quotes/indices/fund-search eram proxy aberto amplificável
+ * (auditoria, item 5). Custo para quem já está logado: admin 0R; demais
+ * 1R de whitelist por processo a cada 5 min (cache acima).
+ */
+export async function authorizeMarketRequest(
+  authorizationHeader: string | string[] | undefined
+): Promise<MarketAuthResult> {
+  try {
+    return { ok: true, session: await requireAllowedSession(authorizationHeader) };
+  } catch (error) {
+    if (error instanceof SessionAuthError) {
+      return { ok: false, status: error.status, error: error.code };
+    }
+    console.error('[market-auth] falha de auth:', error instanceof Error ? error.message : error);
+    return { ok: false, status: 503, error: 'auth-unavailable' };
+  }
 }

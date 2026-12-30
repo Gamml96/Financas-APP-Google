@@ -27,9 +27,12 @@
  *
  * Cache: memória do processo (6h para range encerrado, 15min incluindo
  * hoje) + Cache-Control privado no navegador (nunca edge compartilhado,
- * por causa do auth). Resposta com erro fica só num cache negativo curto
- * em memória (60s): falha transitória não esconde a série por 1h, mas
- * também não vira vetor de martelada repetindo Yahoo/CVM a cada chamada.
+ * por causa do auth), com single-flight: chamadas concorrentes idênticas
+ * (mesma chave canônica — ordem de tickers/fundos não importa) compartilham
+ * UMA computação em vez de repetir Yahoo/CVM/Firestore em paralelo.
+ * Resposta com erro fica só num cache negativo curto em memória (60s):
+ * falha transitória não esconde a série por 1h, mas também não vira vetor
+ * de martelada repetindo Yahoo/CVM a cada chamada.
  * Limites de tickers/fundos/range e teto combinado fundos x meses como
  * segunda barreira. `to` futuro é preso a hoje.
  */
@@ -42,7 +45,8 @@ import {
   isValidIsoDate,
   normalizeCnpjDigits,
 } from './_lib/cvmFunds.js';
-import { SessionAuthError, requireAllowedSession } from './_lib/sessionAuth.js';
+import { authorizeMarketRequest } from './_lib/sessionAuth.js';
+import { createMemoizedAsync } from './_lib/singleFlight.js';
 import {
   loadTesouroSeries,
   parseTesouroBondKey,
@@ -92,42 +96,6 @@ interface HistorySeries {
   /** true quando returnPoints veio de adjclose (retorno total aproximado) */
   adjusted: boolean;
 }
-
-interface CacheEntry {
-  body: unknown;
-  expiresAt: number;
-}
-
-const responseCache = new Map<string, CacheEntry>();
-
-/**
- * Cache negativo curto para respostas com erro: repete a mesma falha por
- * poucos segundos em vez de rebater em Yahoo/CVM a cada chamada, sem
- * esconder uma série boa por 1h como faria o cache de sucesso.
- */
-export function createNegativeCache(ttlMs: number, maxEntries = 64) {
-  const entries = new Map<string, CacheEntry>();
-  return {
-    get(key: string, now = Date.now()): unknown | null {
-      const entry = entries.get(key);
-      if (!entry) return null;
-      if (entry.expiresAt <= now) {
-        entries.delete(key);
-        return null;
-      }
-      return entry.body;
-    },
-    set(key: string, body: unknown, now = Date.now()): void {
-      entries.set(key, { body, expiresAt: now + ttlMs });
-      if (entries.size > maxEntries) {
-        const oldest = entries.keys().next().value;
-        if (oldest) entries.delete(oldest);
-      }
-    },
-  };
-}
-
-const errorCache = createNegativeCache(60_000);
 
 function firstString(value: string | string[] | undefined): string {
   if (Array.isArray(value)) return value[0] || '';
@@ -224,16 +192,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   // Auth antes de qualquer Yahoo/CVM/Firestore: sem sessão na whitelist,
   // 401/403 e nada de amplificação de cota.
-  try {
-    await requireAllowedSession(req.headers.authorization);
-  } catch (error) {
-    if (error instanceof SessionAuthError) {
-      res.setHeader('Cache-Control', 'no-store');
-      return res.status(error.status).json({ error: error.code });
-    }
-    console.error('[history] falha de auth:', error instanceof Error ? error.message : error);
+  const auth = await authorizeMarketRequest(req.headers.authorization);
+  if (!auth.ok) {
     res.setHeader('Cache-Control', 'no-store');
-    return res.status(503).json({ error: 'auth-unavailable' });
+    return res.status(auth.status).json({ error: auth.error });
   }
 
   const today = brazilTodayIso();
@@ -290,19 +252,35 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(400).json({ error: 'invalid-tickers-or-funds' });
   }
 
-  const cacheKey = `${from}|${to}|${tickers.join(',')}|${funds.join(',')}|${tesouroRefs
+  // Chave canônica: mesma carteira em outra ordem é a mesma resposta —
+  // sem ordenar, permutar tickers furava o cache e repetia tudo.
+  const sortedTickers = [...tickers].sort();
+  const sortedFunds = [...funds].sort();
+  const sortedTesouro = [...tesouroRefs].sort((a, b) =>
+    tesouroBondKey(a).localeCompare(tesouroBondKey(b))
+  );
+  // Separador \u0001: a chave Tesouro contém '|' (family|maturity).
+  const cacheKey = [from, to, sortedTickers.join(','), sortedFunds.join(','), sortedTesouro
     .map(tesouroBondKey)
-    .join(',')}`;
-  const cached = responseCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    res.setHeader('Cache-Control', 'private, max-age=3600');
-    return res.status(200).json(cached.body);
-  }
-  const cachedError = errorCache.get(cacheKey);
-  if (cachedError) {
-    res.setHeader('Cache-Control', 'no-store');
-    return res.status(200).json(cachedError);
-  }
+    .join(',')].join('\u0001');
+
+  const { body, hasErrors } = await loadHistory(cacheKey);
+  res.setHeader('Cache-Control', hasErrors ? 'no-store' : 'private, max-age=3600');
+  return res.status(200).json(body);
+}
+
+interface HistoryResult {
+  body: Record<string, unknown>;
+  hasErrors: boolean;
+}
+
+async function computeHistory(cacheKey: string): Promise<HistoryResult> {
+  const [from, to, tickersPart, fundsPart, tesouroPart] = cacheKey.split('\u0001');
+  const tickers = tickersPart ? tickersPart.split(',') : [];
+  const funds = fundsPart ? fundsPart.split(',') : [];
+  const tesouroRefs = (tesouroPart ? tesouroPart.split(',') : [])
+    .map((part) => parseTesouroBondKey(part))
+    .filter((ref): ref is TesouroBondRef => ref !== null);
 
   const errors: string[] = [];
   const series: Record<string, HistorySeries> = {};
@@ -358,29 +336,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
-  const body = {
-    series,
-    funds: fundSeries,
-    tesouro: tesouroSeries,
-    errors,
-    from,
-    to,
-    fetchedAt: new Date().toISOString(),
+  return {
+    body: {
+      series,
+      funds: fundSeries,
+      tesouro: tesouroSeries,
+      errors,
+      from,
+      to,
+      fetchedAt: new Date().toISOString(),
+    },
+    hasErrors: errors.length > 0,
   };
-  if (errors.length > 0) {
-    // Erro não entra no cache de sucesso; só no negativo curto (60s), para
-    // não esconder a série por 1h nem permitir martelada em Yahoo/CVM.
-    errorCache.set(cacheKey, body);
-    res.setHeader('Cache-Control', 'no-store');
-    return res.status(200).json(body);
-  }
-  const ttlMs = to < today ? 6 * 60 * 60 * 1000 : 15 * 60 * 1000;
-  responseCache.set(cacheKey, { body, expiresAt: Date.now() + ttlMs });
-  if (responseCache.size > 64) {
-    const oldest = responseCache.keys().next().value;
-    if (oldest) responseCache.delete(oldest);
-  }
-
-  res.setHeader('Cache-Control', 'private, max-age=3600');
-  return res.status(200).json(body);
 }
+
+/**
+ * Single-flight + cache da resposta inteira. Erro: TTL negativo de 60s.
+ * Sucesso: 6h para range encerrado, 15min incluindo hoje.
+ */
+const loadHistory = createMemoizedAsync<HistoryResult>(computeHistory, {
+  ttlMs: (result, cacheKey) => {
+    if (result.hasErrors) return 60_000;
+    const to = cacheKey.split('\u0001')[1];
+    return to < brazilTodayIso() ? 6 * 60 * 60 * 1000 : 15 * 60 * 1000;
+  },
+  maxEntries: 64,
+});

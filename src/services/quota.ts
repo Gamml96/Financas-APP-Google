@@ -6,28 +6,17 @@
  * nova sobre todo o conjunto de resultados ("abertura fria"), então
  * cada documento que um listener sem teto devolve custa 1 leitura.
  * Este módulo só concentra os tetos e a estimativa — quem aplica é
- * App.tsx (listener de transações) e a importação B3
+ * App.tsx (transações/budgets/importações) e a importação B3
  * (services/b3Import.ts + InvestmentsView).
  */
 
 /**
- * Teto de segurança do listener de transações (App.tsx).
- *
- * Tradeoff: o saldo em App.tsx soma TODAS as transações desde o
- * initialBalance de cada conta, então janela de data no listener
- * quebraria o saldo (transação antiga fora da janela some da soma).
- * Por isso NÃO há janela: abaixo do teto, nada muda — o listener
- * continua devolvendo a coleção inteira e o saldo segue exato.
- *
- * O limit alto só limita o pior caso da abertura fria (coleção
- * crescendo sem bound = leitura ilimitada). Ele NÃO economiza cota
- * enquanto a coleção estiver abaixo dele. Se um dia o teto for
- * atingido, a query (orderBy date desc) devolve as transações mais
- * recentes e as mais antigas ficam fora: saldo e histórico podem
- * ficar parciais — App.tsx sinaliza isso no console ao atingir o
- * teto, em vez de truncar em silêncio. A saída definitiva, quando
- * isso acontecer, é saldo agregado mantido no servidor ou listener
- * com watermark como o de investimentos; não é este teto.
+ * Teto antigo do listener de transações, mantido só como referência
+ * histórica/teste: o listener atual é watermark + cache IndexedDB
+ * (services/transactionCache.ts), sem limit — limit truncaria o
+ * conjunto completo do qual o saldo exato é somado. Não reintroduzir
+ * no listener; a abertura fria agora cobra só o que mudou desde o
+ * cursor (reconciliação completa a cada 7 dias/manual).
  */
 export const TRANSACTIONS_LISTENER_LIMIT = 5000;
 
@@ -95,4 +84,244 @@ export function estimateB3ImportQuota(writes: number): B3ImportQuotaEstimate {
   const safeWrites = Number.isFinite(writes) ? Math.max(0, Math.floor(writes)) : 0;
   const estimatedReads = safeWrites;
   return { writes: safeWrites, estimatedReads, total: safeWrites + estimatedReads };
+}
+
+// ---------------------------------------------------------------------------
+// Orçamento de cota por usuário (suave, com aviso na importação)
+// ---------------------------------------------------------------------------
+
+/**
+ * Orçamento diário SUAVE por usuário, não a cota do projeto: a cota
+ * gratuita do Firestore é do projeto inteiro (ordem de 50 mil leituras
+ * / 20 mil escritas por dia no plano Spark) e é compartilhada entre
+ * todos os usuários e o servidor. Dividir por usuário evita que uma
+ * importação grande de um só consuma o dia de todo mundo sem aviso.
+ * 10 mil/4 mil = um quinto da cota gratuita: até ~5 usuários ativos
+ * no orçamento cheio. É aviso, não bloqueio: passar pede confirmação
+ * explícita na importação; o Firestore continua sendo quem corta.
+ */
+export const USER_DAILY_QUOTA_BUDGET = {
+  reads: 10_000,
+  writes: 4_000,
+} as const;
+
+/** Fração do orçamento a partir da qual a importação pede confirmação. */
+export const USER_QUOTA_WARN_RATIO = 0.8;
+
+export interface QuotaUsage {
+  reads: number;
+  writes: number;
+}
+
+export interface ImportQuotaEstimate {
+  /** Documentos de transação gravados. */
+  transactionWrites: number;
+  /** Lotes (cada lote grava também 1 documento resumo). */
+  batches: number;
+  /** Escritas totais: transações + 1 resumo por lote. */
+  writes: number;
+  /**
+   * Leituras estimadas: eco do listener de watermark (1 por documento
+   * gravado) + consultas de deduplicação já feitas/previstas.
+   */
+  estimatedReads: number;
+  total: number;
+}
+
+/**
+ * Estimativa de cota de uma importação de transações (planilha ou
+ * fatura) antes de gravar, já contando o documento resumo atualizado
+ * no mesmo lote. É piso: outro aparelho aberto ecoa as leituras.
+ */
+export function estimateTransactionImportQuota(
+  transactionWrites: number,
+  options: { batchSize?: number; dedupReads?: number } = {}
+): ImportQuotaEstimate {
+  const writes = Number.isFinite(transactionWrites)
+    ? Math.max(0, Math.floor(transactionWrites))
+    : 0;
+  const batchSize = Math.min(
+    499,
+    Math.max(1, Math.floor(options.batchSize ?? 399) || 399)
+  );
+  const batches = writes === 0 ? 0 : Math.ceil(writes / batchSize);
+  const dedupReads = Number.isFinite(options.dedupReads)
+    ? Math.max(0, Math.floor(options.dedupReads ?? 0))
+    : 0;
+  const totalWrites = writes + batches;
+  const estimatedReads = writes + dedupReads;
+  return {
+    transactionWrites: writes,
+    batches,
+    writes: totalWrites,
+    estimatedReads,
+    total: totalWrites + estimatedReads,
+  };
+}
+
+export type QuotaBudgetLevel = 'ok' | 'warn' | 'exceeds';
+
+export interface QuotaBudgetAssessment {
+  level: QuotaBudgetLevel;
+  /** Uso estimado de hoje neste aparelho (leituras/escritas). */
+  usage: QuotaUsage;
+  estimate: ImportQuotaEstimate;
+  projected: QuotaUsage;
+  budget: { reads: number; writes: number };
+  /** Fração do orçamento projetada (0..>1), o maior entre leitura/escrita. */
+  projectedRatio: number;
+  /** Exige confirmação explícita antes de importar. */
+  requiresConfirmation: boolean;
+  message: string;
+}
+
+/**
+ * Compara uso do dia + estimativa da importação com o orçamento por
+ * usuário. `warn` a partir de 80% projetado, `exceeds` acima de 100%.
+ * O uso é estimativa local (este aparelho); outro aparelho/API não
+ * entra na conta — por isso aviso, nunca bloqueio.
+ */
+export function assessUserQuotaBudget(
+  usage: QuotaUsage,
+  estimate: ImportQuotaEstimate,
+  budget: { reads: number; writes: number } = USER_DAILY_QUOTA_BUDGET
+): QuotaBudgetAssessment {
+  const safeUsage: QuotaUsage = {
+    reads: Math.max(0, Math.floor(usage.reads) || 0),
+    writes: Math.max(0, Math.floor(usage.writes) || 0),
+  };
+  const projected: QuotaUsage = {
+    reads: safeUsage.reads + estimate.estimatedReads,
+    writes: safeUsage.writes + estimate.writes,
+  };
+  const readRatio = budget.reads > 0 ? projected.reads / budget.reads : 0;
+  const writeRatio = budget.writes > 0 ? projected.writes / budget.writes : 0;
+  const projectedRatio = Math.max(readRatio, writeRatio);
+  const level: QuotaBudgetLevel =
+    projectedRatio > 1 ? 'exceeds' : projectedRatio >= USER_QUOTA_WARN_RATIO ? 'warn' : 'ok';
+  const percent = Math.round(projectedRatio * 100);
+  const message =
+    level === 'exceeds'
+      ? `Esta importação deve passar do orçamento diário de cota do seu usuário ` +
+        `(projeção de ${percent}%: ~${projected.reads} leituras e ~${projected.writes} escritas hoje, ` +
+        `orçamento de ${budget.reads}/${budget.writes}). A cota é compartilhada entre todos os usuários; ` +
+        `considere importar amanhã ou em partes menores.`
+      : level === 'warn'
+        ? `Esta importação deve levar o uso de hoje a ~${percent}% do orçamento diário de cota ` +
+          `do seu usuário (~${projected.reads} leituras e ~${projected.writes} escritas, ` +
+          `orçamento de ${budget.reads}/${budget.writes}).`
+        : `Estimativa desta importação: ~${estimate.writes} escritas e ~${estimate.estimatedReads} leituras ` +
+          `(uso projetado de hoje: ~${percent}% do orçamento diário do seu usuário).`;
+  return {
+    level,
+    usage: safeUsage,
+    estimate,
+    projected,
+    budget,
+    projectedRatio,
+    requiresConfirmation: level !== 'ok',
+    message,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Uso diário estimado neste aparelho (localStorage por usuário/dia)
+// ---------------------------------------------------------------------------
+
+export interface QuotaUsageStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+const QUOTA_USAGE_PREFIX = 'vidi:quota-usage:';
+
+/** Dia civil em America/Sao_Paulo (a cota do Firestore reseta no fuso do Pacífico; aqui é só o balde local do aviso). */
+export function quotaUsageDayKey(now: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(now);
+  } catch {
+    return now.toISOString().slice(0, 10);
+  }
+}
+
+export function quotaUsageKey(userId: string, day: string = quotaUsageDayKey()): string {
+  return `${QUOTA_USAGE_PREFIX}${userId}:${day}`;
+}
+
+export function loadQuotaUsage(
+  storage: QuotaUsageStorage | null,
+  userId: string,
+  day: string = quotaUsageDayKey()
+): QuotaUsage {
+  if (!storage || !userId) return { reads: 0, writes: 0 };
+  try {
+    const raw = storage.getItem(quotaUsageKey(userId, day));
+    if (!raw) return { reads: 0, writes: 0 };
+    const parsed = JSON.parse(raw) as Partial<QuotaUsage>;
+    return {
+      reads: Math.max(0, Math.floor(Number(parsed.reads) || 0)),
+      writes: Math.max(0, Math.floor(Number(parsed.writes) || 0)),
+    };
+  } catch {
+    return { reads: 0, writes: 0 };
+  }
+}
+
+/** Soma ao uso do dia e devolve o total; falha de storage não quebra nada. */
+export function recordQuotaUsage(
+  storage: QuotaUsageStorage | null,
+  userId: string,
+  delta: Partial<QuotaUsage>,
+  day: string = quotaUsageDayKey()
+): QuotaUsage {
+  const current = loadQuotaUsage(storage, userId, day);
+  const next: QuotaUsage = {
+    reads: current.reads + Math.max(0, Math.floor(delta.reads ?? 0) || 0),
+    writes: current.writes + Math.max(0, Math.floor(delta.writes ?? 0) || 0),
+  };
+  if (storage && userId) {
+    try {
+      storage.setItem(quotaUsageKey(userId, day), JSON.stringify(next));
+    } catch {
+      // Sem persistir, o aviso só fica menos preciso nesta sessão.
+    }
+  }
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// Janela de budgets
+// ---------------------------------------------------------------------------
+
+export interface BudgetWindow {
+  /** YYYY-MM inicial (inclusive). */
+  startMonth: string;
+  /** YYYY-MM final (inclusive). */
+  endMonth: string;
+}
+
+/**
+ * Janela do listener de budgets: o ano do mês filtrado ± 1 ano.
+ * Antes ouvia todos os budgets de todos os meses para sempre; a tela
+ * só usa o mês filtrado (BudgetManager e progresso). Quantizar por
+ * ano evita requery a cada clique de mês: navegar dentro do ano não
+ * relê nada, cruzar o ano relê só a janela nova (poucos documentos).
+ * Mês inválido cai para o ano corrente.
+ */
+export function budgetWindowForMonth(
+  month: string,
+  fallbackYear: number = new Date().getFullYear()
+): BudgetWindow {
+  const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(month ?? '');
+  const year = match ? Number(match[1]) : fallbackYear;
+  return {
+    startMonth: `${year - 1}-01`,
+    endMonth: `${year + 1}-12`,
+  };
 }

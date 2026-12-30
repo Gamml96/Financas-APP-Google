@@ -7,6 +7,12 @@
  */
 
 import { db, doc, updateDoc, Timestamp } from '../firebase';
+import {
+  shouldSavePushSubscription,
+  type SavedPushSubscription,
+} from './quotaGuards';
+
+export type { SavedPushSubscription };
 
 const VAPID_PUBLIC_KEY = (import.meta.env.VITE_VAPID_PUBLIC_KEY || '').trim();
 const DEVICE_ID_KEY = 'vidi_device_id';
@@ -84,12 +90,77 @@ async function getRegistration(): Promise<ServiceWorkerRegistration> {
   return navigator.serviceWorker.ready;
 }
 
-async function saveSubscription(userId: string, subscription: PushSubscription): Promise<void> {
+const PUSH_SAVED_KEY_PREFIX = 'vidi_push_saved:';
+
+/**
+ * Impressão local da última assinatura gravada neste aparelho. Evita a
+ * escrita no-op a cada abertura do app quando o perfil ainda não
+ * carregou; quando o perfil é conhecido, ele manda (ver
+ * shouldSavePushSubscription) e a impressão é só reserva.
+ */
+function pushFingerprint(endpoint: string, p256dh: string, auth: string): string {
+  // Hash simples: a impressão não guarda endpoint nem chaves em claro.
+  const text = `${endpoint}|${p256dh}|${auth}`;
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h2 >>> 0).toString(36)}${(h1 >>> 0).toString(36)}`;
+}
+
+function readSavedFingerprint(userId: string, deviceId: string): string | null {
+  try {
+    return localStorage.getItem(`${PUSH_SAVED_KEY_PREFIX}${userId}:${deviceId}`);
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedFingerprint(userId: string, deviceId: string, value: string | null): void {
+  try {
+    if (value) localStorage.setItem(`${PUSH_SAVED_KEY_PREFIX}${userId}:${deviceId}`, value);
+    else localStorage.removeItem(`${PUSH_SAVED_KEY_PREFIX}${userId}:${deviceId}`);
+  } catch {
+    // Storage indisponível: a guarda pelo perfil continua valendo.
+  }
+}
+
+export interface KnownPushState {
+  /** Assinatura deste aparelho já no perfil; null = perfil sem ela. */
+  subscription: SavedPushSubscription | null;
+  pushEnabled?: boolean;
+}
+
+async function saveSubscription(
+  userId: string,
+  subscription: PushSubscription,
+  known?: KnownPushState
+): Promise<void> {
   const json = subscription.toJSON();
   if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) {
     throw new Error('invalid-subscription');
   }
   const deviceId = getDeviceId();
+  const candidate = {
+    endpoint: json.endpoint,
+    keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
+  };
+  const fingerprint = pushFingerprint(json.endpoint, json.keys.p256dh, json.keys.auth);
+  if (known) {
+    // Perfil conhecido manda: igual = no-op; ausente = grava mesmo se a
+    // impressão local disser que já gravou (doc pode ter sido resetado).
+    if (!shouldSavePushSubscription(known.subscription, candidate, known.pushEnabled)) {
+      writeSavedFingerprint(userId, deviceId, fingerprint);
+      return;
+    }
+  } else if (readSavedFingerprint(userId, deviceId) === fingerprint) {
+    return;
+  }
   await updateDoc(doc(db, 'users', userId), {
     [`pushSubscriptions.${deviceId}`]: {
       endpoint: json.endpoint,
@@ -106,10 +177,11 @@ async function saveSubscription(userId: string, subscription: PushSubscription):
     pushEnabled: true,
     updatedAt: Timestamp.now(),
   });
+  writeSavedFingerprint(userId, deviceId, fingerprint);
 }
 
 /** Ativa as notificações neste dispositivo e salva a assinatura no Firestore. */
-export async function enablePush(userId: string): Promise<PushActionResult> {
+export async function enablePush(userId: string, known?: KnownPushState): Promise<PushActionResult> {
   const support = getPushSupport();
   if (support === 'ios-needs-install') {
     return {
@@ -160,7 +232,7 @@ export async function enablePush(userId: string): Promise<PushActionResult> {
         applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY),
       });
     }
-    await saveSubscription(userId, subscription);
+    await saveSubscription(userId, subscription, known);
     return {
       status: 'enabled',
       message: 'Notificações ativadas! Você será avisado mesmo com o app fechado.',
@@ -175,7 +247,7 @@ export async function enablePush(userId: string): Promise<PushActionResult> {
 }
 
 /** Remove a assinatura deste dispositivo. */
-export async function disablePush(userId: string): Promise<PushActionResult> {
+export async function disablePush(userId: string, known?: KnownPushState): Promise<PushActionResult> {
   try {
     if ('serviceWorker' in navigator) {
       const registration = await navigator.serviceWorker.ready.catch(() => null);
@@ -183,10 +255,14 @@ export async function disablePush(userId: string): Promise<PushActionResult> {
       if (subscription) await subscription.unsubscribe();
     }
     const deviceId = getDeviceId();
-    await updateDoc(doc(db, 'users', userId), {
-      [`pushSubscriptions.${deviceId}`]: null,
-      updatedAt: Timestamp.now(),
-    });
+    // Guarda no-op: perfil já sem assinatura deste aparelho não regrava.
+    if (!known || known.subscription) {
+      await updateDoc(doc(db, 'users', userId), {
+        [`pushSubscriptions.${deviceId}`]: null,
+        updatedAt: Timestamp.now(),
+      });
+    }
+    writeSavedFingerprint(userId, deviceId, null);
     return { status: 'disabled', message: 'Notificações desativadas neste dispositivo.' };
   } catch (error) {
     console.error('Falha ao desativar push:', error);
@@ -198,7 +274,7 @@ export async function disablePush(userId: string): Promise<PushActionResult> {
  * Garante que, se a permissão já foi concedida, a assinatura existe e está
  * salva no Firestore. Roda ao abrir o app (sem pedir permissão de novo).
  */
-export async function syncPush(userId: string): Promise<PushStatus> {
+export async function syncPush(userId: string, known?: KnownPushState): Promise<PushStatus> {
   const support = getPushSupport();
   if (support === 'ios-needs-install') return 'ios-needs-install';
   if (support === 'insecure' || support === 'unsupported') return 'unsupported';
@@ -216,7 +292,7 @@ export async function syncPush(userId: string): Promise<PushStatus> {
         applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY),
       });
     }
-    await saveSubscription(userId, subscription);
+    await saveSubscription(userId, subscription, known);
     return 'enabled';
   } catch (error) {
     console.error('Falha ao sincronizar push:', error);

@@ -22,6 +22,7 @@ import { cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, Timestamp } from 'firebase-admin/firestore';
 import { unzipSync } from 'fflate';
 import { isCrossProjectEnvironment } from './sessionAuth.js';
+import { createKeyedQueue, createMemoizedAsync } from './singleFlight.js';
 
 export interface FundQuotaEntry {
   date: string; // YYYY-MM-DD
@@ -157,9 +158,7 @@ function getCacheDb() {
 // Cache em memória
 // ---------------------------------------------------------------------------
 
-const csvMemoryCache = new Map<string, { csv: string; fetchedAt: number }>();
 const monthMemoryCache = new Map<string, { series: FundQuotaEntry[]; fetchedAt: number }>();
-let registryCache: { rows: FundRegistryRow[]; fetchedAt: number } | null = null;
 
 function trimMemoryCacheIfNeeded() {
   if (monthMemoryCache.size <= 300) return;
@@ -216,22 +215,24 @@ async function downloadZipCsv(url: string): Promise<string> {
 // Informe diário (cotas)
 // ---------------------------------------------------------------------------
 
-async function loadMonthCsv(month: string): Promise<string> {
-  const now = Date.now();
-  const cached = csvMemoryCache.get(month);
-  const ttl = month < brazilCurrentMonth() ? CSV_PAST_TTL_MS : CSV_CURRENT_TTL_MS;
-  if (cached && now - cached.fetchedAt < ttl) return cached.csv;
-
-  const csv = await downloadZipCsv(
-    `${CVM_BASE}/DOC/INF_DIARIO/DADOS/inf_diario_fi_${month.replace('-', '')}.zip`
-  );
-  csvMemoryCache.set(month, { csv, fetchedAt: now });
-  if (csvMemoryCache.size > 2) {
-    const oldestKey = csvMemoryCache.keys().next().value;
-    if (oldestKey && oldestKey !== month) csvMemoryCache.delete(oldestKey);
+/**
+ * CSV mensal com single-flight: sem ele, N chamadas concorrentes com o
+ * cache vencido baixavam o ZIP mensal da CVM N vezes (stampede). Teto de
+ * 3 meses em memória (CSV é grande); TTL curto no mês corrente, 1h no
+ * passado. Erro não é cacheado — mês ainda não publicado (404) segue
+ * tratado por quem chama a cada tentativa.
+ */
+const loadMonthCsv = createMemoizedAsync<string>(
+  (month) =>
+    downloadZipCsv(
+      `${CVM_BASE}/DOC/INF_DIARIO/DADOS/inf_diario_fi_${month.replace('-', '')}.zip`
+    ),
+  {
+    ttlMs: (_csv, month) =>
+      month < brazilCurrentMonth() ? CSV_PAST_TTL_MS : CSV_CURRENT_TTL_MS,
+    maxEntries: 3,
   }
-  return csv;
-}
+);
 
 function parseInformeForCnpjs(csv: string, cnpjs: Set<string>): Map<string, FundQuotaEntry[]> {
   const result = new Map<string, FundQuotaEntry[]>();
@@ -394,7 +395,7 @@ interface MonthSeriesResult {
   stale?: boolean;
 }
 
-async function getMonthSeries(
+async function getMonthSeriesInner(
   cnpjs: string[],
   month: string
 ): Promise<Map<string, MonthSeriesResult>> {
@@ -476,6 +477,24 @@ async function getMonthSeries(
   // Aguarda a gravação para garantir que o cache sobreviva ao fim da lambda
   await writeMonthCacheToFirestore(month, toStore);
   return result;
+}
+
+/**
+ * Fila por mês: subconjuntos sobrepostos ([A,B] e [A]) não têm a mesma
+ * chave de cache, então sem serializar os dois faziam getAll + download +
+ * batch de escrita duplicados no mesmo mês (stampede no Firestore, não só
+ * na CVM). Serializado por mês, o segundo enxerga o cache de memória que
+ * o primeiro aqueceu: rajada de K chamadas no mesmo mês custa 1 getAll
+ * (<= nº de CNPJs distintos R) + 1 batch (<= idem W), não K vezes isso.
+ * Meses diferentes seguem em paralelo; não há reentrância no mesmo mês.
+ */
+const queueMonthSeries = createKeyedQueue();
+
+function getMonthSeries(
+  cnpjs: string[],
+  month: string
+): Promise<Map<string, MonthSeriesResult>> {
+  return queueMonthSeries(month, () => getMonthSeriesInner(cnpjs, month));
 }
 
 function selectEntry(
@@ -740,17 +759,24 @@ function parseRegistry(csv: string): FundRegistryRow[] {
   return rows;
 }
 
-async function loadRegistryRows(): Promise<FundRegistryRow[]> {
-  const now = Date.now();
-  if (registryCache && now - registryCache.fetchedAt < REGISTRY_TTL_MS) {
-    return registryCache.rows;
-  }
-  const files = await downloadZipEntries(`${CVM_BASE}/CAD/DADOS/registro_fundo_classe.zip`);
-  const entry = files['registro_classe.csv'] || getCsvEntry(files);
-  if (!entry) throw new Error('cvm-registry-empty');
-  const rows = parseRegistry(decodeCvmText(entry));
-  registryCache = { rows, fetchedAt: now };
-  return rows;
+/**
+ * Registro de classes com single-flight + stale-if-error: busca concorrente
+ * com cache vencido baixa o ZIP do registro uma vez só; se a CVM cair na
+ * renovação, serve o registro vencido em vez de erro (nome/CNPJ mudam
+ * devagar — melhor que 502 na busca).
+ */
+const loadRegistryRowsMemo = createMemoizedAsync<FundRegistryRow[]>(
+  async () => {
+    const files = await downloadZipEntries(`${CVM_BASE}/CAD/DADOS/registro_fundo_classe.zip`);
+    const entry = files['registro_classe.csv'] || getCsvEntry(files);
+    if (!entry) throw new Error('cvm-registry-empty');
+    return parseRegistry(decodeCvmText(entry));
+  },
+  { ttlMs: REGISTRY_TTL_MS, maxEntries: 1, staleIfError: true }
+);
+
+function loadRegistryRows(): Promise<FundRegistryRow[]> {
+  return loadRegistryRowsMemo('registry');
 }
 
 export async function searchFunds(query: string, limit = 20): Promise<FundSearchItem[]> {

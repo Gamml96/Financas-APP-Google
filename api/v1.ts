@@ -11,8 +11,13 @@
  *
  * Segurança:
  *  - Chaves são guardadas como scrypt(secret, salt) — nunca em texto puro.
- *  - Escopos por chave, rate limit por minuto, revogação imediata.
- *  - Idempotência por header e deduplicação por `externalId`.
+ *  - Escopos por chave e rate limit local por minuto (memória da
+ *    instância, sem leitura/escrita no Firestore por requisição).
+ *    A ficha da chave fica em cache por 30 s: revogar vale na hora na
+ *    instância que revogou e em até 30 s nas demais — tradeoff
+ *    documentado em docs/api-quota.md.
+ *  - Idempotência por header (TTL 24 h, lease anti-travamento) e
+ *    deduplicação por `externalId`.
  *  - Nenhuma resposta inclui hash, salt ou o token.
  *
  * Variáveis de ambiente:
@@ -24,10 +29,17 @@
  *    o Firestore do outro projeto (ver getDb).
  *
  * `updatedAt` é sempre FieldValue.serverTimestamp() (relógio do
- * Firestore, igual ao app): o watermark de sincronização dos
- * investimentos depende de updatedAt monotônico do servidor, não do
+ * Firestore, igual ao app): o watermark de sincronização (investimentos
+ * e transações) depende de updatedAt monotônico do servidor, não do
  * relógio da lambda. Respostas montadas localmente usam um Timestamp
  * estimado só para exibição; o gravado é o do servidor.
+ *
+ * Transações: toda escrita (criar/editar/excluir, grupo/futuras,
+ * vínculo de fatura, pago/aberta, renomear categoria) passa por
+ * `commitServerTransactionWrites` — carimbo, tombstone na exclusão e
+ * delta do documento resumo no mesmo batch, igual ao cliente.
+ * Tombstone não existe para a API: fora de lista/resumo/lembrete,
+ * 404 no detalhe/edição/exclusão e ignorado na dedup por externalId.
  */
 
 import process from 'node:process';
@@ -110,6 +122,26 @@ import {
   isCrossProjectEnvironment,
   requireAllowedSession,
 } from './_lib/sessionAuth.js';
+import {
+  API_QUOTA_BUDGETS,
+  AUTH_CACHE_TTL_MS,
+  AUTH_NEGATIVE_CACHE_TTL_MS,
+  LocalRateLimiter,
+  SESSION_RATE_LIMIT_PER_MINUTE,
+  TtlCache,
+} from './_lib/apiQuota.js';
+import { isTombstonedTx } from './_lib/paidStatus.js';
+import { summaryAccountInfo } from './_lib/userSummary.js';
+import {
+  addSummaryAccountToBatch,
+  commitServerTransactionWrites,
+  hasValidUserSummary,
+  removeSummaryAccountInBatch,
+  summaryTxFromData,
+  type ServerTxWrite,
+} from './_lib/transactionWrites.js';
+
+export { API_QUOTA_BUDGETS };
 
 export const config = { maxDuration: 45 };
 
@@ -124,7 +156,9 @@ export const MAX_BATCH_BODY_BYTES = 256 * 1024;
 export const MAX_BATCH_OPERATIONS = 400;
 /** Limite de valores de um `in` do Firestore. */
 export const FIRESTORE_IN_CHUNK = 30;
-const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+/** Lease de uma reserva em andamento: maior que maxDuration (45 s). */
+export const IDEMPOTENCY_LEASE_MS = 2 * 60 * 1000;
 
 const ALL_SCOPES = [
   'transactions:write',
@@ -188,6 +222,12 @@ interface AuthInfo {
   label?: string;
   scopes: Scope[];
   rate?: { limit: number; remaining: number; resetAt: number };
+  /** Metadados da chave vindos do cache de auth (GET /me sem reler). */
+  keyMeta?: {
+    hint: string;
+    createdAt: string | null;
+    lastUsedAt: string | null;
+  };
 }
 
 class ApiError extends Error {
@@ -245,11 +285,29 @@ function fail(res: VercelResponse, error: ApiError): void {
   });
 }
 
-function applyRateHeaders(res: VercelResponse, auth: AuthInfo): void {
-  if (!auth.rate) return;
-  res.setHeader('X-RateLimit-Limit', String(auth.rate.limit));
-  res.setHeader('X-RateLimit-Remaining', String(Math.max(0, auth.rate.remaining)));
-  res.setHeader('X-RateLimit-Reset', String(Math.ceil(auth.rate.resetAt / 1000)));
+function applyRateHeaders(
+  res: VercelResponse,
+  rate: { limit: number; remaining: number; resetAt: number } | undefined
+): void {
+  if (!rate) return;
+  res.setHeader('X-RateLimit-Limit', String(rate.limit));
+  res.setHeader('X-RateLimit-Remaining', String(Math.max(0, rate.remaining)));
+  res.setHeader('X-RateLimit-Reset', String(Math.ceil(rate.resetAt / 1000)));
+}
+
+/** 413 padronizado quando uma rota passaria do orçamento de cota. */
+function quotaBudgetError(
+  what: string,
+  budget: number,
+  hint: string,
+  scanned?: number
+): ApiError {
+  return new ApiError(
+    413,
+    'quota-budget-exceeded',
+    `${what} passaria do orçamento de cota desta requisição (${budget}). ${hint}`,
+    { budget, ...(scanned !== undefined ? { scanned } : {}), hint }
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -442,37 +500,57 @@ function extractToken(req: VercelRequest): string {
   return firstHeader(req.headers['x-api-key']).trim();
 }
 
-async function consumeRateLimit(
-  db: Firestore,
-  keyId: string,
-  limit: number
-): Promise<{ allowed: boolean; remaining: number; resetAt: number }> {
-  const ref = db.collection('apiKeys').doc(keyId);
-  return db.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
-    if (!snap.exists) throw new ApiError(401, 'invalid-key', 'Chave de API inválida.');
-    const data = snap.data() || {};
-    if (data.revoked === true) throw new ApiError(401, 'invalid-key', 'Chave de API inválida.');
+/**
+ * Ficha da chave em cache de memória (TTL curto). Guardamos salt/hash
+ * para continuar conferindo o segredo por scrypt a cada requisição —
+ * o cache economiza a leitura no Firestore, não a verificação.
+ * Nunca guardamos o segredo nem o token.
+ */
+interface CachedApiKey {
+  uid: string;
+  label?: string;
+  hint: string;
+  scopes: Scope[];
+  limitPerMinute: number;
+  salt: string;
+  hash: string;
+  createdAt: string | null;
+  /** Valor legado gravado; o uso atual é rastreado em memória. */
+  storedLastUsedAt: string | null;
+}
 
-    const now = Date.now();
-    let windowStart = Number(data.rlStart) || 0;
-    let count = Number(data.rlCount) || 0;
-    if (!windowStart || now - windowStart >= 60_000) {
-      windowStart = now;
-      count = 0;
-    }
+const apiKeyCache = new TtlCache<CachedApiKey>(1_000);
+/** keyId -> mensagem de recusa (inexistente/revogada), TTL ainda menor. */
+const apiKeyNegativeCache = new TtlCache<string>(1_000);
+const localRateLimiter = new LocalRateLimiter();
 
-    if (count >= limit) {
-      tx.update(ref, { rlStart: windowStart, rlCount: count });
-      return { allowed: false, remaining: 0, resetAt: windowStart + 60_000 };
-    }
+/** Revogar/criar nesta instância invalida o cache local na hora. */
+function forgetCachedApiKey(keyId: string): void {
+  apiKeyCache.delete(keyId);
+  apiKeyNegativeCache.delete(keyId);
+}
 
-    tx.update(ref, {
-      rlStart: windowStart,
-      rlCount: count + 1,
-      lastUsedAt: Timestamp.now(),
-    });
-    return { allowed: true, remaining: limit - count - 1, resetAt: windowStart + 60_000 };
+/** Último uso conhecido: memória desta instância ou valor legado. */
+function knownLastUsedAt(keyId: string, stored: string | null): string | null {
+  const local = localRateLimiter.lastSeenAt(`key:${keyId}`);
+  if (!local) return stored;
+  const localIso = new Date(local).toISOString();
+  return !stored || localIso > stored ? localIso : stored;
+}
+
+function rateLimitedError(decision: {
+  limit: number;
+  remaining: number;
+  resetAt: number;
+  retryAfterSeconds: number;
+}): ApiError {
+  return new ApiError(429, 'rate-limited', 'Muitas requisições. Tente novamente em instantes.', {
+    retryAfterSeconds: decision.retryAfterSeconds,
+    rateLimit: {
+      limit: decision.limit,
+      remaining: decision.remaining,
+      resetAt: decision.resetAt,
+    },
   });
 }
 
@@ -491,49 +569,110 @@ async function authenticate(req: VercelRequest, db: Firestore): Promise<AuthInfo
     if (!match) throw new ApiError(401, 'invalid-key', 'Chave de API inválida.');
 
     const [, keyId, secret] = match;
-    const snap = await db.collection('apiKeys').doc(keyId).get();
-    if (!snap.exists) throw new ApiError(401, 'invalid-key', 'Chave de API inválida.');
 
-    const data = snap.data() || {};
-    if (data.revoked === true) throw new ApiError(401, 'invalid-key', 'Chave de API revogada.');
+    // Sem leitura nem escrita no Firestore no caminho quente: cache
+    // positivo (30 s) + contador local. Só o cache miss lê 1 documento.
+    // Tradeoff de revogação entre instâncias: docs/api-quota.md.
+    let cached = apiKeyCache.get(keyId);
+    if (!cached) {
+      const refused = apiKeyNegativeCache.get(keyId);
+      if (refused) throw new ApiError(401, 'invalid-key', refused);
 
-    const salt = Buffer.from(String(data.salt || ''), 'base64');
-    const expected = Buffer.from(String(data.hash || ''), 'base64');
-    if (salt.length === 0 || expected.length === 0) {
-      throw new ApiError(401, 'invalid-key', 'Chave de API inválida.');
+      const snap = await db.collection('apiKeys').doc(keyId).get();
+      if (!snap.exists) {
+        apiKeyNegativeCache.set(
+          keyId,
+          'Chave de API inválida.',
+          AUTH_NEGATIVE_CACHE_TTL_MS
+        );
+        throw new ApiError(401, 'invalid-key', 'Chave de API inválida.');
+      }
+      const data = snap.data() || {};
+      if (data.revoked === true) {
+        apiKeyNegativeCache.set(
+          keyId,
+          'Chave de API revogada.',
+          AUTH_NEGATIVE_CACHE_TTL_MS
+        );
+        throw new ApiError(401, 'invalid-key', 'Chave de API revogada.');
+      }
+      cached = {
+        uid: String(data.uid || ''),
+        label: typeof data.label === 'string' ? data.label : undefined,
+        hint: typeof data.hint === 'string' ? data.hint : '',
+        scopes: Array.isArray(data.scopes)
+          ? (data.scopes.filter((scope: unknown) =>
+              ALL_SCOPES.includes(scope as Scope)
+            ) as Scope[])
+          : [],
+        limitPerMinute: Number(data.limitPerMinute) || DEFAULT_RATE_LIMIT,
+        salt: String(data.salt || ''),
+        hash: String(data.hash || ''),
+        createdAt: tsToIso(data.createdAt),
+        storedLastUsedAt: tsToIso(data.lastUsedAt),
+      };
+      // Só cacheia ficha utilizável; hash/salt quebrados recusam sempre
+      // relendo (conserto manual no banco vale na hora).
+      if (cached.salt && cached.hash && cached.uid) {
+        apiKeyCache.set(keyId, cached, AUTH_CACHE_TTL_MS);
+      }
     }
 
+    const salt = Buffer.from(cached.salt, 'base64');
+    const expected = Buffer.from(cached.hash, 'base64');
+    if (!cached.uid || salt.length === 0 || expected.length === 0) {
+      throw new ApiError(401, 'invalid-key', 'Chave de API inválida.');
+    }
     const received = scryptSync(secret, salt, expected.length);
     if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
+      // Segredo errado não envenena o cache: a chave legítima segue
+      // autenticando sem reler o Firestore.
       throw new ApiError(401, 'invalid-key', 'Chave de API inválida.');
     }
 
-    const limit = Number(data.limitPerMinute) || DEFAULT_RATE_LIMIT;
-    const rate = await consumeRateLimit(db, keyId, limit);
-    if (!rate.allowed) {
-      throw new ApiError(429, 'rate-limited', 'Muitas requisições. Tente novamente em instantes.', {
-        retryAfterSeconds: Math.max(1, Math.ceil((rate.resetAt - Date.now()) / 1000)),
-      });
-    }
-
-    const scopes = Array.isArray(data.scopes)
-      ? (data.scopes.filter((s: unknown) => ALL_SCOPES.includes(s as Scope)) as Scope[])
-      : [];
+    const decision = localRateLimiter.consume(`key:${keyId}`, cached.limitPerMinute);
+    if (!decision.allowed) throw rateLimitedError(decision);
 
     return {
-      uid: String(data.uid || ''),
+      uid: cached.uid,
       kind: 'key',
       keyId,
-      label: typeof data.label === 'string' ? data.label : undefined,
-      scopes,
-      rate: { limit, remaining: rate.remaining, resetAt: rate.resetAt },
+      label: cached.label,
+      scopes: [...cached.scopes],
+      rate: {
+        limit: decision.limit,
+        remaining: decision.remaining,
+        resetAt: decision.resetAt,
+      },
+      keyMeta: {
+        hint: cached.hint,
+        createdAt: cached.createdAt,
+        lastUsedAt: knownLastUsedAt(keyId, cached.storedLastUsedAt),
+      },
     };
   }
 
   try {
     const session = await requireAllowedSession(`Bearer ${token}`);
-    return { uid: session.uid, kind: 'session', scopes: [...ALL_SCOPES] };
+    // Sessão também tem teto local (generoso): varredura abusiva com
+    // token do app não fica sem freio só por não ser chave de API.
+    const decision = localRateLimiter.consume(
+      `session:${session.uid}`,
+      SESSION_RATE_LIMIT_PER_MINUTE
+    );
+    if (!decision.allowed) throw rateLimitedError(decision);
+    return {
+      uid: session.uid,
+      kind: 'session',
+      scopes: [...ALL_SCOPES],
+      rate: {
+        limit: decision.limit,
+        remaining: decision.remaining,
+        resetAt: decision.resetAt,
+      },
+    };
   } catch (error) {
+    if (error instanceof ApiError) throw error;
     if (error instanceof SessionAuthError) throw new ApiError(error.status, error.code, error.message);
     throw new ApiError(401, 'invalid-token', 'Sessão inválida ou expirada.');
   }
@@ -656,6 +795,30 @@ function tsToIso(value: unknown): string | null {
   return null;
 }
 
+/** Campos projetados nas leituras de transação (+ deletedAt p/ filtrar). */
+const TRANSACTION_READ_FIELDS = [
+  'accountId',
+  'amount',
+  'type',
+  'paymentType',
+  'category',
+  'description',
+  'date',
+  'dueDate',
+  'installment',
+  'totalInstallments',
+  'groupId',
+  'invoiceAccountId',
+  'invoiceDueDate',
+  'isPaid',
+  'paidAt',
+  'externalId',
+  'source',
+  'createdAt',
+  'updatedAt',
+  'deletedAt',
+] as const;
+
 function serializeTransaction(id: string, data: DocumentData) {
   return {
     id,
@@ -677,6 +840,8 @@ function serializeTransaction(id: string, data: DocumentData) {
     externalId: data.externalId ?? null,
     source: data.source ?? null,
     createdAt: tsToIso(data.createdAt),
+    // Carimbo de escrita (watermark); null em legado nunca reescrito.
+    updatedAt: tsToIso(data.updatedAt),
   };
 }
 
@@ -740,15 +905,15 @@ function handleIndex(res: VercelResponse): void {
         'GET  /api/v1/investments?type=&ticker=&summary=1&limit=&cursor=&includeOperations=0',
         'POST /api/v1/investments',
         'GET  /api/v1/investments/:id',
-        'PATCH /api/v1/investments/:id',
+        'PATCH /api/v1/investments/:id?detail=0',
         'DELETE /api/v1/investments/:id',
-        'GET  /api/v1/investments/:id/operations',
+        'GET  /api/v1/investments/:id/operations?limit=200&cursor=...',
         'POST /api/v1/investments/operations:batch',
         'POST /api/v1/investments/:id/operations?detail=1',
         'GET  /api/v1/investments/:id/operations/:operationId',
-        'PATCH /api/v1/investments/:id/operations/:operationId',
-        'DELETE /api/v1/investments/:id/operations/:operationId',
-        'GET  /api/v1/keys',
+        'PATCH /api/v1/investments/:id/operations/:operationId?detail=0',
+        'DELETE /api/v1/investments/:id/operations/:operationId?detail=0',
+        'GET  /api/v1/keys?limit=100&cursor=...',
         'POST /api/v1/keys',
         'DELETE /api/v1/keys/:id',
       ],
@@ -761,7 +926,9 @@ function handleIndex(res: VercelResponse): void {
 // Rotas: conta e catálogos
 // ---------------------------------------------------------------------------
 
-async function handleMe(db: Firestore, auth: AuthInfo, res: VercelResponse): Promise<void> {
+async function handleMe(_db: Firestore, auth: AuthInfo, res: VercelResponse): Promise<void> {
+  // Sem leitura no Firestore: os metadados da chave vêm do cache de
+  // autenticação (antes, /me relia apiKeys mesmo com a ficha em mãos).
   const body: Record<string, unknown> = {
     uid: auth.uid,
     kind: auth.kind,
@@ -769,15 +936,13 @@ async function handleMe(db: Firestore, auth: AuthInfo, res: VercelResponse): Pro
   };
 
   if (auth.kind === 'key' && auth.keyId) {
-    const snap = await db.collection('apiKeys').doc(auth.keyId).get();
-    const data = snap.exists ? snap.data() || {} : {};
     body.key = {
       id: auth.keyId,
-      label: data.label || '',
-      hint: data.hint || '',
+      label: auth.label || '',
+      hint: auth.keyMeta?.hint || '',
       scopes: auth.scopes,
-      createdAt: tsToIso(data.createdAt),
-      lastUsedAt: tsToIso(data.lastUsedAt),
+      createdAt: auth.keyMeta?.createdAt ?? null,
+      lastUsedAt: auth.keyMeta?.lastUsedAt ?? null,
     };
   }
 
@@ -792,13 +957,36 @@ async function handleMe(db: Firestore, auth: AuthInfo, res: VercelResponse): Pro
   ok(res, 200, body);
 }
 
-async function loadAccounts(db: Firestore, uid: string) {
-  const snap = await db.collection('accounts').where('userId', '==', uid).get();
+/**
+ * Contas do usuário com teto de varredura: acima do orçamento a rota
+ * falha com 413 em vez de devolver lista parcial como se fosse tudo.
+ * `fields` projeta só o necessário (menos banda; a leitura conta igual).
+ */
+async function loadAccounts(db: Firestore, uid: string, fields?: string[]) {
+  let query: Query = db.collection('accounts').where('userId', '==', uid);
+  if (fields?.length) query = query.select(...fields);
+  const snap = await query.limit(API_QUOTA_BUDGETS.referenceList + 1).get();
+  if (snap.size > API_QUOTA_BUDGETS.referenceList) {
+    throw quotaBudgetError(
+      'Listar contas',
+      API_QUOTA_BUDGETS.referenceList,
+      'Há contas demais para uma listagem única; fale com o suporte do app.'
+    );
+  }
   return snap.docs.map((doc) => ({ id: doc.id, ref: doc.ref, data: doc.data() }));
 }
 
-async function loadCustomCategories(db: Firestore, uid: string) {
-  const snap = await db.collection('categories').where('userId', '==', uid).get();
+async function loadCustomCategories(db: Firestore, uid: string, fields?: string[]) {
+  let query: Query = db.collection('categories').where('userId', '==', uid);
+  if (fields?.length) query = query.select(...fields);
+  const snap = await query.limit(API_QUOTA_BUDGETS.referenceList + 1).get();
+  if (snap.size > API_QUOTA_BUDGETS.referenceList) {
+    throw quotaBudgetError(
+      'Listar categorias',
+      API_QUOTA_BUDGETS.referenceList,
+      'Há categorias demais para uma listagem única; fale com o suporte do app.'
+    );
+  }
   return snap.docs.map((doc) => ({ id: doc.id, ref: doc.ref, data: doc.data() }));
 }
 
@@ -807,7 +995,7 @@ async function loadKnownCategories(
   db: Firestore,
   uid: string
 ): Promise<{ custom: Awaited<ReturnType<typeof loadCustomCategories>>; known: KnownCategory[] }> {
-  const custom = await loadCustomCategories(db, uid);
+  const custom = await loadCustomCategories(db, uid, ['name', 'type']);
   const seen = new Set(custom.map((c) => String(c.data.name || '')));
   const known: KnownCategory[] = [
     ...DEFAULT_CATEGORIES.filter((c) => !seen.has(c.name)),
@@ -835,34 +1023,73 @@ async function loadOwnedAccount(db: Firestore, auth: AuthInfo, id: string) {
   return { ref: snap.ref, data };
 }
 
-async function unsetOtherFavorites(
-  db: Firestore,
-  uid: string,
+/**
+ * Desfavorita as outras contas no batch do chamador (conta + resumo +
+ * favorita gravam juntos). Reaproveita a lista já lida: favoritar não
+ * varre `accounts` de novo só para achar a favorita anterior.
+ */
+function addUnsetOtherFavoritesToBatch(
+  batch: ReturnType<Firestore['batch']>,
+  accounts: Awaited<ReturnType<typeof loadAccounts>>,
   exceptId: string | null
-): Promise<void> {
-  const accounts = await loadAccounts(db, uid);
-  const others = accounts.filter(
-    (acc) => acc.id !== exceptId && acc.data.isFavorite === true
-  );
-  if (others.length === 0) return;
-  const batch = db.batch();
-  for (const acc of others) batch.update(acc.ref, { isFavorite: false });
-  await batch.commit();
+): void {
+  for (const acc of accounts) {
+    if (acc.id !== exceptId && acc.data.isFavorite === true) {
+      batch.update(acc.ref, {
+        isFavorite: false,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+  }
 }
 
-async function countTransactionsWhere(
+/**
+ * Conta lançamentos VIVOS (tombstone não bloqueia excluir conta/
+ * categoria nem trocar tipo). A agregação `count()` conta tombstone
+ * junto, então ela só decide o caminho: zero = zero; até o orçamento,
+ * varredura projetada conta exato; acima, varre o orçamento — achou
+ * vivo, devolve contagem mínima truncada (a guarda já bloqueia); só
+ * tombstone no orçamento inteiro, 413 em vez de liberar no escuro
+ * (expurgue tombstones antigos, docs/api-quota.md).
+ */
+async function countLiveTransactionsWhere(
   db: Firestore,
   uid: string,
   field: 'accountId' | 'category',
   value: string
-): Promise<number> {
-  const snap = await db
+): Promise<{ count: number; truncated: boolean }> {
+  const baseQuery = db
     .collection('transactions')
     .where('userId', '==', uid)
-    .where(field, '==', value)
-    .count()
-    .get();
-  return snap.data().count;
+    .where(field, '==', value);
+  const total = (await baseQuery.count().get()).data().count;
+  if (total === 0) return { count: 0, truncated: false };
+
+  const budget = API_QUOTA_BUDGETS.liveTransactionScan;
+  let live = 0;
+  let scanned = 0;
+  let cursor: QueryDocumentSnapshot | null = null;
+  while (scanned <= budget) {
+    const pageLimit = Math.min(500, budget + 1 - scanned);
+    let pageQuery = baseQuery.orderBy('__name__').select('deletedAt').limit(pageLimit);
+    if (cursor) pageQuery = pageQuery.startAfter(cursor);
+    const page = await pageQuery.get();
+    if (page.empty) break;
+    scanned += page.size;
+    for (const doc of page.docs) {
+      if (!isTombstonedTx(doc.data())) live += 1;
+    }
+    cursor = page.docs[page.docs.length - 1];
+    if (page.size < pageLimit) break;
+  }
+  if (scanned <= budget) return { count: live, truncated: false };
+  if (live > 0) return { count: live, truncated: true };
+  throw quotaBudgetError(
+    'Conferir lançamentos vivos',
+    budget,
+    'Há tombstones demais para provar que não resta lançamento vivo; expurgue os antigos antes.',
+    scanned
+  );
 }
 
 async function handleCreateAccount(
@@ -876,7 +1103,7 @@ async function handleCreateAccount(
   if (parsed.ok === false) throw new ApiError(400, 'invalid-request', parsed.message);
   const input = parsed.value;
 
-  const existing = await loadAccounts(db, auth.uid);
+  const existing = await loadAccounts(db, auth.uid, ['name', 'isFavorite']);
   if (hasDuplicateName(input.name as string, existing.map((a) => String(a.data.name || '')))) {
     throw new ApiError(409, 'duplicate-account', `Já existe uma conta chamada "${input.name}".`);
   }
@@ -893,6 +1120,7 @@ async function handleCreateAccount(
     initialBalanceDate: Timestamp.now(),
     isFavorite: input.isFavorite === true,
     createdAt: Timestamp.now(),
+    updatedAt: FieldValue.serverTimestamp(),
     source: 'api',
   };
   if (isCredit) {
@@ -905,8 +1133,17 @@ async function handleCreateAccount(
   }
   if (input.favoritePaymentType) payload.favoritePaymentType = input.favoritePaymentType;
 
-  if (payload.isFavorite) await unsetOtherFavorites(db, auth.uid, null);
-  const ref = await db.collection('accounts').add(payload);
+  // Conta + favorita anterior + entrada no documento resumo no mesmo
+  // batch: sem a entrada, o saldo derivável do resumo ignorava a
+  // conta nova até a reconciliação do cliente.
+  const ref = db.collection('accounts').doc();
+  const batch = db.batch();
+  if (payload.isFavorite) addUnsetOtherFavoritesToBatch(batch, existing, null);
+  batch.set(ref, payload);
+  if (await hasValidUserSummary(db, auth.uid)) {
+    addSummaryAccountToBatch(db, batch, auth.uid, ref.id, summaryAccountInfo(payload));
+  }
+  await batch.commit();
   ok(res, 201, { account: serializeAccount(ref.id, payload) });
 }
 
@@ -934,9 +1171,12 @@ async function handleUpdateAccount(
   if (parsed.ok === false) throw new ApiError(400, 'invalid-request', parsed.message);
   const input = parsed.value;
 
+  let existingAccounts: Awaited<ReturnType<typeof loadAccounts>> | undefined;
+  if (input.name !== undefined || input.isFavorite === true) {
+    existingAccounts = await loadAccounts(db, auth.uid, ['name', 'isFavorite']);
+  }
   if (input.name !== undefined) {
-    const existing = await loadAccounts(db, auth.uid);
-    const others = existing
+    const others = (existingAccounts ?? [])
       .filter((a) => a.id !== id)
       .map((a) => String(a.data.name || ''));
     if (hasDuplicateName(input.name, others)) {
@@ -945,22 +1185,45 @@ async function handleUpdateAccount(
   }
 
   // Trocar o tipo de uma conta com histórico quebra a regra de vencimento
-  // dos lançamentos de crédito; exige conta sem lançamentos.
+  // dos lançamentos de crédito; exige conta sem lançamentos vivos.
   if (input.type !== undefined && input.type !== current.type) {
-    const count = await countTransactionsWhere(db, auth.uid, 'accountId', id);
+    const { count, truncated } = await countLiveTransactionsWhere(
+      db,
+      auth.uid,
+      'accountId',
+      id
+    );
     if (count > 0) {
       throw new ApiError(
         409,
         'account-in-use',
         'Não é possível trocar o tipo de uma conta com lançamentos.',
-        { transactions: count }
+        { transactions: count, ...(truncated ? { transactionsTruncated: true } : {}) }
       );
     }
   }
 
   const changes: DocumentData = { ...input, updatedAt: FieldValue.serverTimestamp() };
-  if (input.isFavorite === true) await unsetOtherFavorites(db, auth.uid, id);
-  await ref.update(changes);
+  const batch = db.batch();
+  if (input.isFavorite === true && existingAccounts) {
+    addUnsetOtherFavoritesToBatch(batch, existingAccounts, id);
+  }
+  batch.update(ref, changes);
+  // Saldo inicial mudou: entrada do resumo acompanha no mesmo batch.
+  if (
+    input.initialBalance !== undefined &&
+    Number(input.initialBalance) !== Number(current.initialBalance ?? 0) &&
+    (await hasValidUserSummary(db, auth.uid))
+  ) {
+    addSummaryAccountToBatch(
+      db,
+      batch,
+      auth.uid,
+      id,
+      summaryAccountInfo({ ...current, initialBalance: input.initialBalance })
+    );
+  }
+  await batch.commit();
   ok(res, 200, { account: serializeAccount(id, { ...current, ...changes }) });
 }
 
@@ -972,23 +1235,40 @@ async function handleDeleteAccount(
 ): Promise<void> {
   requireScope(auth, 'accounts:delete');
   const { ref } = await loadOwnedAccount(db, auth, id);
-  // Nunca apagar em cascata: conta com lançamentos não é excluída.
-  const count = await countTransactionsWhere(db, auth.uid, 'accountId', id);
+  // Nunca apagar em cascata: conta com lançamentos vivos não é
+  // excluída (só tombstone não bloqueia).
+  const { count, truncated } = await countLiveTransactionsWhere(
+    db,
+    auth.uid,
+    'accountId',
+    id
+  );
   if (count > 0) {
     throw new ApiError(
       409,
       'account-in-use',
       'Esta conta tem lançamentos e não pode ser excluída. Mova ou exclua os lançamentos antes.',
-      { transactions: count }
+      { transactions: count, ...(truncated ? { transactionsTruncated: true } : {}) }
     );
   }
-  await ref.delete();
+  const batch = db.batch();
+  batch.delete(ref);
+  if (await hasValidUserSummary(db, auth.uid)) {
+    removeSummaryAccountInBatch(db, batch, auth.uid, id);
+  }
+  await batch.commit();
   ok(res, 200, { deleted: 1, ids: [id] });
 }
 
 async function handleCategories(db: Firestore, auth: AuthInfo, res: VercelResponse): Promise<void> {
   requireScope(auth, 'categories:read');
-  const { custom } = await loadKnownCategories(db, auth.uid);
+  const custom = await loadCustomCategories(db, auth.uid, [
+    'name',
+    'type',
+    'color',
+    'icon',
+    'parentId',
+  ]);
   const seen = new Set(custom.map((c) => String(c.data.name || '')));
   const defaults = DEFAULT_CATEGORIES.filter((c) => !seen.has(c.name)).map((c) =>
     serializeCategory(null, c)
@@ -1056,6 +1336,7 @@ async function handleCreateCategory(
     icon: input.icon || 'Tag',
     parentId: input.parentId ?? null,
     createdAt: Timestamp.now(),
+    updatedAt: FieldValue.serverTimestamp(),
     source: 'api',
   };
   const ref = await db.collection('categories').add(payload);
@@ -1101,26 +1382,75 @@ async function handleUpdateCategory(
   }
   if (input.parentId) await assertValidParent(db, auth, input.parentId, id);
 
+  // Lançamentos guardam a categoria pelo nome: renomear propaga para o
+  // histórico, senão os lançamentos ficariam com um nome órfão.
+  // Conta ANTES de escrever qualquer coisa: acima do orçamento, 413
+  // sem tocar nem na categoria nem nos lançamentos (nada de metade
+  // renomeada, metade órfã). A contagem inclui tombstones porque o
+  // orçamento limita a VARREDURA; só vivos são reescritos/contados.
+  const renameQuery = renaming
+    ? db
+        .collection('transactions')
+        .where('userId', '==', auth.uid)
+        .where('category', '==', oldName)
+    : null;
+  if (renameQuery) {
+    const total = (await renameQuery.count().get()).data().count;
+    if (total > API_QUOTA_BUDGETS.categoryRenameWrites) {
+      throw quotaBudgetError(
+        'Renomear a categoria',
+        API_QUOTA_BUDGETS.categoryRenameWrites,
+        `São ${total} lançamentos com esse nome; renomeie pelo app ou recategorize em lotes antes.`,
+        total
+      );
+    }
+  }
+
   const changes: DocumentData = { ...input, updatedAt: FieldValue.serverTimestamp() };
   await ref.update(changes);
 
-  // Lançamentos guardam a categoria pelo nome: renomear propaga para o
-  // histórico, senão os lançamentos ficariam com um nome órfão.
   let renamedTransactions = 0;
-  if (renaming) {
-    const snap = await db
-      .collection('transactions')
-      .where('userId', '==', auth.uid)
-      .where('category', '==', oldName)
-      .get();
-    for (let index = 0; index < snap.docs.length; index += 400) {
-      const batch = db.batch();
-      for (const doc of snap.docs.slice(index, index + 400)) {
-        batch.update(doc.ref, { category: input.name });
-      }
-      await batch.commit();
+  if (renameQuery) {
+    // Varredura paginada por cursor (memória limitada a 400 docs).
+    // Tombstone fica fora (não ressuscita nem conta como renomeado) e
+    // cada lançamento vivo é reescrito pelo caminho único: carimbo
+    // `updatedAt` (watermark) + delta do resumo no mesmo batch —
+    // renomear de/para "Transferência" muda o estado aberto/pago e
+    // portanto a contribuição; nos demais casos o delta é vazio.
+    let cursor: QueryDocumentSnapshot | null = null;
+    for (;;) {
+      let pageQuery = renameQuery.orderBy('__name__').limit(400);
+      if (cursor) pageQuery = pageQuery.startAfter(cursor);
+      const page = await pageQuery
+        .select(
+          'accountId',
+          'amount',
+          'type',
+          'paymentType',
+          'category',
+          'date',
+          'dueDate',
+          'isPaid',
+          'paidAt',
+          'invoiceAccountId',
+          'deletedAt'
+        )
+        .get();
+      if (page.empty) break;
+      const writes: ServerTxWrite[] = page.docs
+        .filter((doc) => !isTombstonedTx(doc.data()))
+        .map((doc) => ({
+          ref: doc.ref,
+          kind: 'update' as const,
+          data: { category: input.name },
+          before: summaryTxFromData(doc.data()),
+          after: summaryTxFromData({ ...doc.data(), category: input.name }),
+        }));
+      await commitServerTransactionWrites(db, auth.uid, writes);
+      renamedTransactions += writes.length;
+      cursor = page.docs[page.docs.length - 1];
+      if (page.size < 400) break;
     }
-    renamedTransactions = snap.size;
   }
 
   ok(res, 200, {
@@ -1137,8 +1467,9 @@ async function handleDeleteCategory(
 ): Promise<void> {
   requireScope(auth, 'categories:delete');
   const { ref, data } = await loadOwnedCategory(db, auth, id);
-  // Nunca apagar em cascata: categoria em uso não é excluída.
-  const count = await countTransactionsWhere(
+  // Nunca apagar em cascata: categoria em uso (lançamento vivo) não é
+  // excluída; só tombstone não bloqueia.
+  const { count, truncated } = await countLiveTransactionsWhere(
     db,
     auth.uid,
     'category',
@@ -1149,15 +1480,31 @@ async function handleDeleteCategory(
       409,
       'category-in-use',
       'Esta categoria tem lançamentos e não pode ser excluída. Recategorize os lançamentos antes.',
-      { transactions: count }
+      { transactions: count, ...(truncated ? { transactionsTruncated: true } : {}) }
     );
   }
 
-  // Subcategorias perdem o pai (mesma regra do app).
-  const custom = await loadCustomCategories(db, auth.uid);
+  // Subcategorias perdem o pai (mesma regra do app). Query alvo por
+  // parentId (índice userId+parentId), sem varrer todas as categorias.
+  const subs = await db
+    .collection('categories')
+    .where('userId', '==', auth.uid)
+    .where('parentId', '==', id)
+    .limit(API_QUOTA_BUDGETS.referenceList + 1)
+    .get();
+  if (subs.size > API_QUOTA_BUDGETS.referenceList) {
+    throw quotaBudgetError(
+      'Excluir a categoria',
+      API_QUOTA_BUDGETS.referenceList,
+      'Há subcategorias demais para desvincular de uma vez.'
+    );
+  }
   const batch = db.batch();
-  for (const sub of custom.filter((c) => c.data.parentId === id)) {
-    batch.update(sub.ref, { parentId: null });
+  for (const sub of subs.docs) {
+    batch.update(sub.ref, {
+      parentId: null,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
   }
   batch.delete(ref);
   await batch.commit();
@@ -1165,11 +1512,52 @@ async function handleDeleteCategory(
 }
 
 /**
+ * Lê uma query em blocos de cursor até o fim, debitando um orçamento
+ * compartilhado de leituras. Passou do orçamento: 413, sem devolver
+ * parcial como se fosse completo. Memória limitada ao bloco.
+ */
+async function loadQueryWithinBudget(
+  baseQuery: Query,
+  budget: { reads: number; limit: number },
+  what: string,
+  hint: string,
+  into: Map<string, DocumentData>
+): Promise<void> {
+  let cursor: QueryDocumentSnapshot | null = null;
+  for (;;) {
+    const remaining = budget.limit - budget.reads;
+    if (remaining < 0) throw quotaBudgetError(what, budget.limit, hint, budget.reads);
+    let pageQuery = baseQuery.limit(Math.min(500, remaining + 1));
+    if (cursor) pageQuery = pageQuery.startAfter(cursor);
+    const page = await pageQuery.get();
+    budget.reads += Math.max(1, page.size);
+    if (budget.reads > budget.limit) {
+      throw quotaBudgetError(what, budget.limit, hint, budget.reads);
+    }
+    for (const doc of page.docs) {
+      if (!into.has(doc.id)) into.set(doc.id, doc.data());
+    }
+    if (page.size < Math.min(500, remaining + 1)) break;
+    cursor = page.docs[page.docs.length - 1];
+  }
+}
+
+/**
  * Resumo mensal: totais por data do lançamento + vencimentos do mês.
  *
- * Uma única consulta por `date` (janela de 4 meses para alcançar faturas
- * lançadas antes e vencendo no mês) reaproveita o índice já usado pela
- * listagem — nenhum índice composto novo é necessário.
+ * Três consultas direcionadas (índices em firestore.indexes.json),
+ * unidas por id — antes era uma varredura de 4 meses de lançamentos
+ * (para alcançar fatura lançada antes e vencendo no mês), com teto de
+ * 5.000 e `truncated: true` silencioso no meio dos totais:
+ *  1. `date` dentro do mês (totais/categoria/conta);
+ *  2. `dueDate` dentro do mês (vencimentos e faturas de crédito);
+ *  3. pagamentos de fatura vinculados ao mês (`category=Transferência`
+ *     + `invoiceDueDate` no mês), qualquer que seja a data do
+ *     pagamento — pagar em fevereiro a fatura de janeiro agora conta
+ *     como paga no resumo de janeiro.
+ * Orçamento total de leituras: passou, 413 quota-budget-exceeded em
+ * vez de total parcial. `truncated` segue na resposta (sempre false)
+ * por compatibilidade.
  */
 async function handleSummary(
   db: Firestore,
@@ -1192,26 +1580,75 @@ async function handleSummary(
     throw new ApiError(400, 'invalid-request', '"month" deve ser YYYY-MM.');
   }
 
-  const startMs = startOfDaySP(parseDateInput(range.firstDay, 'month')).getTime();
-  const endMs = endOfDaySP(parseDateInput(range.lastDay, 'month')).getTime();
+  const start = startOfDaySP(parseDateInput(range.firstDay, 'month'));
+  const end = endOfDaySP(parseDateInput(range.lastDay, 'month'));
+  const startMs = start.getTime();
+  const endMs = end.getTime();
 
-  const maxScan = 5000;
-  const snap = await db
-    .collection('transactions')
-    .where('userId', '==', auth.uid)
-    .where('date', '>=', Timestamp.fromDate(startOfDaySP(parseDateInput(range.windowFirstDay, 'month'))))
-    .where('date', '<=', Timestamp.fromMillis(endMs))
-    .orderBy('date', 'desc')
-    .limit(maxScan + 1)
-    .get();
-  const truncated = snap.size > maxScan;
+  const fields = [
+    'type',
+    'amount',
+    'category',
+    'accountId',
+    'paymentType',
+    'invoiceAccountId',
+    'invoiceDueDate',
+    'isPaid',
+    'date',
+    'dueDate',
+    // Tombstone entra na varredura (conta na cota) e sai do total.
+    'deletedAt',
+  ];
+  const byId = new Map<string, DocumentData>();
+  const budget = { reads: 0, limit: API_QUOTA_BUDGETS.summaryReads };
+  const hint =
+    'Use GET /transactions paginando o período, ou peça um mês com menos lançamentos.';
+  const base = () => db.collection('transactions').where('userId', '==', auth.uid);
 
-  const accounts = await loadAccounts(db, auth.uid);
+  await loadQueryWithinBudget(
+    base()
+      .where('date', '>=', Timestamp.fromDate(start))
+      .where('date', '<=', Timestamp.fromMillis(endMs))
+      .orderBy('date')
+      .orderBy('__name__')
+      .select(...fields),
+    budget,
+    'O resumo do mês',
+    hint,
+    byId
+  );
+  await loadQueryWithinBudget(
+    base()
+      .where('dueDate', '>=', Timestamp.fromDate(start))
+      .where('dueDate', '<=', Timestamp.fromMillis(endMs))
+      .orderBy('dueDate')
+      .orderBy('__name__')
+      .select(...fields),
+    budget,
+    'O resumo do mês',
+    hint,
+    byId
+  );
+  await loadQueryWithinBudget(
+    base()
+      .where('category', '==', 'Transferência')
+      .where('invoiceDueDate', '>=', range.firstDay)
+      .where('invoiceDueDate', '<=', range.lastDay)
+      .orderBy('invoiceDueDate')
+      .orderBy('__name__')
+      .select(...fields),
+    budget,
+    'O resumo do mês',
+    hint,
+    byId
+  );
+
+  const accounts = await loadAccounts(db, auth.uid, ['name']);
   const accountNames = new Map(accounts.map((a) => [a.id, String(a.data.name || '')]));
 
+  const liveById = [...byId.values()].filter((data) => !isTombstonedTx(data));
   const summary = summarizeMonth(
-    snap.docs.slice(0, maxScan).map((doc) => {
-      const data = doc.data();
+    liveById.map((data) => {
       const date = timestampToDate(data.date);
       const dueDate = timestampToDate(data.dueDate);
       return {
@@ -1232,7 +1669,18 @@ async function handleSummary(
     endMs
   );
 
-  ok(res, 200, { month: range.month, truncated, ...summary });
+  const estimatedReads = budget.reads + Math.max(1, accounts.length);
+  logApiUsage(
+    'GET /summary',
+    { estimatedReads, estimatedWrites: 0 },
+    { transactions: liveById.length, scanned: byId.size }
+  );
+  ok(res, 200, {
+    month: range.month,
+    truncated: false,
+    usage: { estimatedReads, estimatedWrites: 0, readBudget: budget.limit },
+    ...summary,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,6 +1723,28 @@ async function handleCreateTransaction(
 ): Promise<void> {
   requireScope(auth, 'transactions:write');
   const body = readBody(req);
+  // Reserva antes das leituras de conta/categoria/dedup: replay de
+  // retry custa 1 leitura (a do registro), não a validação inteira.
+  const reservation = await reserveIdempotency(db, auth, req, 'POST /transactions', body);
+  if (reservation.replay) {
+    sendIdempotentReplay(res, reservation.replay);
+    return;
+  }
+  try {
+    await createTransaction(db, auth, body, res, reservation);
+  } catch (error) {
+    await releaseIdempotency(reservation);
+    throw error;
+  }
+}
+
+async function createTransaction(
+  db: Firestore,
+  auth: AuthInfo,
+  body: Record<string, unknown>,
+  res: VercelResponse,
+  reservation: IdempotencyReservation
+): Promise<void> {
 
   const amount = Number(body.amount);
   if (!Number.isFinite(amount) || amount <= 0 || amount > 100_000_000) {
@@ -1333,73 +1803,59 @@ async function handleCreateTransaction(
     throw new ApiError(400, 'invalid-request', '"installments" deve ser um inteiro entre 1 e 48.');
   }
 
-  // Deduplicação por externalId (o bot deve enviar o id da notificação/pedido).
+  // Deduplicação por externalId (o bot deve enviar o id da
+  // notificação/pedido). Tombstone NÃO é duplicata: lançamento
+  // excluído pode ser recriado com o mesmo externalId (igual à dedup
+  // de fatura do cliente). Caminho comum custa 1 leitura (primeiro
+  // documento vivo); só com tombstone na frente varre em blocos, até
+  // o orçamento — acima dele, 413 em vez de duplicar no escuro.
   if (externalId) {
-    const existing = await db
+    const dedupQuery = db
       .collection('transactions')
       .where('userId', '==', auth.uid)
       .where('externalId', '==', externalId)
-      .limit(1)
-      .get();
-    if (!existing.empty) {
-      const doc = existing.docs[0];
-      ok(res, 200, {
+      .orderBy('__name__')
+      .select(...TRANSACTION_READ_FIELDS);
+    let duplicate: QueryDocumentSnapshot | null = null;
+    let scanned = 0;
+    let cursor: QueryDocumentSnapshot | null = null;
+    for (;;) {
+      const pageLimit = scanned === 0 ? 1 : 50;
+      let pageQuery = dedupQuery.limit(pageLimit);
+      if (cursor) pageQuery = pageQuery.startAfter(cursor);
+      const page = await pageQuery.get();
+      if (page.empty) break;
+      scanned += page.size;
+      duplicate = page.docs.find((doc) => !isTombstonedTx(doc.data())) ?? null;
+      if (duplicate) break;
+      if (page.size < pageLimit) break;
+      if (scanned > API_QUOTA_BUDGETS.externalIdScan) {
+        throw quotaBudgetError(
+          'Conferir duplicidade por externalId',
+          API_QUOTA_BUDGETS.externalIdScan,
+          'Há tombstones demais com esse externalId; expurgue os antigos ou use outro externalId.',
+          scanned
+        );
+      }
+      cursor = page.docs[page.docs.length - 1];
+    }
+    if (duplicate) {
+      const responseBody = {
+        ok: true,
         duplicate: true,
-        transactions: [serializeTransaction(doc.id, doc.data())],
-      });
+        transactions: [serializeTransaction(duplicate.id, duplicate.data())],
+      };
+      await completeIdempotency(reservation, 200, responseBody);
+      res.status(200).json(responseBody);
       return;
     }
   }
 
   category = await assertKnownCategory(db, auth, body, category, type);
 
-  // Idempotência por header: reserva antes de criar para evitar corrida.
-  const idempotencyKey = firstHeader(req.headers['idempotency-key']).trim();
-  let idempotencyRef: DocumentReference | null = null;
-  if (idempotencyKey) {
-    if (idempotencyKey.length < 8 || idempotencyKey.length > 200) {
-      throw new ApiError(400, 'invalid-request', '"Idempotency-Key" deve ter entre 8 e 200 caracteres.');
-    }
-    const hash = createHash('sha256').update(`${auth.uid}|${idempotencyKey}`).digest('hex');
-    idempotencyRef = db.collection('apiIdempotency').doc(hash);
-    const stored = await idempotencyRef.get();
-    if (stored.exists) {
-      const data = stored.data() || {};
-      const createdAt = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : 0;
-      if (data.status && data.body && Date.now() - createdAt < IDEMPOTENCY_TTL_MS) {
-        res.setHeader('Idempotent-Replay', 'true');
-        res.status(Number(data.status)).json(data.body);
-        return;
-      }
-      if (!data.status) {
-        throw new ApiError(
-          409,
-          'idempotency-in-progress',
-          'Já existe uma requisição com esta Idempotency-Key em andamento.'
-        );
-      }
-    } else {
-      try {
-        await idempotencyRef.create({
-          uid: auth.uid,
-          keyId: auth.keyId || null,
-          status: 0,
-          body: null,
-          createdAt: Timestamp.now(),
-        });
-      } catch {
-        throw new ApiError(
-          409,
-          'idempotency-in-progress',
-          'Já existe uma requisição com esta Idempotency-Key em andamento.'
-        );
-      }
-    }
-  }
-
   const groupId = installments > 1 ? randomBytes(12).toString('hex') : clientGroupId || null;
   const collection = db.collection('transactions');
-  const batch = db.batch();
+  const writes: ServerTxWrite[] = [];
   const refs: Array<{ id: string; payload: DocumentData }> = [];
 
   for (let index = 0; index < installments; index += 1) {
@@ -1447,16 +1903,17 @@ async function handleCreateTransaction(
       payload.installment = index + 1;
       payload.totalInstallments = installments;
     }
-    batch.set(docRef, payload);
-    refs.push({ id: docRef.id, payload });
+    writes.push({
+      ref: docRef,
+      kind: 'set',
+      data: payload,
+      after: summaryTxFromData(payload),
+    });
+    // updatedAt estimado só para a resposta; o gravado é serverTimestamp.
+    refs.push({ id: docRef.id, payload: { ...payload, updatedAt: Timestamp.now() } });
   }
 
-  try {
-    await batch.commit();
-  } catch (error) {
-    if (idempotencyRef) await idempotencyRef.delete().catch(() => undefined);
-    throw error;
-  }
+  await commitServerTransactionWrites(db, auth.uid, writes);
 
   const responseBody = {
     ok: true,
@@ -1465,24 +1922,25 @@ async function handleCreateTransaction(
     transactions: refs.map((ref) => serializeTransaction(ref.id, ref.payload)),
   };
 
-  if (idempotencyRef) {
-    await idempotencyRef
-      .set(
-        {
-          uid: auth.uid,
-          keyId: auth.keyId || null,
-          status: 201,
-          body: responseBody,
-          createdAt: Timestamp.now(),
-        },
-        { merge: true }
-      )
-      .catch(() => undefined);
-  }
+  await completeIdempotency(reservation, 201, responseBody);
 
   res.status(201).json(responseBody);
 }
 
+/**
+ * Listagem paginada de lançamentos.
+ *
+ * Filtro de igualdade empurrado para o Firestore (accountId ou type);
+ * vencimento e o filtro restante são aplicados em memória sobre a
+ * varredura orçada. A varredura tem
+ * orçamento por página (transactionsScanPerPage) e o cursor guarda a
+ * posição da VARREDURA (último documento lido), não só a do último
+ * item entregue: antes, um vão de >2.000 documentos sem casamento
+ * fazia a página seguinte reler o mesmo vão para sempre (cursor
+ * preso no último item entregue, hasMore sem nextCursor quando a
+ * página vinha vazia). Agora página vazia com hasMore/nextCursor é
+ * possível e significa "continue varrendo".
+ */
 async function handleListTransactions(
   db: Firestore,
   auth: AuthInfo,
@@ -1496,9 +1954,10 @@ async function handleListTransactions(
 
   const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : '';
   const type = typeof req.query.type === 'string' ? req.query.type : '';
+  if (type && type !== 'expense' && type !== 'income') {
+    throw new ApiError(400, 'invalid-request', '"type" deve ser "expense" ou "income".');
+  }
 
-  // Filtro por vencimento: aplicado em memória sobre a mesma varredura dos
-  // filtros accountId/type, sem exigir índice composto novo no Firestore.
   const dueFromRaw = typeof req.query.dueFrom === 'string' ? req.query.dueFrom : '';
   const dueToRaw = typeof req.query.dueTo === 'string' ? req.query.dueTo : '';
   const dueFromMs = dueFromRaw
@@ -1508,6 +1967,7 @@ async function handleListTransactions(
   if (dueFromMs !== null && dueToMs !== null && dueFromMs > dueToMs) {
     throw new ApiError(400, 'invalid-request', '"dueFrom" deve ser anterior a "dueTo".');
   }
+  const hasDueFilter = dueFromMs !== null || dueToMs !== null;
 
   let baseQuery: Query = db.collection('transactions').where('userId', '==', auth.uid);
 
@@ -1520,9 +1980,27 @@ async function handleListTransactions(
     baseQuery = baseQuery.where('date', '<=', Timestamp.fromDate(endOfDaySP(parseDateInput(toRaw, 'to'))));
   }
 
-  baseQuery = baseQuery.orderBy('date', 'desc').orderBy('__name__', 'desc');
+  // Um filtro de igualdade empurrado por vez (índices compostos em
+  // firestore.indexes.json); o resto é filtro residual dentro do
+  // orçamento de varredura. Faixa de vencimento fica residual de
+  // propósito: faixa em dueDate com ordenação por date é combinação
+  // que o Firestore recusa (range e orderBy em campos diferentes).
+  let residualType = false;
+  if (accountId) {
+    baseQuery = baseQuery.where('accountId', '==', accountId);
+    residualType = Boolean(type);
+  } else if (type) {
+    baseQuery = baseQuery.where('type', '==', type);
+  }
+  const residualDue = hasDueFilter;
+  const hasResidual = residualType || residualDue;
 
-  // Cursor do cliente: (data, id) do último item já entregue.
+  baseQuery = baseQuery
+    .orderBy('date', 'desc')
+    .orderBy('__name__', 'desc')
+    .select(...TRANSACTION_READ_FIELDS);
+
+  // Cursor do cliente: (data, id) da posição de varredura já entregue.
   let startAfterValues: [Timestamp, string] | null = null;
   const cursorRaw = typeof req.query.cursor === 'string' ? req.query.cursor : '';
   if (cursorRaw) {
@@ -1537,18 +2015,23 @@ async function handleListTransactions(
     }
   }
 
-  // `accountId`/`type` são filtros opcionais. Filtrar depois do `limit`
-  // descartaria itens válidos (e o cursor pularia registros), então varremos
-  // a consulta em blocos até juntar `limit` itens que casem com os filtros.
-  const pageSize = Math.min(Math.max(limit, 50), 300);
-  const maxScan = 2000;
+  const scanBudget = API_QUOTA_BUDGETS.transactionsScanPerPage;
   const items: Array<{ id: string; data: DocumentData }> = [];
-
   let cursorDoc: QueryDocumentSnapshot | null = null;
+  let scanPosition: { ms: number; id: string } | null = null;
   let hasMore = false;
   let scanned = 0;
+  let skippedTombstones = 0;
 
-  while (items.length < limit && scanned < maxScan) {
+  while (items.length < limit && scanned < scanBudget) {
+    // Sem filtro residual, limit+1 prova se há próxima página sem
+    // varredura extra; com residual, blocos maiores amortizam queries.
+    // Tombstone é filtro residual sempre, mas sem pagar bloco de 300
+    // à toa: o bloco cresce só conforme tombstones são pulados.
+    const wanted = hasResidual
+      ? 300
+      : Math.min(300, limit + 1 - items.length + skippedTombstones);
+    const pageSize = Math.min(wanted, scanBudget - scanned);
     let chunkQuery = baseQuery;
     if (cursorDoc) chunkQuery = chunkQuery.startAfter(cursorDoc);
     else if (startAfterValues) chunkQuery = chunkQuery.startAfter(startAfterValues[0], startAfterValues[1]);
@@ -1560,47 +2043,85 @@ async function handleListTransactions(
     let stopped: QueryDocumentSnapshot | null = null;
     for (const doc of chunk.docs) {
       const data = doc.data();
-      if (accountId && data.accountId !== accountId) continue;
-      if (type && data.type !== type) continue;
-      if (dueFromMs !== null || dueToMs !== null) {
+      const date = data.date;
+      scanPosition = {
+        ms: date instanceof Timestamp ? date.toMillis() : 0,
+        id: doc.id,
+      };
+      if (isTombstonedTx(data)) {
+        skippedTombstones += 1;
+        continue;
+      }
+      if (residualType && data.type !== type) continue;
+      if (residualDue) {
         const due = timestampToDate(data.dueDate);
         if (!due) continue;
         const dueMs = due.getTime();
         if (dueFromMs !== null && dueMs < dueFromMs) continue;
         if (dueToMs !== null && dueMs > dueToMs) continue;
       }
-      items.push({ id: doc.id, data });
       if (items.length === limit) {
+        // Item extra só prova hasMore; ele NÃO é entregue nem pulado:
+        // o cursor volta para o último item entregue.
+        hasMore = true;
+        stopped = null;
+        scanPosition = (() => {
+          const last = items[items.length - 1];
+          const lastDate = last.data.date;
+          return {
+            ms: lastDate instanceof Timestamp ? lastDate.toMillis() : 0,
+            id: last.id,
+          };
+        })();
+        break;
+      }
+      items.push({ id: doc.id, data });
+      if (items.length === limit && hasResidual) {
         stopped = doc;
         break;
       }
     }
 
+    if (hasMore) break;
     if (stopped) {
-      cursorDoc = stopped;
-      hasMore = chunk.docs.indexOf(stopped) < chunk.docs.length - 1 || chunk.size === pageSize;
+      // Parou no meio do bloco por encher a página: há resto do bloco
+      // (ou bloco cheio) por entregar.
+      hasMore =
+        chunk.docs.indexOf(stopped) < chunk.docs.length - 1 || chunk.size === pageSize;
       break;
     }
-
     cursorDoc = chunk.docs[chunk.docs.length - 1];
     if (chunk.size < pageSize) break;
-    if (scanned >= maxScan) {
+    if (scanned >= scanBudget) {
+      // Orçamento de varredura da página acabou: continua na próxima
+      // a partir da posição varrida, mesmo com página vazia/curta.
       hasMore = true;
       break;
     }
   }
 
   const transactions = items.map((item) => serializeTransaction(item.id, item.data));
+  const nextCursor =
+    hasMore && scanPosition
+      ? Buffer.from(JSON.stringify(scanPosition), 'utf8').toString('base64url')
+      : null;
 
-  let nextCursor: string | null = null;
-  if (hasMore && items.length > 0) {
-    const last = items[items.length - 1];
-    const date = last.data.date;
-    const ms = date instanceof Timestamp ? date.toMillis() : 0;
-    nextCursor = Buffer.from(JSON.stringify({ ms, id: last.id }), 'utf8').toString('base64url');
-  }
-
-  ok(res, 200, { transactions, nextCursor, hasMore });
+  logApiUsage(
+    'GET /transactions',
+    { estimatedReads: Math.max(1, scanned), estimatedWrites: 0 },
+    { items: items.length, scanned }
+  );
+  ok(res, 200, {
+    transactions,
+    nextCursor,
+    hasMore,
+    scanned,
+    usage: {
+      estimatedReads: Math.max(1, scanned),
+      estimatedWrites: 0,
+      readBudget: scanBudget,
+    },
+  });
 }
 
 async function handleGetTransaction(
@@ -1613,7 +2134,10 @@ async function handleGetTransaction(
   const snap = await db.collection('transactions').doc(id).get();
   if (!snap.exists) throw new ApiError(404, 'not-found', 'Lançamento não encontrado.');
   const data = snap.data() || {};
-  if (data.userId !== auth.uid) throw new ApiError(404, 'not-found', 'Lançamento não encontrado.');
+  // Tombstone não existe para a API (igual a investimento excluído).
+  if (data.userId !== auth.uid || isTombstonedTx(data)) {
+    throw new ApiError(404, 'not-found', 'Lançamento não encontrado.');
+  }
   ok(res, 200, { transaction: serializeTransaction(snap.id, data) });
 }
 
@@ -1698,7 +2222,9 @@ async function handleUpdateTransaction(
   const snap = await ref.get();
   if (!snap.exists) throw new ApiError(404, 'not-found', 'Lançamento não encontrado.');
   const current = snap.data() || {};
-  if (current.userId !== auth.uid) throw new ApiError(404, 'not-found', 'Lançamento não encontrado.');
+  if (current.userId !== auth.uid || isTombstonedTx(current)) {
+    throw new ApiError(404, 'not-found', 'Lançamento não encontrado.');
+  }
 
   const body = readBody(req);
   const has = (field: string) => body[field] !== undefined;
@@ -1826,8 +2352,8 @@ async function handleUpdateTransaction(
     changes.category = await assertKnownCategory(db, auth, body, category, effectiveType);
   }
 
+  // updatedAt/deletedAt são carimbados pelo caminho único de escrita.
   const audit: DocumentData = {
-    updatedAt: FieldValue.serverTimestamp(),
     updatedVia: auth.keyId ? 'api' : 'session',
   };
 
@@ -1846,8 +2372,18 @@ async function handleUpdateTransaction(
       payload.dueDate = normalizeInstant(dueDate);
     }
 
-    await ref.update(payload);
-    updated = [{ id, data: { ...current, ...payload } }];
+    await commitServerTransactionWrites(db, auth.uid, [
+      {
+        ref,
+        kind: 'update',
+        data: payload,
+        before: summaryTxFromData(current),
+        after: summaryTxFromData({ ...current, ...payload }),
+      },
+    ]);
+    updated = [
+      { id, data: { ...current, ...payload, updatedAt: Timestamp.now() } },
+    ];
   } else {
     const groupId = String(current.groupId || '');
     if (!groupId) {
@@ -1862,10 +2398,20 @@ async function handleUpdateTransaction(
       .collection('transactions')
       .where('userId', '==', auth.uid)
       .where('groupId', '==', groupId)
+      .limit(API_QUOTA_BUDGETS.transactionGroupWrites + 1)
       .get();
+    if (groupSnap.size > API_QUOTA_BUDGETS.transactionGroupWrites) {
+      throw quotaBudgetError(
+        'Editar o grupo inteiro',
+        API_QUOTA_BUDGETS.transactionGroupWrites,
+        'Edite em scope=single ou divida o grupo antes.',
+        groupSnap.size
+      );
+    }
 
     const currentDayStart = startOfDaySP(currentDate).getTime();
     const targets = groupSnap.docs.filter((doc) => {
+      if (isTombstonedTx(doc.data())) return false;
       const txDate = timestampToDate(doc.data().date);
       return txDate !== null && startOfDaySP(txDate).getTime() >= currentDayStart;
     });
@@ -1876,7 +2422,7 @@ async function handleUpdateTransaction(
       : 0;
     const dateChanged = offset !== 0;
 
-    const writes: Array<{ ref: DocumentReference; payload: DocumentData }> = [];
+    const writes: ServerTxWrite[] = [];
 
     for (const doc of targets) {
       const tx = doc.data() || {};
@@ -1922,21 +2468,23 @@ async function handleUpdateTransaction(
         payload.dueDate = normalizeInstant(txNewDate);
       }
 
-      writes.push({ ref: doc.ref, payload });
+      writes.push({
+        ref: doc.ref,
+        kind: 'update',
+        data: payload,
+        before: summaryTxFromData(tx),
+        after: summaryTxFromData({ ...tx, ...payload }),
+      });
     }
 
-    // Firestore aceita até 500 operações por batch.
-    for (let index = 0; index < writes.length; index += 400) {
-      const batch = db.batch();
-      for (const write of writes.slice(index, index + 400)) {
-        batch.update(write.ref, write.payload);
-      }
-      await batch.commit();
-    }
+    await commitServerTransactionWrites(db, auth.uid, writes);
 
     updated = writes.map((write) => {
       const original = targets.find((doc) => doc.id === write.ref.id)?.data() || {};
-      return { id: write.ref.id, data: { ...original, ...write.payload } };
+      return {
+        id: write.ref.id,
+        data: { ...original, ...(write.data ?? {}), updatedAt: Timestamp.now() },
+      };
     });
   }
 
@@ -1975,10 +2523,22 @@ async function handleDeleteTransaction(
   const snap = await ref.get();
   if (!snap.exists) throw new ApiError(404, 'not-found', 'Lançamento não encontrado.');
   const current = snap.data() || {};
-  if (current.userId !== auth.uid) throw new ApiError(404, 'not-found', 'Lançamento não encontrado.');
+  if (current.userId !== auth.uid || isTombstonedTx(current)) {
+    throw new ApiError(404, 'not-found', 'Lançamento não encontrado.');
+  }
 
   if (scope === 'single') {
-    await ref.delete();
+    // Tombstone (deletedAt + updatedAt) + delta do resumo, nunca
+    // delete físico: o app sincroniza a exclusão pelo watermark.
+    await commitServerTransactionWrites(db, auth.uid, [
+      {
+        ref,
+        kind: 'tombstone',
+        data: { updatedVia: auth.keyId ? 'api' : 'session' },
+        before: summaryTxFromData(current),
+        after: null,
+      },
+    ]);
     ok(res, 200, { deleted: 1, ids: [id] });
     return;
   }
@@ -1998,7 +2558,16 @@ async function handleDeleteTransaction(
     .collection('transactions')
     .where('userId', '==', auth.uid)
     .where('groupId', '==', groupId)
+    .limit(API_QUOTA_BUDGETS.transactionGroupWrites + 1)
     .get();
+  if (groupSnap.size > API_QUOTA_BUDGETS.transactionGroupWrites) {
+    throw quotaBudgetError(
+      'Excluir o grupo inteiro',
+      API_QUOTA_BUDGETS.transactionGroupWrites,
+      'Exclua em scope=single ou divida o grupo antes.',
+      groupSnap.size
+    );
+  }
 
   const currentDate = timestampToDate(current.date) || new Date();
   const currentDayStart = startOfDaySP(currentDate).getTime();
@@ -2006,6 +2575,7 @@ async function handleDeleteTransaction(
 
   const targets = groupSnap.docs.filter((doc) => {
     const data = doc.data() || {};
+    if (isTombstonedTx(data)) return false;
     if (String(data.type || '') !== type) return false;
     const txDate = timestampToDate(data.date);
     return txDate !== null && startOfDaySP(txDate).getTime() >= currentDayStart;
@@ -2013,13 +2583,17 @@ async function handleDeleteTransaction(
   if (!targets.some((doc) => doc.id === id)) targets.push(snap as QueryDocumentSnapshot);
 
   const ids = targets.map((doc) => doc.id);
-  for (let index = 0; index < targets.length; index += 400) {
-    const batch = db.batch();
-    for (const doc of targets.slice(index, index + 400)) {
-      batch.delete(doc.ref);
-    }
-    await batch.commit();
-  }
+  await commitServerTransactionWrites(
+    db,
+    auth.uid,
+    targets.map((doc) => ({
+      ref: doc.ref,
+      kind: 'tombstone' as const,
+      data: { updatedVia: auth.keyId ? 'api' : 'session' },
+      before: summaryTxFromData(doc.data()),
+      after: null,
+    }))
+  );
 
   ok(res, 200, { deleted: ids.length, ids });
 }
@@ -2059,6 +2633,8 @@ interface OperationDraft {
 
 interface IdempotencyReservation {
   ref: DocumentReference | null;
+  /** updateTime da reserva: complete/release só mexem na própria reserva. */
+  updateTime?: Timestamp;
   replay?: { status: number; body: Record<string, unknown> };
 }
 
@@ -2909,14 +3485,10 @@ async function loadAssetOperations(
   uid: string,
   assetId: string
 ): Promise<OperationRecord[]> {
-  const snap = await db
-    .collection('investmentOperations')
-    .where('userId', '==', uid)
-    .where('investmentId', '==', assetId)
-    .get();
-  return snap.docs
-    .filter((doc) => !isTombstoned(doc.data()))
-    .map((doc) => hydrateOperation(doc.id, doc.data()));
+  // Mesmo orçamento das demais cargas de operações: detalhe/validação
+  // de um ativo gigante responde 413 em vez de varrer sem teto.
+  const loaded = await loadOperationsForAssets(db, uid, [assetId]);
+  return loaded.operations;
 }
 
 // ---------------------------------------------------------------------------
@@ -3139,9 +3711,38 @@ export function serializeBasicInvestment(asset: InvestmentRecord) {
 /** Só ativos do usuário (sem operações): base do summary/filtro/paginação. */
 async function loadUserAssets(
   db: Firestore,
-  uid: string
+  uid: string,
+  options: { typeFilter?: InvestmentType | null; summaryOnly?: boolean } = {}
 ): Promise<{ assets: InvestmentRecord[]; docsRead: number }> {
-  const snap = await db.collection('investments').where('userId', '==', uid).get();
+  let query: Query = db.collection('investments').where('userId', '==', uid);
+  // Filtro de tipo empurrado (índice userId+type): não lê os outros tipos.
+  if (options.typeFilter) query = query.where('type', '==', options.typeFilter);
+  if (options.summaryOnly) {
+    query = query.select(
+      'userId',
+      'name',
+      'nickname',
+      'type',
+      'ticker',
+      'fundCnpj',
+      'fundSubclass',
+      'tesouro',
+      'manualValue',
+      'externalId',
+      'createdAt',
+      'updatedAt',
+      'deletedAt'
+    );
+  }
+  const snap = await query.limit(API_QUOTA_BUDGETS.investmentsAssets + 1).get();
+  if (snap.size > API_QUOTA_BUDGETS.investmentsAssets) {
+    throw quotaBudgetError(
+      'Listar investimentos',
+      API_QUOTA_BUDGETS.investmentsAssets,
+      'Filtre por ?type= ou expurgue tombstones antigos (docs/api-quota.md).',
+      snap.size
+    );
+  }
   return {
     assets: snap.docs
       .filter((doc) => !isTombstoned(doc.data()))
@@ -3157,19 +3758,31 @@ async function loadUserAssets(
 async function loadOperationsForAssets(
   db: Firestore,
   uid: string,
-  assetIds: readonly string[]
+  assetIds: readonly string[],
+  readBudget: number = API_QUOTA_BUDGETS.operationsLoad
 ): Promise<{ operations: OperationRecord[]; docsRead: number }> {
   const distinctIds = [...new Set(assetIds)];
   if (distinctIds.length === 0) return { operations: [], docsRead: 0 };
   const operations: OperationRecord[] = [];
   let docsRead = 0;
   for (const chunk of chunkArray(distinctIds, FIRESTORE_IN_CHUNK)) {
+    // limit(remaining+1): a query para de ler ao provar o estouro,
+    // em vez de varrer o histórico inteiro para só então reclamar.
     const snap = await db
       .collection('investmentOperations')
       .where('userId', '==', uid)
       .where('investmentId', 'in', chunk)
+      .limit(readBudget - docsRead + 1)
       .get();
     docsRead += Math.max(1, snap.size);
+    if (docsRead > readBudget) {
+      throw quotaBudgetError(
+        'Carregar operações',
+        readBudget,
+        'Pagine os ativos (?limit=&cursor=), filtre (?type=/?ticker=) ou liste as operações paginadas do ativo.',
+        docsRead
+      );
+    }
     for (const doc of snap.docs) {
       if (!isTombstoned(doc.data())) operations.push(hydrateOperation(doc.id, doc.data()));
     }
@@ -4051,10 +4664,94 @@ async function assertSellAllowed(
   }
 }
 
+/** JSON canônico (chaves ordenadas) para a impressão do corpo. */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value) ?? 'null';
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries
+    .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
+    .join(',')}}`;
+}
+
+/** Impressão de escopo+corpo: mesma chave com corpo diferente é reuso. */
+export function idempotencyFingerprint(scope: string, body: unknown): string {
+  return createHash('sha256').update(`${scope}|${canonicalJson(body)}`).digest('hex');
+}
+
+export type IdempotencyRecordState =
+  | { kind: 'replay'; status: number; body: Record<string, unknown> }
+  | { kind: 'in-progress'; retryAfterSeconds: number }
+  | { kind: 'reuse' }
+  | { kind: 'claimable' };
+
+function timestampMs(value: unknown): number {
+  if (value instanceof Timestamp) return value.toMillis();
+  if (value instanceof Date) return value.getTime();
+  return 0;
+}
+
+/**
+ * Classifica um registro de idempotência existente:
+ *  - concluído dentro do TTL (24 h) e mesmo corpo: replay;
+ *  - em andamento com lease válido (2 min): 409 com retry;
+ *  - mesma chave, corpo/escopo diferente, ainda válido: reuso (409);
+ *  - expirado (concluído velho ou lease vencido de requisição que
+ *    caiu): pode ser tomado atomicamente — antes, reserva de uma
+ *    requisição que morria travava a chave para sempre, e registro
+ *    concluído expirado era reutilizado sem trava (corrida duplicava).
+ * Registros legados (sem fingerprint/expiresAt/lease) usam createdAt.
+ */
+export function classifyIdempotencyRecord(
+  data: DocumentData,
+  fingerprint: string,
+  now: number = Date.now()
+): IdempotencyRecordState {
+  const createdAt = timestampMs(data.createdAt);
+  const completed = Boolean(data.status) && Boolean(data.body);
+  const expiresAt = timestampMs(data.expiresAt) || (createdAt ? createdAt + IDEMPOTENCY_TTL_MS : 0);
+  const leaseExpiresAt =
+    timestampMs(data.leaseExpiresAt) || (createdAt ? createdAt + IDEMPOTENCY_LEASE_MS : 0);
+  const sameFingerprint =
+    typeof data.fingerprint !== 'string' || data.fingerprint === fingerprint;
+
+  if (completed) {
+    if (now >= expiresAt) return { kind: 'claimable' };
+    if (!sameFingerprint) return { kind: 'reuse' };
+    return {
+      kind: 'replay',
+      status: Number(data.status),
+      body: data.body as Record<string, unknown>,
+    };
+  }
+  if (now >= leaseExpiresAt) return { kind: 'claimable' };
+  if (!sameFingerprint) return { kind: 'reuse' };
+  return {
+    kind: 'in-progress',
+    retryAfterSeconds: Math.max(1, Math.ceil((leaseExpiresAt - now) / 1000)),
+  };
+}
+
+/**
+ * Reserva a Idempotency-Key para (usuário, escopo da rota, chave).
+ * O escopo entra no hash: a mesma chave em rotas diferentes não
+ * devolve o replay da rota errada. `expiresAt` é o campo para a
+ * política TTL do Firestore expurgar registros vencidos sem varredura
+ * (docs/api-quota.md); sem a política, registro expirado é tomado e
+ * sobrescrito na próxima reutilização da mesma chave.
+ */
 async function reserveIdempotency(
   db: Firestore,
   auth: AuthInfo,
-  req: VercelRequest
+  req: VercelRequest,
+  scope: string,
+  body: Record<string, unknown>
 ): Promise<IdempotencyReservation> {
   const idempotencyKey = firstHeader(req.headers['idempotency-key']).trim();
   if (!idempotencyKey) return { ref: null };
@@ -4065,46 +4762,77 @@ async function reserveIdempotency(
       '"Idempotency-Key" deve ter entre 8 e 200 caracteres.'
     );
   }
-  const hash = createHash('sha256').update(`${auth.uid}|${idempotencyKey}`).digest('hex');
-  const idempotencyRef = db.collection('apiIdempotency').doc(hash);
-  const stored = await idempotencyRef.get();
-  if (stored.exists) {
-    const data = stored.data() || {};
-    const createdAt = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : 0;
-    if (data.status && data.body && Date.now() - createdAt < IDEMPOTENCY_TTL_MS) {
-      return {
-        ref: idempotencyRef,
-        replay: {
-          status: Number(data.status),
-          body: data.body as Record<string, unknown>,
-        },
-      };
-    }
-    if (!data.status) {
-      throw new ApiError(
-        409,
-        'idempotency-in-progress',
-        'Já existe uma requisição com esta Idempotency-Key em andamento.'
-      );
-    }
-  } else {
+  const fingerprint = idempotencyFingerprint(scope, body);
+  const hash = createHash('sha256')
+    .update(`${auth.uid}|${scope}|${idempotencyKey}`)
+    .digest('hex');
+  const ref = db.collection('apiIdempotency').doc(hash);
+  const now = Date.now();
+  const reservationData = (): DocumentData => ({
+    uid: auth.uid,
+    keyId: auth.keyId || null,
+    scope,
+    fingerprint,
+    status: 0,
+    body: null,
+    createdAt: Timestamp.fromMillis(now),
+    leaseExpiresAt: Timestamp.fromMillis(now + IDEMPOTENCY_LEASE_MS),
+    // Se a requisição cair e ninguém reutilizar a chave, o TTL do
+    // Firestore expurga a reserva abandonada pelo lease.
+    expiresAt: Timestamp.fromMillis(now + IDEMPOTENCY_LEASE_MS),
+  });
+
+  const stored = await ref.get();
+  if (!stored.exists) {
     try {
-      await idempotencyRef.create({
-        uid: auth.uid,
-        keyId: auth.keyId || null,
-        status: 0,
-        body: null,
-        createdAt: Timestamp.now(),
-      });
+      const write = await ref.create(reservationData());
+      return { ref, updateTime: write.writeTime };
     } catch {
       throw new ApiError(
         409,
         'idempotency-in-progress',
-        'Já existe uma requisição com esta Idempotency-Key em andamento.'
+        'Já existe uma requisição com esta Idempotency-Key em andamento.',
+        { retryAfterSeconds: Math.ceil(IDEMPOTENCY_LEASE_MS / 1000) }
       );
     }
   }
-  return { ref: idempotencyRef };
+
+  const state = classifyIdempotencyRecord(stored.data() || {}, fingerprint, now);
+  if (state.kind === 'replay') {
+    return { ref, replay: { status: state.status, body: state.body } };
+  }
+  if (state.kind === 'reuse') {
+    throw new ApiError(
+      409,
+      'idempotency-key-reuse',
+      'Esta Idempotency-Key já foi usada com outro corpo/rota. Use uma chave nova para uma requisição diferente.'
+    );
+  }
+  if (state.kind === 'in-progress') {
+    throw new ApiError(
+      409,
+      'idempotency-in-progress',
+      'Já existe uma requisição com esta Idempotency-Key em andamento.',
+      { retryAfterSeconds: state.retryAfterSeconds }
+    );
+  }
+
+  // Expirado: toma a reserva com precondition no updateTime lido.
+  // Duas requisições disputando o mesmo registro vencido: uma ganha,
+  // a outra recebe 409 — sem janela para duplicar a criação.
+  try {
+    const write = await ref.update(reservationData(), {
+      lastUpdateTime: stored.updateTime,
+    });
+    return { ref, updateTime: write.writeTime };
+  } catch {
+    throw new ApiError(
+      409,
+      'idempotency-in-progress',
+      'Já existe uma requisição com esta Idempotency-Key em andamento.',
+      { retryAfterSeconds: Math.ceil(IDEMPOTENCY_LEASE_MS / 1000) }
+    );
+  }
 }
 
 function sendIdempotentReplay(
@@ -4120,15 +4848,29 @@ async function completeIdempotency(
   status: number,
   body: Record<string, unknown>
 ): Promise<void> {
-  if (!reservation.ref) return;
+  if (!reservation.ref || !reservation.updateTime) return;
+  const now = Date.now();
+  // Precondition: se o lease venceu e outra requisição tomou a chave,
+  // esta conclusão tardia não sobrescreve a reserva dela.
   await reservation.ref
-    .set({ status, body, createdAt: Timestamp.now() }, { merge: true })
+    .update(
+      {
+        status,
+        body,
+        completedAt: Timestamp.fromMillis(now),
+        leaseExpiresAt: FieldValue.delete(),
+        expiresAt: Timestamp.fromMillis(now + IDEMPOTENCY_TTL_MS),
+      },
+      { lastUpdateTime: reservation.updateTime }
+    )
     .catch(() => undefined);
 }
 
 async function releaseIdempotency(reservation: IdempotencyReservation): Promise<void> {
-  if (!reservation.ref) return;
-  await reservation.ref.delete().catch(() => undefined);
+  if (!reservation.ref || !reservation.updateTime) return;
+  await reservation.ref
+    .delete({ lastUpdateTime: reservation.updateTime })
+    .catch(() => undefined);
 }
 
 async function handleListInvestments(
@@ -4180,7 +4922,10 @@ async function handleListInvestments(
   // Ativos são poucos (~dezenas); quem estoura a cota são as operações.
   // Por isso os ativos vêm todos (ordenação/filtro em memória, como hoje) e
   // as operações só do recorte final.
-  const { assets: allAssets, docsRead: assetDocsRead } = await loadUserAssets(db, auth.uid);
+  const { assets: allAssets, docsRead: assetDocsRead } = await loadUserAssets(db, auth.uid, {
+    typeFilter,
+    summaryOnly,
+  });
   let filteredAssets = allAssets;
   if (typeFilter) filteredAssets = filteredAssets.filter((asset) => asset.type === typeFilter);
   if (tickerFilter) {
@@ -4212,6 +4957,7 @@ async function handleListInvestments(
       totalCount,
       hasMore,
       nextCursor,
+      usage: { estimatedReads: assetDocsRead, estimatedWrites: 0 },
       // Sem operações não há posição para somar: summary financeiro é null
       // e countsByType cobre o recorte filtrado inteiro (não só a página).
       summary: null,
@@ -4266,6 +5012,11 @@ async function handleListInvestments(
     totalCount,
     hasMore,
     nextCursor,
+    usage: {
+      estimatedReads: assetDocsRead + operationDocsRead,
+      estimatedWrites: 0,
+      readBudget: API_QUOTA_BUDGETS.operationsLoad,
+    },
     // Paginando, o resumo financeiro cobre só a página entregue; sem
     // paginação cobre o recorte filtrado inteiro (comportamento de hoje).
     summaryScope: paginated ? 'page' : 'all',
@@ -4300,7 +5051,7 @@ async function handleCreateInvestment(
 ): Promise<void> {
   requireScope(auth, 'investments:write');
   const body = readBody(req);
-  const reservation = await reserveIdempotency(db, auth, req);
+  const reservation = await reserveIdempotency(db, auth, req, 'POST /investments', body);
   if (reservation.replay) {
     sendIdempotentReplay(res, reservation.replay);
     return;
@@ -4484,6 +5235,37 @@ async function handleCreateInvestment(
   }
 }
 
+/** Existe operação viva no ativo? Query com limit(1)+select, sem histórico. */
+async function countLiveOperations(
+  db: Firestore,
+  uid: string,
+  assetId: string
+): Promise<number> {
+  // Tombstones podem ocupar as primeiras posições: varre em blocos
+  // curtos até achar uma viva ou acabar (orçamento de varredura).
+  let cursor: QueryDocumentSnapshot | null = null;
+  let scanned = 0;
+  while (scanned < API_QUOTA_BUDGETS.operationsScanPerPage) {
+    let pageQuery = db
+      .collection('investmentOperations')
+      .where('userId', '==', uid)
+      .where('investmentId', '==', assetId)
+      .orderBy('__name__')
+      .select('deletedAt')
+      .limit(100);
+    if (cursor) pageQuery = pageQuery.startAfter(cursor);
+    const page = await pageQuery.get();
+    if (page.empty) return 0;
+    scanned += page.size;
+    if (page.docs.some((doc) => !isTombstoned(doc.data()))) return 1;
+    cursor = page.docs[page.docs.length - 1];
+    if (page.size < 100) return 0;
+  }
+  // Só tombstones no orçamento inteiro: trata como "tem operação"
+  // (conservador para troca de tipo) em vez de varrer sem teto.
+  return 1;
+}
+
 async function handleUpdateInvestment(
   db: Firestore,
   auth: AuthInfo,
@@ -4492,8 +5274,8 @@ async function handleUpdateInvestment(
   res: VercelResponse
 ): Promise<void> {
   requireScope(auth, 'investments:update');
+  const detail = parseBooleanQueryParam(req.query.detail, 'detail', true);
   const current = await loadOwnedInvestment(db, auth.uid, id);
-  const operations = await loadAssetOperations(db, auth.uid, id);
   const body = readBody(req);
   const updates: DocumentData = {};
   const now = Timestamp.now();
@@ -4512,7 +5294,10 @@ async function handleUpdateInvestment(
   let nextType = current.type;
   if (hasOwnField(body, 'type')) {
     const requestedType = parseInvestmentTypeField(body.type);
-    if (requestedType !== current.type && operations.length > 0) {
+    if (
+      requestedType !== current.type &&
+      (await countLiveOperations(db, auth.uid, id)) > 0
+    ) {
       throw new ApiError(
         400,
         'invalid-request',
@@ -4599,10 +5384,16 @@ async function handleUpdateInvestment(
   await ref.update(updates);
   const snap = await ref.get();
   const updatedAsset = hydrateInvestment(id, snap.data() || {});
-  const detail = await buildInvestmentDetail(updatedAsset, operations);
+  if (!detail) {
+    // Sem detalhe: não lê o histórico só para montar a resposta.
+    ok(res, 200, { investment: serializeBasicInvestment(updatedAsset), warnings: [] });
+    return;
+  }
+  const operations = await loadAssetOperations(db, auth.uid, id);
+  const detailResult = await buildInvestmentDetail(updatedAsset, operations);
   ok(res, 200, {
-    investment: detail.investment,
-    warnings: detail.warnings,
+    investment: detailResult.investment,
+    warnings: detailResult.warnings,
   });
 }
 
@@ -4619,45 +5410,176 @@ async function handleDeleteInvestment(
     throw new ApiError(404, 'not-found', 'Investimento não encontrado.');
   }
 
-  const opsSnap = await db
-    .collection('investmentOperations')
-    .where('userId', '==', auth.uid)
-    .where('investmentId', '==', id)
-    .get();
-  const opRefs = opsSnap.docs.filter((doc) => !isTombstoned(doc.data())).map((doc) => doc.ref);
-  for (let i = 0; i < opRefs.length; i += 400) {
-    const batch = db.batch();
-    opRefs.slice(i, i + 400).forEach((opRef) =>
-      batch.update(opRef, {
-        deletedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      })
-    );
-    await batch.commit();
+  // Tombstone das operações em blocos de cursor (memória limitada);
+  // antes carregava todas as operações do ativo de uma vez. Falha no
+  // meio deixa o ativo vivo e repetir a exclusão retoma de onde parou
+  // (operação já tombstone é pulada).
+  let deletedOperations = 0;
+  let scanned = 0;
+  let cursor: QueryDocumentSnapshot | null = null;
+  for (;;) {
+    let pageQuery = db
+      .collection('investmentOperations')
+      .where('userId', '==', auth.uid)
+      .where('investmentId', '==', id)
+      .orderBy('__name__')
+      .select('deletedAt')
+      .limit(400);
+    if (cursor) pageQuery = pageQuery.startAfter(cursor);
+    const page = await pageQuery.get();
+    if (page.empty) break;
+    scanned += page.size;
+    const live = page.docs.filter((doc) => !isTombstoned(doc.data()));
+    if (live.length > 0) {
+      const batch = db.batch();
+      for (const doc of live) {
+        batch.update(doc.ref, {
+          deletedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      deletedOperations += live.length;
+    }
+    cursor = page.docs[page.docs.length - 1];
+    if (page.size < 400) break;
   }
   await ref.update({
     deletedAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   });
 
-  ok(res, 200, { deleted: true, id, deletedOperations: opRefs.length });
+  logApiUsage(
+    'DELETE /investments/:id',
+    { estimatedReads: scanned + 1, estimatedWrites: deletedOperations + 1 },
+    { deletedOperations }
+  );
+  ok(res, 200, { deleted: true, id, deletedOperations });
 }
 
+/**
+ * Operações de um ativo, paginadas por (date, id) crescente.
+ * Padrão 200/página (máx. 500): antes devolvia o histórico inteiro
+ * numa leitura sem teto. Tombstones são pulados dentro do orçamento
+ * de varredura da página, com o cursor avançando pela varredura.
+ */
 async function handleListInvestmentOperations(
   db: Firestore,
   auth: AuthInfo,
+  req: VercelRequest,
   id: string,
   res: VercelResponse
 ): Promise<void> {
   requireScope(auth, 'investments:read');
   await loadOwnedInvestment(db, auth.uid, id);
-  const operations = await loadAssetOperations(db, auth.uid, id);
-  const sorted = sortOperations(operations);
+
+  const limitRaw = Number(req.query.limit);
+  const limit = Number.isFinite(limitRaw)
+    ? Math.min(Math.max(Math.trunc(limitRaw), 1), 500)
+    : 200;
+  let startAfterValues: [Timestamp, string] | null = null;
+  const cursorRaw = typeof req.query.cursor === 'string' ? req.query.cursor : '';
+  if (cursorRaw) {
+    try {
+      const decoded = JSON.parse(Buffer.from(cursorRaw, 'base64url').toString('utf8'));
+      const ms = Number(decoded.ms);
+      const cursorId = String(decoded.id || '');
+      if (!Number.isFinite(ms) || !cursorId) throw new Error('cursor inválido');
+      startAfterValues = [Timestamp.fromMillis(ms), cursorId];
+    } catch {
+      throw new ApiError(400, 'invalid-request', '"cursor" inválido.');
+    }
+  }
+
+  const scanBudget = API_QUOTA_BUDGETS.operationsScanPerPage;
+  const operations: OperationRecord[] = [];
+  let cursorDoc: QueryDocumentSnapshot | null = null;
+  let scanPosition: { ms: number; id: string } | null = null;
+  let hasMore = false;
+  let scanned = 0;
+
+  while (operations.length < limit && scanned < scanBudget) {
+    const pageSize = Math.min(300, scanBudget - scanned);
+    let pageQuery = db
+      .collection('investmentOperations')
+      .where('userId', '==', auth.uid)
+      .where('investmentId', '==', id)
+      .orderBy('date')
+      .orderBy('__name__');
+    if (cursorDoc) pageQuery = pageQuery.startAfter(cursorDoc);
+    else if (startAfterValues) {
+      pageQuery = pageQuery.startAfter(startAfterValues[0], startAfterValues[1]);
+    }
+    const page = await pageQuery.limit(pageSize).get();
+    if (page.empty) break;
+    scanned += page.size;
+
+    let stopped = false;
+    for (const doc of page.docs) {
+      const data = doc.data();
+      const date = timestampToDate(data.date);
+      scanPosition = { ms: date ? date.getTime() : 0, id: doc.id };
+      if (isTombstoned(data)) continue;
+      operations.push(hydrateOperation(doc.id, data));
+      if (operations.length === limit) {
+        hasMore =
+          page.docs.indexOf(doc) < page.docs.length - 1 || page.size === pageSize;
+        stopped = true;
+        break;
+      }
+    }
+    if (stopped) break;
+    cursorDoc = page.docs[page.docs.length - 1];
+    if (page.size < pageSize) break;
+    if (scanned >= scanBudget) {
+      hasMore = true;
+      break;
+    }
+  }
+
+  const nextCursor =
+    hasMore && scanPosition
+      ? Buffer.from(JSON.stringify(scanPosition), 'utf8').toString('base64url')
+      : null;
+  logApiUsage(
+    'GET /investments/:id/operations',
+    { estimatedReads: scanned + 1, estimatedWrites: 0 },
+    { operations: operations.length, scanned }
+  );
   ok(res, 200, {
     investmentId: id,
-    count: sorted.length,
-    operations: sorted.map((op) => serializeOperation(op as OperationRecord)),
+    count: operations.length,
+    hasMore,
+    nextCursor,
+    scanned,
+    usage: {
+      estimatedReads: scanned + 1,
+      estimatedWrites: 0,
+      readBudget: scanBudget,
+    },
+    operations: operations.map((op) => serializeOperation(op)),
   });
+}
+
+/** Ativo + operação em um getAll (2 leituras, 1 round-trip). */
+async function loadOwnedInvestmentAndOperation(
+  db: Firestore,
+  uid: string,
+  id: string,
+  operationId: string
+): Promise<{ asset: InvestmentRecord; opRef: DocumentReference; rawOp: DocumentData }> {
+  const assetRef = db.collection('investments').doc(id);
+  const opRef = db.collection('investmentOperations').doc(operationId);
+  const [assetSnap, opSnap] = await db.getAll(assetRef, opRef);
+  const assetData = assetSnap.exists ? assetSnap.data() || {} : {};
+  if (!assetSnap.exists || assetData.userId !== uid || isTombstoned(assetData)) {
+    throw new ApiError(404, 'not-found', 'Investimento não encontrado.');
+  }
+  const rawOp = opSnap.exists ? opSnap.data() || {} : {};
+  if (!opSnap.exists || rawOp.userId !== uid || rawOp.investmentId !== id || isTombstoned(rawOp)) {
+    throw new ApiError(404, 'not-found', 'Operação não encontrada.');
+  }
+  return { asset: hydrateInvestment(assetSnap.id, assetData), opRef, rawOp };
 }
 
 async function handleGetInvestmentOperation(
@@ -4668,14 +5590,8 @@ async function handleGetInvestmentOperation(
   res: VercelResponse
 ): Promise<void> {
   requireScope(auth, 'investments:read');
-  await loadOwnedInvestment(db, auth.uid, id);
-  const snap = await db.collection('investmentOperations').doc(operationId).get();
-  if (!snap.exists) throw new ApiError(404, 'not-found', 'Operação não encontrada.');
-  const data = snap.data() || {};
-  if (data.userId !== auth.uid || data.investmentId !== id || isTombstoned(data)) {
-    throw new ApiError(404, 'not-found', 'Operação não encontrada.');
-  }
-  ok(res, 200, { operation: serializeOperation(hydrateOperation(snap.id, data)) });
+  const { rawOp } = await loadOwnedInvestmentAndOperation(db, auth.uid, id, operationId);
+  ok(res, 200, { operation: serializeOperation(hydrateOperation(operationId, rawOp)) });
 }
 
 async function handleCreateInvestmentOperation(
@@ -4691,7 +5607,7 @@ async function handleCreateInvestmentOperation(
   // mantém a resposta completa de antes.
   const detail = parseBooleanQueryParam(req.query.detail, 'detail', false);
   const body = readBody(req);
-  const reservation = await reserveIdempotency(db, auth, req);
+  const reservation = await reserveIdempotency(db, auth, req, `POST /investments/${id}/operations`, body);
   if (reservation.replay) {
     sendIdempotentReplay(res, reservation.replay);
     return;
@@ -4878,7 +5794,7 @@ async function handleCreateInvestmentOperationsBatch(
   requireScope(auth, 'investments:write');
   const body = readBody(req, MAX_BATCH_BODY_BYTES);
   const items = parseBatchOperations(body);
-  const reservation = await reserveIdempotency(db, auth, req);
+  const reservation = await reserveIdempotency(db, auth, req, 'POST /investments/operations:batch', body);
   if (reservation.replay) {
     sendIdempotentReplay(res, reservation.replay);
     return;
@@ -5215,17 +6131,22 @@ async function handleUpdateInvestmentOperation(
   res: VercelResponse
 ): Promise<void> {
   requireScope(auth, 'investments:update');
-  const asset = await loadOwnedInvestment(db, auth.uid, id);
-  const opRef = db.collection('investmentOperations').doc(operationId);
-  const opSnap = await opRef.get();
-  if (!opSnap.exists) throw new ApiError(404, 'not-found', 'Operação não encontrada.');
-  const rawOp = opSnap.data() || {};
-  if (rawOp.userId !== auth.uid || rawOp.investmentId !== id || isTombstoned(rawOp)) {
-    throw new ApiError(404, 'not-found', 'Operação não encontrada.');
-  }
-  const editing = hydrateOperation(opSnap.id, rawOp);
-  const existingOps = await loadAssetOperations(db, auth.uid, id);
+  // ?detail=0: resposta enxuta sem reler o histórico do ativo quando a
+  // validação não precisa dele (mesma regra do POST de operação).
+  const detail = parseBooleanQueryParam(req.query.detail, 'detail', true);
+  const { asset, opRef, rawOp } = await loadOwnedInvestmentAndOperation(
+    db,
+    auth.uid,
+    id,
+    operationId
+  );
+  const editing = hydrateOperation(operationId, rawOp);
   const body = readBody(req);
+  const effectiveType = typeof body.type === 'string' ? body.type : editing.type;
+  const existingOps =
+    detail || effectiveType === 'sell' || effectiveType === 'adjust'
+      ? await loadAssetOperations(db, auth.uid, id)
+      : [];
   const draft = await parseOperationDraft(asset, editing, body, { operations: existingOps });
   await assertBrokerConfigured(db, auth.uid, body, draft.brokerId);
   await assertSellAllowed(asset, existingOps, editing, draft);
@@ -5257,45 +6178,55 @@ async function handleUpdateInvestmentOperation(
     ...updates,
     updatedAt: now,
   });
+  if (!detail) {
+    ok(res, 200, { operation: serializeOperation(updatedRecord), warnings: [] });
+    return;
+  }
   const updatedOps = existingOps.map((op) => (op.id === editing.id ? updatedRecord : op));
-  const detail = await buildInvestmentDetail(asset, updatedOps);
+  const detailResult = await buildInvestmentDetail(asset, updatedOps);
   ok(res, 200, {
     operation: serializeOperation(updatedRecord),
-    investment: detail.investment,
-    warnings: detail.warnings,
+    investment: detailResult.investment,
+    warnings: detailResult.warnings,
   });
 }
 
 async function handleDeleteInvestmentOperation(
   db: Firestore,
   auth: AuthInfo,
+  req: VercelRequest,
   id: string,
   operationId: string,
   res: VercelResponse
 ): Promise<void> {
   requireScope(auth, 'investments:delete');
-  const asset = await loadOwnedInvestment(db, auth.uid, id);
-  const opRef = db.collection('investmentOperations').doc(operationId);
-  const opSnap = await opRef.get();
-  if (!opSnap.exists) throw new ApiError(404, 'not-found', 'Operação não encontrada.');
-  const rawOp = opSnap.data() || {};
-  if (rawOp.userId !== auth.uid || rawOp.investmentId !== id || isTombstoned(rawOp)) {
-    throw new ApiError(404, 'not-found', 'Operação não encontrada.');
-  }
+  const detail = parseBooleanQueryParam(req.query.detail, 'detail', true);
+  const { asset, opRef } = await loadOwnedInvestmentAndOperation(
+    db,
+    auth.uid,
+    id,
+    operationId
+  );
 
-  const existingOps = await loadAssetOperations(db, auth.uid, id);
+  // Histórico só para montar o detalhe da resposta; ?detail=0 exclui
+  // com 2 leituras (ativo+operação) em vez de varrer o ativo.
+  const existingOps = detail ? await loadAssetOperations(db, auth.uid, id) : [];
   await opRef.update({
     deletedAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   });
+  if (!detail) {
+    ok(res, 200, { deleted: true, id: operationId, investmentId: id, warnings: [] });
+    return;
+  }
   const remainingOps = existingOps.filter((op) => op.id !== operationId);
-  const detail = await buildInvestmentDetail(asset, remainingOps);
+  const detailResult = await buildInvestmentDetail(asset, remainingOps);
   ok(res, 200, {
     deleted: true,
     id: operationId,
     investmentId: id,
-    investment: detail.investment,
-    warnings: detail.warnings,
+    investment: detailResult.investment,
+    warnings: detailResult.warnings,
   });
 }
 
@@ -5309,27 +6240,71 @@ function requireSession(auth: AuthInfo): void {
   }
 }
 
-async function listKeys(db: Firestore, uid: string) {
-  const snap = await db.collection('apiKeys').where('uid', '==', uid).get();
-  return snap.docs
-    .map((doc) => {
-      const data = doc.data();
-      return {
-        id: doc.id,
-        label: data.label || '',
-        hint: data.hint || '',
-        scopes: Array.isArray(data.scopes) ? data.scopes : [],
-        revoked: data.revoked === true,
-        createdAt: tsToIso(data.createdAt),
-        lastUsedAt: tsToIso(data.lastUsedAt),
-      };
-    })
-    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-}
-
-async function handleListKeys(db: Firestore, auth: AuthInfo, res: VercelResponse): Promise<void> {
+/**
+ * Chaves do usuário, mais recentes primeiro, paginadas por
+ * (createdAt, id). Revogadas acumulam para sempre; a listagem antiga
+ * varria todas (inclusive salt/hash, que nem são exibidos).
+ */
+async function handleListKeys(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
   requireSession(auth);
-  ok(res, 200, { keys: await listKeys(db, auth.uid) });
+  const limitRaw = Number(req.query.limit);
+  const limit = Number.isFinite(limitRaw)
+    ? Math.min(Math.max(Math.trunc(limitRaw), 1), 100)
+    : 100;
+  let startAfterValues: [Timestamp, string] | null = null;
+  const cursorRaw = typeof req.query.cursor === 'string' ? req.query.cursor : '';
+  if (cursorRaw) {
+    try {
+      const decoded = JSON.parse(Buffer.from(cursorRaw, 'base64url').toString('utf8'));
+      const ms = Number(decoded.ms);
+      const cursorId = String(decoded.id || '');
+      if (!Number.isFinite(ms) || !cursorId) throw new Error('cursor inválido');
+      startAfterValues = [Timestamp.fromMillis(ms), cursorId];
+    } catch {
+      throw new ApiError(400, 'invalid-request', '"cursor" inválido.');
+    }
+  }
+
+  let query = db
+    .collection('apiKeys')
+    .where('uid', '==', auth.uid)
+    .orderBy('createdAt', 'desc')
+    .orderBy('__name__', 'desc')
+    .select('label', 'hint', 'scopes', 'revoked', 'createdAt', 'lastUsedAt');
+  if (startAfterValues) query = query.startAfter(startAfterValues[0], startAfterValues[1]);
+  const snap = await query.limit(limit + 1).get();
+  const hasMore = snap.size > limit;
+  const page = snap.docs.slice(0, limit);
+  const keys = page.map((doc) => {
+    const data = doc.data();
+    return {
+      id: doc.id,
+      label: data.label || '',
+      hint: data.hint || '',
+      scopes: Array.isArray(data.scopes) ? data.scopes : [],
+      revoked: data.revoked === true,
+      createdAt: tsToIso(data.createdAt),
+      // Aproximado: último uso visto por esta instância ou o legado.
+      lastUsedAt: knownLastUsedAt(doc.id, tsToIso(data.lastUsedAt)),
+    };
+  });
+  const last = page[page.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? Buffer.from(
+          JSON.stringify({
+            ms: timestampMs(last.data().createdAt),
+            id: last.id,
+          }),
+          'utf8'
+        ).toString('base64url')
+      : null;
+  ok(res, 200, { keys, hasMore, nextCursor });
 }
 
 async function handleCreateKey(
@@ -5358,9 +6333,17 @@ async function handleCreateKey(
     scopes = Array.from(new Set(requested));
   }
 
-  const existing = await listKeys(db, auth.uid);
-  const active = existing.filter((key) => !key.revoked);
-  if (active.length >= MAX_KEYS_PER_USER) {
+  // Contagem agregada em vez de listar todas as chaves (revogadas
+  // incluídas) só para contar as ativas.
+  const activeCount = (
+    await db
+      .collection('apiKeys')
+      .where('uid', '==', auth.uid)
+      .where('revoked', '==', false)
+      .count()
+      .get()
+  ).data().count;
+  if (activeCount >= MAX_KEYS_PER_USER) {
     throw new ApiError(
       409,
       'key-limit-reached',
@@ -5373,6 +6356,7 @@ async function handleCreateKey(
   const salt = randomBytes(16).toString('base64');
   const hash = scryptSync(secret, Buffer.from(salt, 'base64'), 64).toString('base64');
   const token = `vidi_${keyId}_${secret}`;
+  forgetCachedApiKey(keyId);
 
   await db.collection('apiKeys').doc(keyId).set({
     uid: auth.uid,
@@ -5383,8 +6367,6 @@ async function handleCreateKey(
     scopes,
     revoked: false,
     limitPerMinute: DEFAULT_RATE_LIMIT,
-    rlStart: 0,
-    rlCount: 0,
     createdAt: Timestamp.now(),
     lastUsedAt: null,
   });
@@ -5417,6 +6399,9 @@ async function handleRevokeKey(
   if (data.uid !== auth.uid) throw new ApiError(404, 'not-found', 'Chave não encontrada.');
 
   await ref.set({ revoked: true, revokedAt: Timestamp.now() }, { merge: true });
+  // Nesta instância a revogação vale já; nas demais, em até
+  // AUTH_CACHE_TTL_MS (tradeoff em docs/api-quota.md).
+  forgetCachedApiKey(id);
   ok(res, 200, { revoked: true, id });
 }
 
@@ -5478,7 +6463,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     const db = getDb();
     const auth = await authenticate(req, db);
-    applyRateHeaders(res, auth);
+    applyRateHeaders(res, auth.rate);
 
     const [resource, id] = path;
 
@@ -5592,7 +6577,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         const operationId = path[3];
         if (path.length === 3) {
           if (method === 'GET') {
-            await handleListInvestmentOperations(db, auth, id, res);
+            await handleListInvestmentOperations(db, auth, req, id, res);
             return;
           }
           if (method === 'POST') {
@@ -5610,7 +6595,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
             return;
           }
           if (method === 'DELETE') {
-            await handleDeleteInvestmentOperation(db, auth, id, operationId, res);
+            await handleDeleteInvestmentOperation(db, auth, req, id, operationId, res);
             return;
           }
         }
@@ -5619,7 +6604,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     if (resource === 'keys') {
       if (method === 'GET' && !id) {
-        await handleListKeys(db, auth, res);
+        await handleListKeys(db, auth, req, res);
         return;
       }
       if (method === 'POST' && !id) {
@@ -5636,8 +6621,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   } catch (error) {
     if (error instanceof ApiError) {
       if (error.status === 429) {
-        const retry = (error.details as { retryAfterSeconds?: number } | undefined)?.retryAfterSeconds;
-        if (retry) res.setHeader('Retry-After', String(retry));
+        const details = error.details as
+          | {
+              retryAfterSeconds?: number;
+              rateLimit?: { limit: number; remaining: number; resetAt: number };
+            }
+          | undefined;
+        if (details?.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(details.retryAfterSeconds));
+        }
+        applyRateHeaders(res, details?.rateLimit);
       }
       fail(res, error);
       return;

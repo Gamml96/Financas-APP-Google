@@ -1,10 +1,13 @@
 /**
  * Fundos de investimento: CNPJ, busca de classes na CVM e cotas oficiais.
  *
- * As cotas vêm do nosso backend (`/api/fund-quote`), que consulta o Informe
+ * As cotas vêm do nosso backend interno autenticado (`/api/fund-quote`),
+ * que consulta o Informe
  * Diário da CVM e mantém cache persistente no Firestore (um documento por
  * CNPJ + mês). Assim o ZIP mensal não é baixado a cada consulta.
  */
+
+import { sessionHeaders } from './sessionHeaders';
 
 export interface FundQuote {
   cnpj: string;
@@ -154,7 +157,7 @@ async function requestJson(url: string, timeoutMs: number): Promise<{ status: nu
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
-      headers: { Accept: 'application/json' },
+      headers: await sessionHeaders(),
       signal: controller.signal,
     });
     let data: { quotes?: Record<string, unknown>; results?: unknown[] } | null = null;

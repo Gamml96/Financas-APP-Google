@@ -20,7 +20,7 @@ colar a chave no chat; ela deve ficar guardada no cofre/conector do assistente.
 
 - Base: `https://financas-app-google.vercel.app/api/v1`
 - Autenticação: `Authorization: Bearer <chave>` (também aceita `X-API-Key: <chave>`)
-- Corpo e resposta em JSON. Limite de corpo: 32 KB (exceção: `POST /investments/operations:batch`, 256 KB). Limite: 60 requisições/minuto por chave (HTTP 429 com `Retry-After`) — o lote conta como 1 requisição.
+- Corpo e resposta em JSON. Limite de corpo: 32 KB (exceção: `POST /investments/operations:batch`, 256 KB). Limite: 60 requisições/minuto por chave (HTTP 429 com `Retry-After` e headers `X-RateLimit-*`) — o lote conta como 1 requisição. O contador é local por instância do servidor, então o teto efetivo pode passar um pouco de 60/min; respeite sempre o `Retry-After`.
 - Datas em `YYYY-MM-DD`, fuso `America/Sao_Paulo`. Valores em reais (número, ex.: `47.9`).
 - Primeiro passo em qualquer conversa: `GET /me` para confirmar a chave e os escopos dela. Se faltar escopo para o que o usuário pediu, diga qual falta e peça para ele criar uma chave nova no app com esse escopo — não tente contornar.
 
@@ -47,11 +47,16 @@ Sem o escopo, a API responde `403 insufficient-scope`.
    reconhecível no futuro (ex.: "Padaria", "Pagamento fatura C6 · vence 05/01/2027").
 4. **Não duplicar.** Antes de lançar algo que pode já existir, consulte os
    lançamentos do período. Em criações que podem ser repetidas, envie
-   `externalId` estável + header `Idempotency-Key`: repetição devolve o
-   lançamento existente com `duplicate: true` em vez de criar outro.
-5. **Somar paginando tudo.** Listagens são paginadas (`hasMore`/`nextCursor`,
-   `limit` 1–200). Total de fatura/mês só com todas as páginas — ou use
-   `GET /summary`, que já soma no servidor.
+   `externalId` estável + header `Idempotency-Key`: repetição idêntica em
+   até 24 h devolve a resposta original (`Idempotent-Replay: true`) ou o
+   existente com `duplicate: true`. A chave vale por rota e por corpo:
+   reusar a mesma chave com corpo diferente retorna
+   `409 idempotency-key-reuse` — chave nova para requisição nova.
+5. **Somar paginando tudo.** Listagens são paginadas (`hasMore`/`nextCursor`).
+   Total de fatura/mês só com todas as páginas — ou use `GET /summary`, que
+   já soma no servidor. Página vazia com `hasMore: true` não é o fim:
+   continue com o `nextCursor` (a varredura da página tem orçamento de
+   cota e o cursor avança mesmo sem item entregue).
 6. **Erro não se corrige sozinho.** Se uma gravação falhar ou der timeout,
    leia o estado atual antes de tentar de novo (a primeira tentativa pode ter
    funcionado) e conte o erro ao usuário sem inventar correção.
@@ -80,7 +85,9 @@ Sem o escopo, a API responde `403 insufficient-scope`.
 (filtra pela data do lançamento) e
 `GET /transactions?dueFrom=YYYY-MM-DD&dueTo=YYYY-MM-DD` (filtra pelo
 **vencimento**, inclusivo — é o filtro certo para "o que vence esta semana").
-`GET /transactions/:id` lê um lançamento.
+`limit` 1–200 (padrão 50); resposta traz `transactions`, `hasMore`,
+`nextCursor`, `scanned` e `usage` estimado. `GET /transactions/:id` lê um
+lançamento.
 
 ### Criar
 
@@ -134,7 +141,11 @@ Sem o escopo, a API responde `403 insufficient-scope`.
   lançamento; `future` edita esse e os seguintes do mesmo `groupId`
   (parcelas/recorrentes). Confira o `updated` da resposta: se vier `1` num
   `future`, edite os demais um a um.
-- `DELETE /transactions/:id?scope=single|future` — definitivo, sem desfazer.
+- `DELETE /transactions/:id?scope=single|future` — exclusão lógica
+  (tombstone) para o app sincronizar; sem desfazer via API e repetir o
+  DELETE responde `404`. Lançamento excluído some de lista/detalhe/
+  resumo e pode ser recriado com o mesmo `externalId`. Respostas de
+  transação trazem `updatedAt` (carimbo da última escrita).
 
 ## Fatura de cartão: total, pago e restante
 
@@ -181,9 +192,12 @@ POST /transactions
 
 `GET /summary?month=YYYY-MM` (escopo `transactions:read`): totais de
 receita/despesa do mês, quebra por categoria e por conta, e o bloco `due` com
-o que vence no mês — faturas pelo **restante** e débitos em aberto. É a
-resposta certa para "como está meu mês?" e "o que vence em janeiro?" sem
-paginar centenas de lançamentos. Para vencimentos de um dia específico, use
+o que vence no mês — faturas pelo **restante** (pagamento vinculado conta
+mesmo se pago depois do fim do mês) e débitos em aberto. É a resposta certa
+para "como está meu mês?" e "o que vence em janeiro?" sem paginar centenas
+de lançamentos. Se o mês for grande demais para o orçamento de leitura, a
+API responde `413 quota-budget-exceeded` em vez de total parcial — nesse
+caso, some paginando `GET /transactions`. Para vencimentos de um dia específico, use
 `GET /transactions?dueFrom=<dia>&dueTo=<dia>` paginando tudo e desconte o que
 já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 
@@ -261,6 +275,12 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   `422 insufficient-position`.
 - Operações: `GET|POST /investments/:id/operations`,
   `GET|PATCH|DELETE /investments/:id/operations/:operationId`.
+  A listagem é paginada por data: `GET /investments/:id/operations?limit=200&cursor=...`
+  (padrão 200, máx. 500; resposta com `count` da página, `hasMore`,
+  `nextCursor` e `usage`). Para o histórico inteiro, pagine até
+  `hasMore: false`. `PATCH`/`DELETE` de operação e `PATCH` de investimento
+  aceitam `?detail=0` para resposta enxuta sem o objeto `investment`
+  recalculado (mais barato; o padrão continua com detalhe).
   Criar: `{ "type": "buy", "date": "2026-12-23", "quantity": 40, "unitPrice": 142.45, "amount": 5698 }`
   (`type`: `buy`, `sell`, `adjust`, `income`, `corporate` ou `derivative`).
   A operação devolve `source`: `"b3"` (importada do extrato da B3) ou
@@ -402,11 +422,17 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - `400 invalid-category` — categoria não existe ou não combina com o tipo;
   a resposta lista as conhecidas. Pergunte ao usuário ou use uma existente.
 - `404 not-found` — id não existe ou é de outro usuário.
-- `409` — nome duplicado, conta/categoria em uso, ou `idempotency-in-progress`
-  (a primeira requisição ainda está rodando: espere, não reenvie outra).
+- `409` — nome duplicado, conta/categoria em uso, `idempotency-in-progress`
+  (a primeira requisição ainda está rodando: espere o `retryAfterSeconds`,
+  não reenvie outra) ou `idempotency-key-reuse` (mesma chave, corpo
+  diferente: use uma chave nova).
 - `429 rate-limited` — espere o `Retry-After`.
 - `413 payload-too-large` / `batch-too-large` — corpo acima do limite
   (32 KB; 256 KB no lote) ou lote com mais de 400 operações: fatie o lote.
+- `413 quota-budget-exceeded` — a leitura/escrita passaria do orçamento de
+  cota da requisição: pagine, filtre (`?type=`/`?ticker=`/`?limit=`) ou use
+  `?detail=0`, conforme a dica em `error.details.hint`. Nada foi gravado
+  parcialmente quando esse erro aparece numa escrita.
 
 ## Exemplos de pedidos que você deve saber atender
 
