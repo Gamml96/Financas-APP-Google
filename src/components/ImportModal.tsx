@@ -2,7 +2,6 @@ import { Timestamp } from '../firebase';
 import { calculateDueDate } from '../services/dueDate';
 import { type SpreadsheetRow, downloadSpreadsheetTemplate, parseSpreadsheet } from '../services/spreadsheet';
 import { estimateSpreadsheetImport } from '../services/spreadsheetImport';
-import { assertImportFileSize } from '../services/importFile';
 import { assessUserQuotaBudget, estimateTransactionImportQuota, type QuotaUsage } from '../services/quota';
 import { type Account, type Category, type ImportedTransaction } from '../types';
 import { format } from 'date-fns';
@@ -63,7 +62,6 @@ export function ImportModal({ accounts, categories, onImport, onCancel, quotaUsa
   };
 
   const processFile = (file: File) => {
-    try { assertImportFileSize(file); } catch (err) { setPreview([]); setError(err instanceof Error ? err.message : String(err)); return; }
     setIsProcessing(true);
     setError(null);
     const reader = new FileReader();

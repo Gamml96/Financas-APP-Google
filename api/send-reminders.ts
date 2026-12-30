@@ -203,18 +203,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (!userSnap.exists) return res.status(404).json({ error: 'user-not-found' });
 
     const subscriptions = normalizeSubscriptions(userSnap.data()?.pushSubscriptions);
-    if (userSnap.data()?.pushEnabled === false) {
-      // Desativado não recebe nem no teste — e o resíduo é limpo
-      // para o cron parar de ler este usuário de hora em hora.
-      if (userSnap.data()?.pushSubscriptions != null) {
-        await userRef.update({ pushSubscriptions: null, pushEnabled: false }, { lastUpdateTime: userSnap.updateTime }).catch(() => undefined);
-      }
-      return res.status(200).json({ ok: true, sent: 0, reason: 'push-disabled' });
-    }
     if (!subscriptions.length) {
-      if (userSnap.data()?.pushSubscriptions != null) {
-        await userRef.update({ pushSubscriptions: null, pushEnabled: false }, { lastUpdateTime: userSnap.updateTime }).catch(() => undefined);
-      }
       return res.status(200).json({ ok: true, sent: 0, reason: 'no-subscriptions' });
     }
 
@@ -256,7 +245,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     .select(
       'email',
       'pushSubscriptions',
-      'pushEnabled',
       'reminderTime',
       'reminderDaysBefore',
       'snoozeUntil',
@@ -268,23 +256,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     id: doc.id,
     data: doc.data(),
   }));
-  const {
-    eligible: eligibleBeforeWhitelist,
-    users,
-    skipped,
-    today,
-    expiredSnoozeIds,
-    pushCleanupIds,
-  } = eligibleUsers(userDocs, now);
+  const { eligible: eligibleBeforeWhitelist, users, skipped, today, expiredSnoozeIds } =
+    eligibleUsers(userDocs, now);
   const userRefs = new Map(usersSnap.docs.map((doc) => [doc.id, doc.ref]));
-  const userUpdateTimes = new Map(usersSnap.docs.map((doc) => [doc.id, doc.updateTime]));
-  // Limpeza condicional: se o perfil mudou desde a leitura (ex.: push
-  // reativado), a precondition falha e nada é apagado; tenta na próxima hora.
-  const cleanPush = (uid: string) =>
-    userRefs.get(uid)?.update(
-      { pushSubscriptions: null, pushEnabled: false },
-      { lastUpdateTime: userUpdateTimes.get(uid) }
-    );
   // Fora da whitelist não recebe push — e a assinatura é limpa para
   // não voltar a ser lida toda hora. Admin dispensa a lista.
   const emailByUid = new Map(
@@ -313,7 +287,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (!isDry && removedFromWhitelist.length) {
     await Promise.allSettled(
       removedFromWhitelist.map((user) =>
-        cleanPush(user.id)
+        userRefs.get(user.id)?.update({ pushSubscriptions: null })
       )
     );
   }
@@ -328,8 +302,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     removed: 0,
     errors: 0,
     skipped,
-    // Assinaturas limpas nesta execução (desativado/resíduo/whitelist).
-    cleaned: pushCleanupIds.length + removedFromWhitelist.length,
   };
   const dryRun: Array<{
     uid: string;
@@ -338,17 +310,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     devices: number;
     items: Array<{ kind: string; description: string; amount: number; due: string; transactions: number }>;
   }> = [];
-
-  // Auto-cura do push desativado/resíduo: 1 escrita por usuário e o
-  // cron deixa de lê-lo de hora em hora (query é pushSubscriptions
-  // != null). Dry-run não escreve nada.
-  if (!isDry && pushCleanupIds.length) {
-    await Promise.allSettled(
-      pushCleanupIds.map((uid) =>
-        cleanPush(uid)
-      )
-    );
-  }
 
   // Snooze vencido em dia anterior expirou: limpa uma vez (1 escrita)
   // para não ficar liberando elegibilidade nem sujando o perfil.
@@ -530,12 +491,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         lastReminderCheckDate: today,
         snoozeUntil: null,
       });
-    } else if (result.removed > 0 && result.removed >= subscriptions.length) {
-      // Todas as assinaturas morreram (404/410): zera o mapa em vez
-      // de deixar `{aparelho: null}` para o cron reler toda hora.
-      summary.cleaned += 1;
-      await cleanPush(user.id)!
-        .catch((error) => console.error('Falha ao limpar push morto:', error));
     }
   }
 

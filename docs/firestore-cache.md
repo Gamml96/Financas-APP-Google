@@ -16,26 +16,19 @@ reconexões rápidas e dá offline, mas **não** economiza entre aberturas
 espaçadas do app — o caso típico. A economia real vem de encolher o
 conjunto de resultados da query: é a leitura incremental por watermark.
 
-## Leitura incremental por watermark composto (`updatedAt` + docId)
+## Leitura incremental por watermark (`updatedAt > cursor`)
 
 Depois da primeira sincronização completa, cada coleção é ouvida com:
 
 ```
-where('userId', '==', uid) + orderBy('updatedAt') + orderBy(documentId())
-  + startAfter(cursor.updatedAt, cursor.docId)
+where('userId', '==', uid) + where('updatedAt', '>', cursor) + orderBy('updatedAt')
 ```
 
-- O **cursor** é o par composto (`updatedAt`, docId) do documento
-  confirmado pelo servidor mais adiante nessa ordem, **sem folga/
-  overlap**: documento gravado depois no mesmo instante do cursor com
-  docId maior entra na próxima abertura, e nem o documento do cursor
-  nem os anteriores no mesmo instante são relidos (a folga antiga de
-  100 ms relia o documento mais recente a cada abertura). Salvo por
-  usuário/coleção no cache local (`src/services/investmentCache.ts`,
-  payload v2 com itens + cursor + data da última reconciliação).
-  Cursor legado salvo sem docId migra com `docId: ''`
-  (`startAfter(ts, '')` relê uma única vez os documentos daquele
-  instante exato) e o avanço seguinte grava o par exato.
+- O **cursor** é o maior `updatedAt` confirmado pelo servidor (menos
+  100 ms de folga, para nenhum documento gravado no mesmo instante do
+  maior já visto ficar para trás), salvo por usuário/coleção no cache
+  local (`src/services/investmentCache.ts`, payload v2 com itens +
+  cursor + data da última reconciliação).
 - Reabrir cobra só os documentos alterados desde o cursor (mínimo de
   1 leitura por query vazia; são 2 queries). Query com um único campo
   de intervalo não paga entradas de índice à parte.
@@ -44,7 +37,7 @@ where('userId', '==', uid) + orderBy('updatedAt') + orderBy(documentId())
   watermark na mesma sessão. Se a reconciliação não acha nenhum
   documento com `updatedAt` são (só legados, ou coleção vazia), não há
   cursor para nascer: persiste a marca `cursorlessReconciled` e as
-  aberturas seguintes ouvem watermark desde o epoch (`startAfter(epoch, '')`)
+  aberturas seguintes ouvem watermark desde o epoch (`updatedAt > 0`)
   com a reconciliação em dia — legado já cacheado não força sync
   completa a cada abertura. Documentos legados sem `updatedAt` já
   cacheados continuam válidos: toda escrita atual carimba `updatedAt`
@@ -65,8 +58,7 @@ where('userId', '==', uid) + orderBy('updatedAt') + orderBy(documentId())
 
 ### ⚠️ Deploy do índice composto (obrigatório para o watermark)
 
-A query `userId ==` + `orderBy(updatedAt)` + `orderBy(documentId())`
-+ `startAfter` exige índice composto, declarado em
+A query `userId ==` + `updatedAt >` exige índice composto, declarado em
 [`firestore.indexes.json`](../firestore.indexes.json) para
 `investments` e `investmentOperations` (`userId` ASC, `updatedAt` ASC).
 Publicar com a Firebase CLI (`firebase deploy --only firestore:indexes`)
@@ -305,9 +297,7 @@ Mesmo desenho dos investimentos, aplicado à coleção `transactions`
 - **Agora**: primeira abertura/sem cache/reconciliação vencida (7
   dias)/botão **"Sincronizar tudo"** = sincronização completa
   (conjunto autoritativo, cursor nasce dela); depois o listener ouve
-  só o que está depois do par composto (`updatedAt`, docId) do cursor
-  (`orderBy('updatedAt') + orderBy(documentId()) + startAfter(...)`,
-  sem folga). O conjunto completo fica em
+  só `userId == uid + updatedAt > cursor`. O conjunto completo fica em
   memória e em **IndexedDB próprio** (`vidi-transactions-cache-v1`,
   por usuário; localStorage não aguentaria o histórico), então saldo,
   faturas, dedup de importação e histórico seguem exatos sem reler a
@@ -340,11 +330,7 @@ API v1** via delta com
 `increment()` (centavos inteiros): totais, por conta (contagem,
 receita/despesa/líquido, abertos), saldo inicial/data de cada conta e
 `balanceDays` (líquido por conta/dia de efeito no saldo — crédito no
-vencimento, débito aberto fora, pago no `paidAt`). A reconstrução
-mantém detalhados só os últimos 400 dias e soma os anteriores numa
-chave `carry` por conta, podando conta órfã (fora de `accounts`) e
-dia anterior à data inicial da conta — o documento não cresce com o
-histórico (~400 chaves/conta + 1 carry). Com isso o saldo
+vencimento, débito aberto fora, pago no `paidAt`). Com isso o saldo
 de hoje é derivável do resumo sozinho, idêntico à soma sobre as
 transações (`balanceFromSummary`, testado), sem reler a coleção.
 
@@ -370,18 +356,12 @@ Limites honestos:
   manual). Sem resumo válido, cliente e API pulam o delta (nunca
   resumo parcial por increment) e a reconciliação constrói do
   conjunto completo.
-- Saldo histórico anterior ao corte de 400 dias não é derivável do
-  resumo (o detalhamento antigo virou a soma única do `carry`); o
-  saldo de hoje segue exato. Delta de edição em dia antigo/pré-inicial/
-  órfão grava o dia detalhado via `increment()` e a reconciliação
-  seguinte regrava o documento já rolado/podado (o gravado fora da
-  forma canônica não bate com o reconstruído).
+- `balanceDays` cresce com dias distintos com lançamento, não com
+  lançamentos; o teto prático é o documento de 1 MiB do Firestore
+  (anos de uso são milhares de chaves pequenas).
 - Tombstones de transação acumulam como os de investimento; o
   expurgo manual (`scripts/purge-tombstones.mjs`, retenção ≥90 dias)
-  cobre `transactions` também. A varredura do expurgo é
-  `deletedAt > epoch AND deletedAt < corte`: sem o piso no epoch, o
-  range incluiria todo documento vivo com `deletedAt: null` (null vem
-  antes de Timestamp na ordem de tipos) e leria a coleção inteira.
+  cobre `transactions` também.
 
 ### Budgets em janela e orçamento de cota por usuário
 

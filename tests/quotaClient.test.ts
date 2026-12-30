@@ -5,7 +5,7 @@ import {
   TRANSACTIONS_LISTENER_LIMIT,
   USER_DAILY_QUOTA_BUDGET,
   assessUserQuotaBudget,
-  budgetMonthForDisplay,
+  budgetWindowForMonth,
   estimateB3ImportQuota,
   estimateTransactionImportQuota,
   importChunkPauseMs,
@@ -147,16 +147,17 @@ describe('orçamento de cota por usuário e aviso de importação', () => {
   });
 });
 
-describe('budgets só do mês exibido', () => {
-  it('ouve exatamente o mês filtrado, sem janela de anos', () => {
-    expect(budgetMonthForDisplay('2026-12')).toBe('2026-12');
-    expect(budgetMonthForDisplay('2026-01')).toBe('2026-01');
-    expect(budgetMonthForDisplay('2027-01')).toBe('2027-01');
-  });
-
-  it('mês inválido cai para a reserva válida', () => {
-    expect(budgetMonthForDisplay('lixo', '2026-06')).toBe('2026-06');
-    expect(budgetMonthForDisplay('2026-13', '2026-06')).toBe('2026-06');
-    expect(budgetMonthForDisplay('', '2026-06')).toBe('2026-06');
+describe('janela de budgets', () => {
+  it('ano do mês filtrado ± 1 ano; navegar no ano não muda a janela', () => {
+    expect(budgetWindowForMonth('2026-12')).toEqual({
+      startMonth: '2025-01',
+      endMonth: '2027-12',
+    });
+    expect(budgetWindowForMonth('2026-01')).toEqual(budgetWindowForMonth('2026-12'));
+    expect(budgetWindowForMonth('2027-01').startMonth).toBe('2026-01');
+    expect(budgetWindowForMonth('lixo', 2026)).toEqual({
+      startMonth: '2025-01',
+      endMonth: '2027-12',
+    });
   });
 });

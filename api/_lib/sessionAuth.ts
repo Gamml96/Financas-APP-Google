@@ -422,10 +422,11 @@ export async function requireAllowedSession(
   // Identidade por e-mail só vale com email_verified quando ela concede
   // privilégio ou vem de outro projeto: sem isso, registrar uma conta
   // e-mail/senha com o e-mail do admin (ou de alguém da whitelist) no
-  // E-mail verificado é obrigatório para todos (admin e whitelist),
-  // alinhado às rules: conta registrada com e-mail alheio sem
-  // verificação não entra nem pelo servidor nem pelo Firestore.
-  if (!session.emailVerified) {
+  // projeto de preview passaria como essa pessoa. Login Google — o
+  // único do app — já vem verificado. Usuário comum da whitelist no
+  // projeto de produção segue como antes (regras não exigem e contas
+  // atuais podem não ter o e-mail verificado).
+  if ((session.email === ADMIN_EMAIL || crossProject) && !session.emailVerified) {
     throw new SessionAuthError(403, 'not-allowed', 'Esta conta não está autorizada a usar o Vidi.');
   }
 

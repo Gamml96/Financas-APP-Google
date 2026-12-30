@@ -5,16 +5,14 @@
  * diferença deliberada de armazenamento: transações são a coleção que
  * mais cresce e o saldo exato depende do conjunto completo, então o
  * payload vive em IndexedDB (sem o teto ~5 MB do localStorage) em vez
- * de localStorage. A economia de leitura cobrada vem da query de
- * watermark composto (`userId == uid + orderBy('updatedAt') +
- * orderBy(documentId()) + startAfter(cursor.updatedAt, cursor.docId)`)
- * depois da primeira sincronização completa; o cache sozinho só
- * hidrata/offline.
+ * de localStorage. A economia de leitura cobrada vem da query
+ * `userId == uid + updatedAt > cursor` depois da primeira
+ * sincronização completa; o cache sozinho só hidrata/offline.
  *
  * Deleções são tombstone (`deletedAt` + `updatedAt:
  * serverTimestamp()`), reconciliação completa periódica (7 dias) e
  * manual corrigem escrita de cliente antigo/API que apague de verdade
- * ou grave sem `updatedAt`. Cursor composto sem folga, teto anti-futuro,
+ * ou grave sem `updatedAt`. Cursor, folga de 100 ms, teto anti-futuro,
  * legado sem `updatedAt` (`cursorlessReconciled`) e classificação de
  * erro são reusados de `investmentCache.ts` — uma implementação só da
  * máquina de watermark.
@@ -30,8 +28,6 @@ import {
   decodeCacheValue,
   encodeCacheValue,
   isFutureWatermark,
-  isValidWatermarkCursor,
-  normalizeWatermarkCursor,
   planInvestmentSync,
   reconcileInvestmentSnapshot,
   type InvestmentCacheCorruption,
@@ -418,6 +414,22 @@ function cacheKey(userId: string): string {
   return `v1:${userId}`;
 }
 
+function isValidCursor(value: unknown): value is InvestmentWatermark {
+  if (!value || typeof value !== 'object') return false;
+  const wm = value as Record<string, unknown>;
+  return (
+    typeof wm.seconds === 'number' &&
+    Number.isInteger(wm.seconds) &&
+    wm.seconds >= 0 &&
+    wm.seconds <= 253_402_300_799 &&
+    typeof wm.nanoseconds === 'number' &&
+    Number.isInteger(wm.nanoseconds) &&
+    wm.nanoseconds >= 0 &&
+    wm.nanoseconds < 1_000_000_000 &&
+    (wm.seconds > 0 || wm.nanoseconds > 0)
+  );
+}
+
 /**
  * Hidrata as transações salvas deste usuário (vazio se não houver).
  * Payload/itens corrompidos viram estado de recuperação (sync
@@ -473,10 +485,10 @@ export async function loadTransactionCache(
   let cursor: InvestmentWatermark | null = null;
   let corruption: InvestmentCacheCorruption | null = null;
   if (parsed.cursor !== null && parsed.cursor !== undefined) {
-    if (!isValidWatermarkCursor(parsed.cursor)) corruption = 'invalid-cursor';
+    if (!isValidCursor(parsed.cursor)) corruption = 'invalid-cursor';
     else if (isFutureWatermark(parsed.cursor, now)) corruption = 'future-cursor';
     else if (lastFullSyncAt === null) corruption = 'invalid-cursor';
-    else cursor = normalizeWatermarkCursor(parsed.cursor); // legado sem docId -> ''
+    else cursor = parsed.cursor;
   } else if (
     parsed.lastFullSyncAt !== null &&
     parsed.lastFullSyncAt !== undefined &&
@@ -548,10 +560,10 @@ export async function saveTransactionCache(
         : null;
     const cursor =
       options.cursor &&
-      isValidWatermarkCursor(options.cursor) &&
+      isValidCursor(options.cursor) &&
       !isFutureWatermark(options.cursor, now) &&
       lastFullSyncAt !== null
-        ? normalizeWatermarkCursor(options.cursor)
+        ? options.cursor
         : null;
     const payload: CachePayload = {
       version: PAYLOAD_VERSION,

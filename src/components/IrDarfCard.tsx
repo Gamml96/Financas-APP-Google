@@ -1,10 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, Receipt } from 'lucide-react';
-import {
-  selectTaxDarfPaid,
-  subscribeUserSettings,
-  updateUserSettings,
-} from '../services/userSettings';
+import { db, doc, onSnapshot, setDoc } from '../firebase';
 import { cn } from '../utils/cn';
 import type { Investment, InvestmentOperation } from '../services/investments';
 import {
@@ -58,19 +54,15 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], b
   const activeYear = year || years[0] || '';
 
   useEffect(() => {
-    // Store singleton de userSettings (um listener para o app
-    // inteiro); o seletor inclui fromCache para saber se as
-    // marcações já foram confirmadas pelo servidor.
-    return subscribeUserSettings(userId, selectTaxDarfPaid, (selected) => {
-      if (selected.error) {
-        // Listener morreu: marcações na tela voltam a ser "cache velho".
-        setPaidFromServer(false);
-        setPaidError('Não consegui carregar os DARFs pagos — confira antes de pagar.');
-        return;
-      }
-      if (!selected.loaded) return;
-      setPaid(selected.taxDarfPaid);
-      if (!selected.fromCache) setPaidFromServer(true);
+    const ref = doc(db, 'userSettings', userId);
+    return onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
+      const data = snap.exists() ? (snap.data() as { taxDarfPaid?: Record<string, boolean> }) : undefined;
+      setPaid(data?.taxDarfPaid || {});
+      if (!snap.metadata.fromCache) setPaidFromServer(true);
+    }, () => {
+      // Listener morreu: marcações na tela voltam a ser "cache velho".
+      setPaidFromServer(false);
+      setPaidError('Não consegui carregar os DARFs pagos — confira antes de pagar.');
     });
   }, [userId]);
 
@@ -86,7 +78,7 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], b
     const next = { ...paid, [month]: !paid[month] };
     setPaid(next);
     try {
-      await updateUserSettings(userId, { taxDarfPaid: next });
+      await setDoc(doc(db, 'userSettings', userId), { taxDarfPaid: next }, { merge: true });
     } catch {
       setPaid(paid);
       setPaidError('Não consegui salvar a marcação de pago.');

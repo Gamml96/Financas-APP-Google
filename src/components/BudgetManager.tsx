@@ -4,18 +4,12 @@ import { ptBR } from 'date-fns/locale';
 import { Edit, Tag, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 
-export function BudgetManager({ budgets, categories, currentMonth, onSave, onDelete, loading = false, formatValue = (v: number) => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }) }: {
-  budgets: Budget[],
-  categories: Category[],
+export function BudgetManager({ budgets, categories, currentMonth, onSave, onDelete, formatValue = (v: number) => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }) }: { 
+  budgets: Budget[], 
+  categories: Category[], 
   currentMonth: string,
   onSave: (category: string, amount: number) => Promise<void>,
   onDelete: (id: string) => Promise<void>,
-  /**
-   * Orçamentos do mês exibido ainda não carregaram (o listener ouve
-   * só esse mês): salvar agora poderia duplicar um orçamento que já
-   * existe mas ainda não chegou — o botão espera o snapshot.
-   */
-  loading?: boolean,
   formatValue?: (value: number) => string
 }) {
   const [newBudget, setNewBudget] = useState({
@@ -82,10 +76,9 @@ export function BudgetManager({ budgets, categories, currentMonth, onSave, onDel
                 setEditingId(null);
               }
             }}
-            disabled={loading}
-            className="flex-1 bg-indigo-600 text-white py-2 rounded-lg font-semibold text-sm hover:bg-indigo-700 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+            className="flex-1 bg-indigo-600 text-white py-2 rounded-lg font-semibold text-sm hover:bg-indigo-700 transition-all"
           >
-            {loading ? 'Carregando orçamentos do mês...' : editingId ? 'Atualizar Orçamento' : 'Salvar Orçamento'}
+            {editingId ? 'Atualizar Orçamento' : 'Salvar Orçamento'}
           </button>
           {editingId && (
             <button

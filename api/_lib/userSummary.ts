@@ -25,18 +25,6 @@
  * - base para um dia a tela não precisar carregar o histórico
  *   inteiro (janela) sem quebrar o saldo.
  *
- * `balanceDays` não cresce sem teto: a reconstrução mantém detalhados
- * só os últimos `BALANCE_DAYS_DETAIL_DAYS` (400) dias e soma os dias
- * anteriores numa chave `carry` por conta (`compactBalanceDays`),
- * podando também conta órfã (fora de `accounts`) e dia anterior à data
- * inicial da conta — nenhum dos dois entra no saldo. O saldo de hoje
- * segue exato (carry + detalhados); saldo histórico anterior ao corte
- * de 400 dias não é derivável do resumo (o detalhamento antigo virou
- * soma única). Delta de edição em dia antigo/pré-inicial/órfão grava o
- * dia detalhado via increment e a próxima reconciliação, ao comparar
- * com a reconstrução compactada (`userSummaryMatches`), regrava o
- * documento já rolado/podado.
- *
  * Limites honestos: escrita fora do cliente/API (console, cliente
  * antigo) não aplica delta — o resumo fica defasado até a próxima
  * reconciliação (≤7 dias ou manual "Sincronizar tudo"). Sem resumo
@@ -45,22 +33,16 @@
  * completo. A tela NÃO
  * usa o resumo como fonte do saldo exibido enquanto tiver o conjunto
  * completo em cache; ele é conferência/reconstrução, não substitui a
- * soma exata sobre as transações.
+ * soma exata sobre as transações. `balanceDays` cresce com dias
+ * distintos com lançamento (não com lançamentos): anos de uso são
+ * milhares de chaves pequenas num documento só (teto de 1 MiB do
+ * Firestore é o limite prático; ver docs/firestore-cache.md).
  */
 
 import { effectiveBalanceDate, isOpen, isTombstonedTx, toDateValue } from './paidStatus.js';
 
 export const USER_SUMMARY_VERSION = 1;
 export const USER_SUMMARY_COLLECTION = 'userSummaries';
-/** Dias detalhados mantidos em `balanceDays`; anteriores viram carry. */
-export const BALANCE_DAYS_DETAIL_DAYS = 400;
-/**
- * Chave do rollup dentro de `balanceDays[accountId]`: soma em centavos
- * de todos os dias de efeito até o corte de 400 dias (já podados os
- * pré-iniciais). Vive dentro de `balanceDays` porque as rules têm
- * whitelist de campos do documento resumo.
- */
-export const BALANCE_CARRY_KEY = 'carry';
 
 export interface SummaryAccountTotals {
   count: number;
@@ -86,10 +68,7 @@ export interface UserSummary {
   totals: SummaryAccountTotals;
   byAccount: Record<string, SummaryAccountTotals>;
   accounts: Record<string, SummaryAccountInfo>;
-  /**
-   * accountId -> dia (YYYY-MM-DD) -> líquido em centavos naquele dia,
-   * mais a chave `carry` com a soma dos dias além do corte de 400 dias.
-   */
+  /** accountId -> dia (YYYY-MM-DD) -> líquido em centavos naquele dia. */
   balanceDays: Record<string, Record<string, number>>;
   updatedAt?: unknown;
   reconciledAt?: unknown;
@@ -216,72 +195,12 @@ export function summaryAccountInfo(
   };
 }
 
-const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-function addDaysToDayKey(dayKey: string, days: number): string {
-  const [year, month, day] = dayKey.split('-').map(Number);
-  const date = new Date(Date.UTC(year, month - 1, day + days));
-  const pad = (value: number) => String(value).padStart(2, '0');
-  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
-}
-
-/**
- * Último dia que entra no carry: detalhados são os
- * `BALANCE_DAYS_DETAIL_DAYS` dias terminando hoje (dia > corte), e
- * dias futuros (crédito a vencer) seguem detalhados.
- */
-export function balanceDaysRollupCutoffDay(today: Date = new Date()): string {
-  return addDaysToDayKey(summaryDayKey(today), -BALANCE_DAYS_DETAIL_DAYS);
-}
-
-/**
- * Forma canônica de `balanceDays`: por conta existente em `accounts`,
- * poda dia anterior à data inicial (não entra no saldo), soma os dias
- * até o corte de 400 dias na chave `carry` e descarta conta órfã,
- * chave inválida e zero. É o que limita o documento resumo a
- * ~400 chaves por conta + 1 carry, em vez de crescer com o histórico.
- */
-export function compactBalanceDays(
-  balanceDays: Record<string, Record<string, number>>,
-  accounts: Record<string, SummaryAccountInfo>,
-  today: Date = new Date()
-): Record<string, Record<string, number>> {
-  const cutoffDay = balanceDaysRollupCutoffDay(today);
-  const compacted: Record<string, Record<string, number>> = {};
-  for (const [accountId, info] of Object.entries(accounts)) {
-    const days = balanceDays[accountId];
-    if (!days || typeof days !== 'object') continue;
-    const initialDay = info.initialBalanceDate;
-    const out: Record<string, number> = {};
-    let carryCents = 0;
-    for (const [day, cents] of Object.entries(days)) {
-      if (typeof cents !== 'number' || !Number.isFinite(cents) || cents === 0) continue;
-      if (day === BALANCE_CARRY_KEY) {
-        // Carry representa dias <= corte; se a data inicial passou do
-        // corte, ele inteiro é pré-inicial e sai. Nos demais casos a
-        // reconstrução a partir das transações é quem recalcula o
-        // carry exato — aqui ele é preservado.
-        if (!initialDay || initialDay <= cutoffDay) carryCents += cents;
-        continue;
-      }
-      if (!DAY_KEY_RE.test(day)) continue;
-      if (initialDay && day < initialDay) continue;
-      if (day <= cutoffDay) carryCents += cents;
-      else out[day] = cents;
-    }
-    if (carryCents !== 0) out[BALANCE_CARRY_KEY] = carryCents;
-    if (Object.keys(out).length > 0) compacted[accountId] = out;
-  }
-  return compacted;
-}
-
 /** Reconstrói o resumo do conjunto completo (reconciliação). */
 export function buildUserSummary(
   userId: string,
   accounts: readonly SummaryAccountInput[],
   transactions: readonly SummaryTx[],
-  revision: number = 0,
-  options: { today?: Date } = {}
+  revision: number = 0
 ): UserSummary {
   const summary: UserSummary = {
     userId,
@@ -312,11 +231,6 @@ export function buildUserSummary(
       if (days[contribution.balanceDay] === 0) delete days[contribution.balanceDay];
     }
   }
-  summary.balanceDays = compactBalanceDays(
-    summary.balanceDays,
-    summary.accounts,
-    options.today ?? new Date()
-  );
   return summary;
 }
 
@@ -438,17 +352,6 @@ export function balanceFromSummary(
     totalCents += info.initialBalanceCents;
     const days = summary.balanceDays[accountId] ?? {};
     for (const [day, cents] of Object.entries(days)) {
-      if (typeof cents !== 'number' || !Number.isFinite(cents)) continue;
-      // Carry já nasceu podado (sem pré-inicial/órfão) e só contém
-      // dias até o corte de 400 dias: para saldo de hoje ele entra
-      // inteiro. Dia detalhado antigo gravado por delta depois da
-      // última compactação entra pela regra normal abaixo, então o
-      // saldo segue exato mesmo antes da próxima reconciliação.
-      if (day === BALANCE_CARRY_KEY) {
-        totalCents += cents;
-        continue;
-      }
-      if (!DAY_KEY_RE.test(day)) continue;
       if (day > todayKey) continue;
       if (initialDay && day < initialDay) continue;
       totalCents += cents;
@@ -477,10 +380,6 @@ function canonical(value: unknown): unknown {
  * O resumo gravado bate com o reconstruído? Ignora revision/carimbos
  * e zeros deixados por delta. É o gatilho da reconstrução na
  * reconciliação: divergiu (escrita externa, delta perdido), regrava.
- * Gravado fora da forma canônica (dia detalhado além do corte de 400
- * dias, pré-inicial ou de conta órfã, gravado por delta) também não
- * bate com o reconstruído compactado — é assim que o rollup/poda
- * acontece na reconciliação em vez de o documento crescer sem teto.
  */
 export function userSummaryMatches(
   stored: UserSummary | null | undefined,

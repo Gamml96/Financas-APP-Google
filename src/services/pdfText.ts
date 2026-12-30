@@ -9,7 +9,6 @@
 import type { PdfTextItem } from './pdfLines';
 import { buildLines } from './pdfLines';
 import { installPdfPolyfills } from './pdfCompat';
-import { assertFaturaFileSize } from './importFile';
 
 /** O PDF está protegido por senha (ou a senha informada está errada). */
 export class PdfPasswordError extends Error {
@@ -32,7 +31,6 @@ export class PdfPasswordError extends Error {
  * `password` só é necessário para faturas protegidas.
  */
 export async function extractPdfPages(file: File, password?: string): Promise<string[][]> {
-  assertFaturaFileSize(file);
   // Polyfills precisam existir ANTES do pdf.js ser carregado.
   const { needsMainThreadWorker } = installPdfPolyfills();
 

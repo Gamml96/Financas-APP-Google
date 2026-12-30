@@ -15,7 +15,7 @@ import { TransactionForm } from './components/TransactionForm';
 import { TransactionList } from './components/TransactionList';
 import { BottomNav, ErrorBoundary, LazyFallback, Logo } from './components/layout';
 import { SummaryCard } from './components/ui';
-import { OperationType, Timestamp, User, addDoc, auth, collection, db, deleteDoc, doc, documentId, getDoc, getDocs, handleFirestoreError, increment, limit, onAuthStateChanged, onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, signInWithGoogle, startAfter, updateDoc, where, writeBatch } from './firebase';
+import { OperationType, Timestamp, User, addDoc, auth, collection, db, deleteDoc, doc, getDoc, getDocs, handleFirestoreError, increment, onAuthStateChanged, onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, signInWithGoogle, updateDoc, where, writeBatch } from './firebase';
 import { signOut } from 'firebase/auth';
 import { clearIndexedDbPersistence, terminate, waitForPendingWrites } from 'firebase/firestore';
 import { advanceWatermark, classifyInvestmentSyncError, initialInvestmentSyncState, isLegacyEpochCursor, transitionInvestmentSync, watermarksEqual, LEGACY_EPOCH_CURSOR, type InvestmentSyncState, type InvestmentWatermark } from './services/investmentCache';
@@ -28,7 +28,7 @@ import { useSheetDrag } from './hooks/useSheetDrag';
 import { ADMIN_EMAIL, APP_ICON, DEFAULT_CATEGORIES, FINANCIAL_TIPS, safeStorage } from './lib/appShared';
 import { normalizeDescription } from './services/categorySuggestion';
 import { calculateDueDate } from './services/dueDate';
-import { addExistingForDedup, buildFaturaDedupQueryPlan, filterDuplicates, hashGroupId, nextFaturaDedupPageSize } from './services/faturaDedup';
+import { addExistingForDedup, buildFaturaDedupQueryPlan, filterDuplicates, hashGroupId } from './services/faturaDedup';
 import { planSpreadsheetImport } from './services/spreadsheetImport';
 import { clampReminderDays, shouldLearnCategory } from './services/quotaGuards';
 import { buildFaturaSchedule } from './services/faturaSchedule';
@@ -36,9 +36,8 @@ import { type FaturaTransaction } from './services/faturaService';
 import { invoiceKey, summarizeInvoices, toDateKey } from './services/invoicePayments';
 import { appliesToPaidStatus, defaultPaidForNewTx, effectiveBalanceDate, isOpen } from './services/paidStatus';
 import { buildCashFlowSeries } from './services/cashFlow';
-import { budgetMonthForDisplay, loadQuotaUsage, recordQuotaUsage, type QuotaUsage } from './services/quota';
+import { budgetWindowForMonth, loadQuotaUsage, recordQuotaUsage, type QuotaUsage } from './services/quota';
 import { type PushStatus, disablePush, enablePush, getDeviceId, syncPush } from './services/pushNotifications';
-import { selectCategoryMappings, subscribeUserSettings, updateUserSettings } from './services/userSettings';
 import { type Account, type AccountInput, type Budget, type Category, type CategoryInput, type Transaction, type TransactionFormData, type TransactionPayload, type UserProfile, type UserProfileUpdate } from './types';
 import { cn } from './utils/cn';
 import { addDays, addMonths, addWeeks, addYears, eachDayOfInterval, endOfDay, endOfMonth, format, isAfter, isBefore, isSameDay, isToday, isWithinInterval, parseISO, startOfDay, startOfMonth, subDays, subMonths } from 'date-fns';
@@ -69,9 +68,6 @@ const QUOTE_CACHE_KEYS = [
 
 /** Prefixo das chaves do cache de investimentos (ver investmentCache.ts). */
 const INVESTMENT_CACHE_PREFIX = 'vidi:investments-cache:';
-
-/** Budgets ainda não carregados do mês exibido (identidade estável). */
-const EMPTY_BUDGETS: Budget[] = [];
 
 /**
  * Limpa os caches locais de investimentos de TODOS os usuários que já
@@ -196,7 +192,8 @@ function AppContent() {
     if (!shouldLearnCategory(learnedCategoriesRef.current, key, category)) return;
     learnedCategoriesRef.current = { ...learnedCategoriesRef.current, [key]: category };
     try {
-      await updateUserSettings(user.uid, { categoryMappings: { [key]: category } });
+      const ref = doc(db, 'userSettings', user.uid);
+      await setDoc(ref, { categoryMappings: { [key]: category } }, { merge: true });
       setLearnedCategories((prev) => ({ ...prev, [key]: category }));
     } catch (e) {
       // Escrita falhou: desfaz o espelho para uma próxima tentativa gravar.
@@ -211,10 +208,6 @@ function AppContent() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [customCategories, setCustomCategories] = useState<Category[]>([]);
   const [budgets, setBudgets] = useState<Budget[]>([]);
-  // Para qual uid+mês o snapshot de budgets já chegou: o listener
-  // ouve só o mês exibido, então mês/usuário trocado ainda não tem
-  // dado — mostrar/salvar com o snapshot anterior duplicaria.
-  const [budgetsLoadedKey, setBudgetsLoadedKey] = useState<string | null>(null);
   const [budgetIndexFallback, setBudgetIndexFallback] = useState(false);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [isAuthorized, setIsAuthorized] = useState<boolean | null>(null);
@@ -443,16 +436,9 @@ function AppContent() {
     // Perfil de outro usuário (troca de conta sem recarregar) não vale
     // como conhecido: a assinatura salva é a dele, não a do atual.
     if (!profile || userProfileUidRef.current !== user?.uid) return undefined;
-    const deviceId = getDeviceId();
     return {
-      subscription: profile.pushSubscriptions?.[deviceId] ?? null,
+      subscription: profile.pushSubscriptions?.[getDeviceId()] ?? null,
       pushEnabled: profile.pushEnabled,
-      // Outro aparelho assinado: desativar este não desliga a flag
-      // global nem o cron para os demais.
-      hasOtherSubscriptions: Object.entries(profile.pushSubscriptions ?? {}).some(
-        ([id, sub]) =>
-          id !== deviceId && Boolean(sub?.endpoint && sub.keys?.p256dh && sub.keys?.auth)
-      ),
     };
   };
 
@@ -469,11 +455,6 @@ function AppContent() {
         if (cancelled) return;
         setPushStatus(status);
         if (status === 'enabled') setNotificationsEnabled(true);
-        // Desativado (opt-out/flag) também desliga o fallback local:
-        // desativar não pode virar "avisa com o app aberto".
-        if (status === 'disabled' || status === 'denied') {
-          setNotificationsEnabled(false);
-        }
       })
       .catch(() => {
         if (!cancelled) setPushStatus('error');
@@ -537,7 +518,6 @@ function AppContent() {
     try {
       const result = await disablePush(user.uid, knownPushState());
       setPushStatus(result.status);
-      if (result.status === 'disabled') setNotificationsEnabled(false);
       setToast({ message: result.message, type: 'info' });
     } finally {
       setPushBusy(false);
@@ -654,11 +634,7 @@ function AppContent() {
       if (currentUser) {
         // Check if user is authorized
         const userEmail = currentUser.email?.toLowerCase() || '';
-        if (!currentUser.emailVerified) {
-          // Rules/servidor exigem e-mail verificado: sem isso o app
-          // abriria autorizado mas todo listener tomaria permission-denied.
-          setIsAuthorized(false);
-        } else if (userEmail === ADMIN_EMAIL) {
+        if (userEmail === ADMIN_EMAIL) {
           setIsAuthorized(true);
         } else {
           try {
@@ -682,8 +658,7 @@ function AppContent() {
   // Transactions Listener: watermark + cache IndexedDB, igual aos
   // investimentos. Primeira abertura/sem cache/reconciliação vencida
   // (7 dias)/manual = sincronização completa (conjunto autoritativo,
-  // cursor nasce dela); depois só o que está depois do par composto
-  // (`updatedAt`, docId) do cursor, sem folga/overlap. O conjunto
+  // cursor nasce dela); depois só `updatedAt > cursor`. O conjunto
   // completo fica em memória/cache, então saldo e histórico seguem
   // exatos sem reler a coleção a cada abertura. Deleção é tombstone.
   useEffect(() => {
@@ -769,12 +744,12 @@ function AppContent() {
           ? query(
               collection(db, 'transactions'),
               where('userId', '==', uid),
-              orderBy('updatedAt'),
-              orderBy(documentId()),
-              startAfter(
-                new Timestamp(runtime.cursor.seconds, runtime.cursor.nanoseconds),
-                runtime.cursor.docId ?? ''
-              )
+              where(
+                'updatedAt',
+                '>',
+                new Timestamp(runtime.cursor.seconds, runtime.cursor.nanoseconds)
+              ),
+              orderBy('updatedAt')
             )
           : query(collection(db, 'transactions'), where('userId', '==', uid));
       let firstServerSnapshot = true;
@@ -828,9 +803,7 @@ function AppContent() {
           }
           const nextCursor = advanceWatermark(
             runtime.cursor,
-            docsData
-              .filter((d) => !d.pending)
-              .map((d) => ({ id: d.id, updatedAt: d.data.updatedAt })),
+            docsData.filter((d) => !d.pending).map((d) => d.data.updatedAt),
             {
               reset:
                 runtime.mode === 'full' && runtime.fullReconciled && !runtime.fullSyncRecorded,
@@ -1026,47 +999,42 @@ function AppContent() {
     return () => unsubscribe();
   }, [user, isAuthReady]);
 
-  // Aprendizado de categorização: mapa salvo do usuário, pela store
-  // singleton de userSettings (um listener para App/Ajustes/
-  // Investimentos/DARF; este seletor só acorda se o mapa mudar).
+  // Aprendizado de categorização: carrega o mapa salvo do usuário
   useEffect(() => {
     if (!user || !isAuthReady) return;
-    return subscribeUserSettings(user.uid, selectCategoryMappings, (selected) => {
-      if (selected.error) {
+    const ref = doc(db, 'userSettings', user.uid);
+    const unsubscribe = onSnapshot(ref, (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as { categoryMappings?: Record<string, string> } | undefined;
+        learnedCategoriesRef.current = data?.categoryMappings || {};
+        setLearnedCategories(learnedCategoriesRef.current);
+      } else {
         learnedCategoriesRef.current = {};
         setLearnedCategories({});
-        return;
       }
-      if (!selected.loaded) return;
-      learnedCategoriesRef.current = selected.categoryMappings;
-      setLearnedCategories(learnedCategoriesRef.current);
-    });
+    }, () => setLearnedCategories({}));
+    return () => unsubscribe();
   }, [user, isAuthReady]);
 
-  // Budgets Listener: só o mês exibido (a tela não usa outro mês).
-  // Navegar de mês relê só os poucos documentos do mês novo, em vez
-  // de uma janela de anos a cada abertura fria. Tombstone fora.
-  const budgetMonth = budgetMonthForDisplay(format(filterMonth, 'yyyy-MM'));
-  const budgetsKey = user ? `${user.uid}:${budgetMonth}` : null;
-  const budgetsLoaded = budgetsKey !== null && budgetsLoadedKey === budgetsKey;
-  // Snapshot de outro mês/usuário não é exibido nem usado para salvar.
-  const displayedBudgets = budgetsLoaded ? budgets : EMPTY_BUDGETS;
+  // Budgets Listener: janela de 3 anos em volta do mês filtrado
+  // (ano ± 1), não todos os meses para sempre. Navegar dentro do ano
+  // não relê; cruzar o ano relê só a janela nova. Tombstone fora.
+  const budgetWindow = budgetWindowForMonth(format(filterMonth, 'yyyy-MM'));
   useEffect(() => {
-    // Troca de usuário tenta o índice de novo; dentro da sessão o
-    // fallback fica fixo (tentar a cada mês custaria a query que
-    // falha + a varredura completa de novo).
+    // Janela nova tenta o índice de novo (pode ter sido publicado).
     setBudgetIndexFallback(false);
-  }, [user?.uid]);
+  }, [budgetWindow.startMonth]);
   useEffect(() => {
     if (!user || !isAuthReady) return;
-    const uid = user.uid;
 
     const q = budgetIndexFallback
-      ? query(collection(db, 'budgets'), where('userId', '==', uid))
+      ? query(collection(db, 'budgets'), where('userId', '==', user.uid))
       : query(
           collection(db, 'budgets'),
-          where('userId', '==', uid),
-          where('month', '==', budgetMonth)
+          where('userId', '==', user.uid),
+          where('month', '>=', budgetWindow.startMonth),
+          where('month', '<=', budgetWindow.endMonth),
+          orderBy('month')
         );
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
@@ -1075,16 +1043,20 @@ function AppContent() {
           id: doc.id,
           ...doc.data()
         }) as Budget)
-        .filter((b) => !b.deletedAt && b.month === budgetMonth);
+        .filter(
+          (b) =>
+            !b.deletedAt &&
+            b.month >= budgetWindow.startMonth &&
+            b.month <= budgetWindow.endMonth
+        );
       setBudgets(bgs);
-      setBudgetsLoadedKey(`${uid}:${budgetMonth}`);
     }, (error) => {
       // Índice userId+month ainda não publicado: cai para a query
-      // antiga (só userId) filtrando o mês no cliente, em vez de
-      // ficar sem budgets. Publicar firestore.indexes.json resolve
-      // na próxima abertura/troca de usuário.
+      // antiga (só userId) filtrando a janela no cliente, em vez de
+      // ficar sem budgets. Publicar firestore.indexes.json resolve;
+      // a próxima troca de janela tenta o índice de novo.
       if (!budgetIndexFallback && classifyInvestmentSyncError(error) === 'index') {
-        console.warn('[budgets] índice userId+month ausente; usando query sem mês no servidor.');
+        console.warn('[budgets] índice userId+month ausente; usando query sem janela no servidor.');
         setBudgetIndexFallback(true);
         return;
       }
@@ -1097,7 +1069,7 @@ function AppContent() {
 
     return () => unsubscribe();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, isAuthReady, budgetMonth, budgetIndexFallback]);
+  }, [user, isAuthReady, budgetWindow.startMonth, budgetWindow.endMonth, budgetIndexFallback]);
 
   // Accounts Listener
   useEffect(() => {
@@ -1467,7 +1439,7 @@ function AppContent() {
 
   const budgetProgress = useMemo(() => {
     const monthStr = format(filterMonth, 'yyyy-MM');
-    const currentBudgets = displayedBudgets.filter(b => b.month === monthStr);
+    const currentBudgets = budgets.filter(b => b.month === monthStr);
     
     return currentBudgets.map(budget => {
       const spent = categoryData.find(c => c.name === budget.category)?.value || 0;
@@ -1481,7 +1453,7 @@ function AppContent() {
         color: cat?.color || '#64748b'
       };
     });
-  }, [displayedBudgets, categoryData, filterMonth, allCategories]);
+  }, [budgets, categoryData, filterMonth, allCategories]);
 
   const dailyBalanceData = useMemo(
     () =>
@@ -1913,7 +1885,7 @@ function AppContent() {
       /** Fim do período da fatura (fallback quando o vencimento não vem no PDF) */
       statementPeriodEnd?: string;
     } = {}
-  ): Promise<{ imported: number; skipped: number; futureInstallments: number; skippedTransactions?: FaturaTransaction[]; futureInstallmentsList?: Array<{ description: string; amount: number; installment: number; totalInstallments: number; dueDate: string }>; dedupTruncated?: boolean }> => {
+  ): Promise<{ imported: number; skipped: number; futureInstallments: number; skippedTransactions?: FaturaTransaction[]; futureInstallmentsList?: Array<{ description: string; amount: number; installment: number; totalInstallments: number; dueDate: string }> }> => {
     if (!user) throw new Error('Sessão expirada. Faça login novamente.');
 
     const accountId = selectedAccountId || accounts.find(acc => acc.type === 'credit' || acc.type === 'hybrid')?.id || accounts[0]?.id;
@@ -1926,99 +1898,55 @@ function AppContent() {
     // usuário a cada importação. Agora une (a) o estado já carregado no
     // app (zero leituras; cobre legado/manual sem groupId) com
     // (b) consultas alvo no servidor — parceladas pelo groupId
-    // determinístico e avulsas pela janela de datas SÓ das avulsas —
-    // para não depender do timing do onSnapshot se a importação
-    // anterior acabou de gravar as parcelas futuras. As consultas alvo
-    // paginam por cursor dentro de um orçamento SOMADO de leituras
-    // (dedupPlan.readBudget): groupId genérico ou janela movimentada
-    // não vira leitura sem teto. Estourar o orçamento ou falhar uma
-    // consulta (ex.: índice ainda não publicado) degrada para o estado
-    // local + o que já foi lido, com `dedupTruncated` no resumo —
-    // bloquear a importação para sempre numa conta movimentada seria
-    // pior que o risco residual (o estado local é o conjunto completo).
+    // determinístico e avulsas pela janela de datas da fatura — para
+    // não depender do timing do onSnapshot se a importação anterior
+    // acabou de gravar as parcelas futuras. Falha numa consulta alvo
+    // (ex.: índice ainda não publicado) degrada para o estado local,
+    // como o fallback antigo, sem bloquear a importação.
     const existingGroups = new Map<string, number[]>();
     const existingByDate = new Map<string, boolean>();
     transactions.forEach((tx) => addExistingForDedup(existingGroups, existingByDate, tx));
     const dedupPlan = buildFaturaDedupQueryPlan(extractedTransactions);
-    const dedupBaseQueries: Array<ReturnType<typeof query>> = [];
+    const dedupQueries: Array<ReturnType<typeof query>> = [];
     for (const chunk of dedupPlan.groupIdChunks) {
-      dedupBaseQueries.push(
+      dedupQueries.push(
         query(
           collection(db, 'transactions'),
           where('userId', '==', user.uid),
-          where('groupId', 'in', chunk),
-          orderBy('__name__')
+          where('groupId', 'in', chunk)
         )
       );
     }
     if (dedupPlan.dateWindow) {
-      dedupBaseQueries.push(
+      dedupQueries.push(
         query(
           collection(db, 'transactions'),
           where('userId', '==', user.uid),
           where('accountId', '==', accountId),
           where('date', '>=', Timestamp.fromDate(startOfDay(parseISO(dedupPlan.dateWindow.start)))),
-          where('date', '<', Timestamp.fromDate(addDays(startOfDay(parseISO(dedupPlan.dateWindow.end)), 1))),
-          orderBy('date'),
-          orderBy('__name__')
+          where('date', '<', Timestamp.fromDate(addDays(startOfDay(parseISO(dedupPlan.dateWindow.end)), 1)))
         )
       );
     }
-    let dedupScanned = 0;
-    let dedupReads = 0;
-    let dedupTruncated = false;
-    for (const baseQuery of dedupBaseQueries) {
-      let cursor: Awaited<ReturnType<typeof getDocs>>['docs'][number] | null = null;
-      for (;;) {
-        const pageSize = nextFaturaDedupPageSize(
-          dedupReads,
-          dedupPlan.readBudget,
-          dedupPlan.pageSize
-        );
-        if (pageSize === 0) {
-          // Orçamento esgotado com consulta ainda por fazer: a dedup
-          // do servidor ficou parcial (o estado local segue valendo).
-          dedupTruncated = true;
-          break;
-        }
-        let page: Awaited<ReturnType<typeof getDocs>>;
-        try {
-          page = await getDocs(
-            cursor
-              ? query(baseQuery, startAfter(cursor), limit(pageSize))
-              : query(baseQuery, limit(pageSize))
-          );
-        } catch (error) {
-          console.warn('[dedup] consulta alvo falhou, seguindo com o estado local:', error);
-          dedupTruncated = true;
-          break;
-        }
-        dedupReads += Math.max(1, page.size);
-        dedupScanned += page.size;
-        page.forEach((docSnap) => {
-          addExistingForDedup(
-            existingGroups,
-            existingByDate,
-            docSnap.data() as Transaction & { installmentTotal?: number }
-          );
-        });
-        if (page.size < pageSize) break;
-        // Página cheia exatamente no teto: pode haver mais documentos
-        // além do orçamento — marca truncado sem gastar outra leitura
-        // para confirmar.
-        if (dedupReads >= dedupPlan.readBudget) {
-          dedupTruncated = true;
-          break;
-        }
-        cursor = page.docs[page.docs.length - 1];
+    const dedupResults = await Promise.allSettled(dedupQueries.map((q) => getDocs(q)));
+    recordUsage({
+      reads: dedupResults.reduce(
+        (sum, result) => sum + (result.status === 'fulfilled' ? Math.max(1, result.value.size) : 0),
+        0
+      ),
+    });
+    for (const result of dedupResults) {
+      if (result.status === 'rejected') {
+        console.warn('[dedup] consulta alvo falhou, seguindo com o estado local:', result.reason);
+        continue;
       }
-    }
-    if (dedupReads > 0) recordUsage({ reads: dedupReads });
-    if (dedupTruncated) {
-      console.warn(
-        `[dedup] orçamento de ${dedupPlan.readBudget} leituras atingido ou consulta alvo falhou; ` +
-          'dedup seguiu com o estado local + documentos já lidos.'
-      );
+      result.value.forEach((docSnap) => {
+        addExistingForDedup(
+          existingGroups,
+          existingByDate,
+          docSnap.data() as Transaction & { installmentTotal?: number }
+        );
+      });
     }
 
     const { newTransactions, skipped } = filterDuplicates(extractedTransactions, existingGroups, existingByDate);
@@ -2029,7 +1957,6 @@ function AppContent() {
         futureInstallments: 0,
         skippedTransactions: skipped,
         futureInstallmentsList: [],
-        dedupTruncated,
       };
     }
 
@@ -2120,7 +2047,6 @@ function AppContent() {
       futureInstallments,
       skippedTransactions: skipped,
       futureInstallmentsList,
-      dedupTruncated,
     };
   };
   const handleDeleteAccount = async (id: string) => {
@@ -3460,16 +3386,15 @@ function AppContent() {
                   </button>
                 </div>
                 
-                <BudgetManager
-                  budgets={displayedBudgets}
+                <BudgetManager 
+                  budgets={budgets}
                   categories={allCategories.filter(c => c.type === 'expense' || c.type === 'both')}
                   currentMonth={format(filterMonth, 'yyyy-MM')}
-                  loading={!budgetsLoaded}
                   formatValue={formatCurrency}
                   onSave={async (category, amount) => {
-                    if (!user || !budgetsLoaded) return;
+                    if (!user) return;
                     const monthStr = format(filterMonth, 'yyyy-MM');
-                    const existing = displayedBudgets.find(b => b.category === category && b.month === monthStr);
+                    const existing = budgets.find(b => b.category === category && b.month === monthStr);
                     if (existing) {
                       await updateDoc(doc(db, 'budgets', existing.id), {
                         amount,

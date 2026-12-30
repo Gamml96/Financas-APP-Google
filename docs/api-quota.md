@@ -56,7 +56,7 @@ Constantes em `API_QUOTA_BUDGETS` (`api/_lib/apiQuota.ts`). Estourar
 
 | Rota | Orçamento | Ao estourar |
 | --- | ---: | --- |
-| `GET /summary` | 5.000 leituras (1 consulta OR) | `413 quota-budget-exceeded` |
+| `GET /summary` | 5.000 leituras (3 consultas) | `413 quota-budget-exceeded` |
 | `GET /transactions` | 2.000 varridos/página | página curta/vazia com `hasMore`+`nextCursor` (cursor avança pela varredura) |
 | `GET /investments/:id/operations` | 2.000 varridos/página, 200 itens/página (máx. 500) | idem, paginar |
 | Detalhe/validação de operações | 5.000 operações lidas | `413` orientando paginar/filtrar/`detail=0` |
@@ -66,7 +66,6 @@ Constantes em `API_QUOTA_BUDGETS` (`api/_lib/apiQuota.ts`). Estourar
 | Editar/excluir grupo (`scope=future`) | 1.000 lançamentos | `413` antes de escrever |
 | Guarda de conta/categoria em uso | 2.000 varridos p/ contar vivos | vivo achado = `409` (contagem pode vir truncada); só tombstone no orçamento = `413` |
 | Dedup por `externalId` | 500 tombstones varridos | `413` (expurgar ou trocar o externalId) |
-| `DELETE /investments/:id` | 2.000 operações varridas (vivos + tombstones, pré-contagem agregada) | `413` **antes** de escrever qualquer coisa (excluir operações em lotes/expurgar tombstones antes) |
 
 Respostas de leitura cara trazem `usage: { estimatedReads,
 estimatedWrites, readBudget? }` e a rota loga `vidi_api_usage` sem
@@ -76,15 +75,12 @@ local + teto por chamada.
 
 ## Summary e listagens (varreduras residuais)
 
-- `GET /summary` não varre mais 4 meses: é 1 consulta `Filter.or`
-  com as 3 condições do mês — `date` no mês, `dueDate` no mês e
-  pagamentos de fatura vinculados (`category=Transferência` +
-  `invoiceDueDate` no mês, qualquer data de pagamento: pagar em
-  fevereiro a fatura de janeiro conta como paga no resumo de
-  janeiro). Cada documento volta uma única vez (antes, lançamento
-  com `date` e `dueDate` no mês era lido em duplicidade nas
-  consultas separadas). `truncated` segue na resposta por
-  compatibilidade, sempre `false`; estouro é `413`.
+- `GET /summary` não varre mais 4 meses: são 3 consultas direcionadas
+  unidas por id — `date` no mês, `dueDate` no mês e pagamentos de
+  fatura vinculados (`category=Transferência` + `invoiceDueDate` no
+  mês, qualquer data de pagamento: pagar em fevereiro a fatura de
+  janeiro conta como paga no resumo de janeiro). `truncated` segue na
+  resposta por compatibilidade, sempre `false`; estouro é `413`.
 - `GET /transactions` empurra um filtro para o Firestore
   (`accountId`, ou `type`, ou faixa de `dueDate`) e aplica o resto em
   memória dentro do orçamento da página. O cursor guarda a **posição
@@ -167,12 +163,6 @@ FIREBASE_SERVICE_ACCOUNT=/caminho/service-account.json \
 FIREBASE_SERVICE_ACCOUNT=/caminho/service-account.json \
   node scripts/purge-tombstones.mjs --apply --retention-days 180
 ```
-
-A varredura usa o range `deletedAt > epoch AND deletedAt < corte`
-(com `--uid`, índice composto `userId + deletedAt`): sem o piso no
-epoch, `deletedAt < corte` incluiria todo documento vivo com
-`deletedAt: null` (null vem antes de Timestamp na ordem de tipos do
-Firestore) e o expurgo leria a coleção inteira a cada execução.
 
 Travas: dry-run por padrão, **retenção mínima de 90 dias** (padrão
 180), teto de exclusões por execução (padrão 1.000, máx. 5.000),

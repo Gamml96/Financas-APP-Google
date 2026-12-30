@@ -1,4 +1,3 @@
-import { assertImportFileSize } from './importFile';
 /**
  * Leitura/escrita de planilhas (XLSX/XLS) da importação de transações.
  *
@@ -15,7 +14,6 @@ export type SpreadsheetRow = Record<string, unknown>;
 
 /** Lê a primeira aba da planilha como linhas de objetos (cabeçalho = chaves). */
 export async function parseSpreadsheet(data: ArrayBuffer): Promise<SpreadsheetRow[]> {
-  assertImportFileSize({ size: data.byteLength });
   const XLSX = await import('xlsx');
   const workbook = XLSX.read(data, { type: 'array', cellDates: true });
   const sheetName = workbook.SheetNames[0];

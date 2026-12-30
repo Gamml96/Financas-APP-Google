@@ -7,12 +7,7 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import { Loader2, Plus, Trash2 } from 'lucide-react';
-import { auth } from '../firebase';
-import {
-  selectBrokerSettings,
-  subscribeUserSettings,
-  updateUserSettings,
-} from '../services/userSettings';
+import { auth, db, doc, onSnapshot, setDoc } from '../firebase';
 import {
   MAX_BROKERS,
   brokerIdFromName,
@@ -84,26 +79,28 @@ export function BrokerFeesManager() {
       setError('Entre na conta para configurar as corretoras.');
       return;
     }
-    // Store singleton de userSettings: um listener só para o app
-    // inteiro, e este seletor só acorda quando corretoras/última
-    // usada mudam (escrita em outro campo não mexe no rascunho).
-    return subscribeUserSettings(uid, selectBrokerSettings, (selected) => {
-      if (selected.error) {
+    return onSnapshot(
+      doc(db, 'userSettings', uid),
+      (snap) => {
+        const data = snap.exists()
+          ? (snap.data() as { brokerFees?: unknown; lastBrokerId?: unknown })
+          : undefined;
+        lastBrokerIdRef.current =
+          typeof data?.lastBrokerId === 'string' ? data.lastBrokerId : null;
+        // Rascunho em edição não é sobrescrito por snapshot de outro aparelho.
+        if (!dirtyRef.current) {
+          setDrafts(normalizeBrokerFees(data?.brokerFees).map(draftFromConfig));
+        }
+        setLoadError(null);
+        setLoading(false);
+      },
+      () => {
         setLoading(false);
         setLoadError(
           'Não consegui carregar as corretoras salvas — isto não quer dizer que não há nenhuma cadastrada. Confira a conexão e recarregue a tela; salvar está travado para não apagar a configuração existente.'
         );
-        return;
       }
-      if (!selected.loaded) return;
-      lastBrokerIdRef.current = selected.lastBrokerId;
-      // Rascunho em edição não é sobrescrito por snapshot de outro aparelho.
-      if (!dirtyRef.current) {
-        setDrafts(normalizeBrokerFees(selected.brokerFees).map(draftFromConfig));
-      }
-      setLoadError(null);
-      setLoading(false);
-    });
+    );
   }, []);
 
   const markDirty = () => {
@@ -191,7 +188,7 @@ export function BrokerFeesManager() {
       ) {
         payload.lastBrokerId = null;
       }
-      await updateUserSettings(uid, payload);
+      await setDoc(doc(db, 'userSettings', uid), payload, { merge: true });
       dirtyRef.current = false;
       setDirty(false);
       setDrafts(configs.map(draftFromConfig));

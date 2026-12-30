@@ -179,14 +179,9 @@ function fakeDb(collections: Record<string, FakeDoc[]>) {
     const ts = value as { toMillis?: () => number } | null;
     return ts?.toMillis ? ts.toMillis() : 0;
   };
-  const makeQuery = (
-    name: string,
-    filters: Array<[string, string, unknown]>,
-    afterId: string | null,
-    limitN: number
-  ) => ({
-    where(field: string, op: string, value: unknown) {
-      return makeQuery(name, [...filters, [field, op, value]], afterId, limitN);
+  const makeQuery = (name: string, filters: Array<[string, unknown]>, afterId: string | null, limitN: number) => ({
+    where(field: string, _op: string, value: unknown) {
+      return makeQuery(name, [...filters, [field, value]], afterId, limitN);
     },
     orderBy() {
       return this;
@@ -201,14 +196,9 @@ function fakeDb(collections: Record<string, FakeDoc[]>) {
       const all = [...(store.get(name)?.entries() ?? [])]
         .map(([id, data]) => ({ id, data }))
         .filter((doc) =>
-          filters.every(([field, op, value]) => {
+          filters.every(([field, value]) => {
             if (field === 'userId') return doc.data.userId === value;
-            // Ordem de tipos do Firestore: null vem antes de Timestamp,
-            // então `deletedAt < cutoff` sozinho inclui documento vivo
-            // com deletedAt: null; o piso `> epoch` é quem o exclui.
-            if (doc.data[field] === undefined) return false;
-            if (doc.data[field] === null) return op === '<';
-            return op === '>' ? ms(doc.data[field]) > ms(value) : ms(doc.data[field]) < ms(value);
+            return doc.data[field] !== undefined && ms(doc.data[field]) < ms(value);
           })
         )
         .sort((a, b) => a.id.localeCompare(b.id));
@@ -287,9 +277,6 @@ describe('expurgo de tombstones', () => {
       { id: 'b', data: tomb(300) },
       { id: 'c', data: tomb(200, 5) },
       { id: 'd', data: { userId: 'u1' } },
-      // Vivo com deletedAt: null: fora do range (piso > epoch), nem
-      // sequer varrido — sem o piso ele seria lido a cada expurgo.
-      { id: 'e', data: { userId: 'u1', deletedAt: null } },
     ];
     const dry = fakeDb({ investmentOperations: docs });
     const dryResult = await purgeTombstoneCollection(dry, 'investmentOperations', {
@@ -297,8 +284,8 @@ describe('expurgo de tombstones', () => {
       maxDeletes: 100,
       apply: false,
     });
-    expect(dryResult).toMatchObject({ scanned: 3, candidates: 2, deleted: 0, skippedRecent: 1 });
-    expect(dry.store.get('investmentOperations')?.size).toBe(5);
+    expect(dryResult).toMatchObject({ candidates: 2, deleted: 0, skippedRecent: 1 });
+    expect(dry.store.get('investmentOperations')?.size).toBe(4);
 
     const real = fakeDb({ investmentOperations: docs });
     const result = await purgeTombstoneCollection(real, 'investmentOperations', {
@@ -310,7 +297,6 @@ describe('expurgo de tombstones', () => {
     expect([...(real.store.get('investmentOperations')?.keys() ?? [])].sort()).toEqual([
       'c',
       'd',
-      'e',
     ]);
   });
 

@@ -156,51 +156,21 @@ export function filterDuplicates(
 /** Teto de valores por consulta `in` do Firestore. */
 export const FATURA_DEDUP_IN_LIMIT = 30;
 
-/**
- * Orçamento de leituras das consultas alvo de dedup, SOMADO entre
- * todas elas (groupIds + janela das avulsas): sem teto, um groupId
- * genérico ("fatura-mercado-2") ou uma janela movimentada devolvia
- * milhares de documentos para deduplicar dezenas de linhas. Quem
- * executa pagina por cursor dentro deste orçamento; estourar degrada
- * para o estado local já carregado (conjunto completo do app) com
- * aviso no resumo — nunca lê além do teto nem bloqueia a importação
- * para sempre numa conta movimentada.
- */
-export const FATURA_DEDUP_READ_BUDGET = 2_000;
-
-/** Documentos por página das consultas alvo de dedup. */
-export const FATURA_DEDUP_PAGE_SIZE = 400;
-
 export interface FaturaDedupQueryPlan {
   /** groupIds das parceladas, fatiados para consultas `in` de até 30. */
   groupIdChunks: string[][];
   /**
-   * Janela de datas SÓ das avulsas extraídas (inclusive), para a
-   * consulta por data. Parcelada não entra: a data da compra dela
-   * pode ser de meses/anos atrás e alargava a janela à toa — quem
-   * deduplica parcelada é o groupId. Null quando nenhuma avulsa tem
-   * data válida (ou a janela é absurda, ver abaixo).
+   * Janela de datas das compras extraídas (inclusive), para a consulta
+   * por data das avulsas. Null quando nenhuma data é válida.
    */
   dateWindow: { start: string; end: string } | null;
-  /** Teto somado de documentos lidos nas consultas alvo. */
-  readBudget: number;
-  /** Tamanho de página da paginação por cursor. */
-  pageSize: number;
-  /** Quantas consultas alvo o plano gera (chunks + janela). */
-  queryCount: number;
-  /**
-   * Teto de leituras de dedup para a estimativa de cota do modal:
-   * 0 sem consulta alvo, senão o orçamento inteiro (o custo real só
-   * se sabe executando; estimar pelo teto é o lado seguro do aviso).
-   */
-  dedupReadCeiling: number;
 }
 
 /**
  * Plano de consultas da deduplicação da fatura, sem ler a coleção
  * inteira: parceladas são buscadas pelo groupId determinístico
  * (`fatura-<descrição>-<total>`, gravado na importação) e avulsas pela
- * janela de datas das avulsas desta fatura. O estado já carregado no
+ * janela de datas das compras desta fatura. O estado já carregado no
  * app entra como complemento (legado/manual sem groupId) sem custo de
  * leitura. Antes era um `getDocs` de TODAS as transações do usuário a
  * cada importação — com milhares de lançamentos, milhares de leituras
@@ -214,10 +184,7 @@ export function buildFaturaDedupQueryPlan(
   let end = '';
   for (const tx of transactions) {
     const { current, total } = installmentInfo(tx);
-    if (current > 0 && total > 1) {
-      groupIds.add(hashGroupId(tx));
-      continue;
-    }
+    if (current > 0 && total > 1) groupIds.add(hashGroupId(tx));
     const dateKey = toDateKey(tx.date);
     if (dateKey) {
       if (!start || dateKey < start) start = dateKey;
@@ -236,33 +203,10 @@ export function buildFaturaDedupQueryPlan(
     start && end
       ? (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000
       : Number.POSITIVE_INFINITY;
-  const dateWindow = start && end && spanDays <= 366 ? { start, end } : null;
-  const queryCount = groupIdChunks.length + (dateWindow ? 1 : 0);
   return {
     groupIdChunks,
-    dateWindow,
-    readBudget: FATURA_DEDUP_READ_BUDGET,
-    pageSize: FATURA_DEDUP_PAGE_SIZE,
-    queryCount,
-    dedupReadCeiling: queryCount === 0 ? 0 : FATURA_DEDUP_READ_BUDGET,
+    dateWindow: start && end && spanDays <= 366 ? { start, end } : null,
   };
-}
-
-/**
- * Tamanho da próxima página de uma consulta alvo, dado quanto já foi
- * varrido no orçamento compartilhado. 0 = orçamento esgotado, não
- * consultar mais. Nunca devolve página que passe do teto: a soma das
- * páginas de todas as consultas fica ≤ readBudget documentos.
- */
-export function nextFaturaDedupPageSize(
-  scanned: number,
-  readBudget: number = FATURA_DEDUP_READ_BUDGET,
-  pageSize: number = FATURA_DEDUP_PAGE_SIZE
-): number {
-  const safeScanned = Number.isFinite(scanned) ? Math.max(0, Math.floor(scanned)) : 0;
-  const safeBudget = Number.isFinite(readBudget) ? Math.max(0, Math.floor(readBudget)) : 0;
-  const safePage = Number.isFinite(pageSize) ? Math.max(1, Math.floor(pageSize)) : 1;
-  return Math.min(safePage, Math.max(0, safeBudget - safeScanned));
 }
 
 /**

@@ -118,37 +118,6 @@ describe('eligibleUsers — quem pode receber nesta execução', () => {
     expect(normal.eligible[0].snoozeDue).toBe(false);
     expect(normal.expiredSnoozeIds).toEqual(['u1']);
   });
-
-  it('pushEnabled=false não recebe e entra na auto-cura (limpar 1x)', () => {
-    const r = eligibleUsers([user('u1', { pushEnabled: false })], NOW);
-    expect(r.eligible).toHaveLength(0);
-    expect(r.users).toBe(1);
-    expect(r.skipped).toBe(1);
-    expect(r.pushCleanupIds).toEqual(['u1']);
-  });
-
-  it('resíduo sem assinatura válida ({aparelho: null}) entra na auto-cura', () => {
-    const r = eligibleUsers(
-      [
-        { id: 'u1', data: { pushSubscriptions: { device1: null } } },
-        { id: 'u2', data: { pushSubscriptions: {} } },
-        { id: 'u3', data: { pushSubscriptions: { device1: { endpoint: 'x' } } } },
-        // Sem o campo (query != null nem traz): nada a limpar.
-        { id: 'u4', data: {} },
-        { id: 'u5', data: { pushSubscriptions: null } },
-      ],
-      NOW
-    );
-    expect(r.eligible).toHaveLength(0);
-    expect(r.users).toBe(0);
-    expect(r.pushCleanupIds).toEqual(['u1', 'u2', 'u3']);
-  });
-
-  it('habilitado com assinatura válida não entra na auto-cura', () => {
-    const r = eligibleUsers([user('u1', { pushEnabled: true })], NOW);
-    expect(r.eligible).toHaveLength(1);
-    expect(r.pushCleanupIds).toEqual([]);
-  });
 });
 
 describe('reminderWindow — janela da consulta', () => {

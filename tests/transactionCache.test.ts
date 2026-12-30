@@ -33,7 +33,7 @@ function tx(partial: Partial<Transaction> = {}): Transaction {
 describe('cache IndexedDB de transações (store em memória)', () => {
   it('round-trip preserva itens, cursor e reconciliação', async () => {
     const store = memoryTransactionCacheStore();
-    const cursor = { seconds: Math.floor(NOW / 1000) - 60, nanoseconds: 0, docId: 'tx1' };
+    const cursor = { seconds: Math.floor(NOW / 1000) - 60, nanoseconds: 0 };
     const ok = await saveTransactionCache(
       store,
       'u1',
@@ -62,7 +62,7 @@ describe('cache IndexedDB de transações (store em memória)', () => {
     const empty = await loadTransactionCache(store, 'u1', { now: NOW });
     expect(planTransactionSync(empty.meta, { now: NOW }).mode).toBe('full');
 
-    const cursor = { seconds: Math.floor(NOW / 1000) - 60, nanoseconds: 0, docId: 'tx1' };
+    const cursor = { seconds: Math.floor(NOW / 1000) - 60, nanoseconds: 0 };
     await saveTransactionCache(
       store,
       'u1',
@@ -94,28 +94,8 @@ describe('cache IndexedDB de transações (store em memória)', () => {
     expect(planTransactionSync(loaded.meta, { now: NOW })).toMatchObject({
       mode: 'watermark',
       reason: 'legacy-no-updated-at',
-      cursor: { seconds: 0, nanoseconds: 0, docId: '' },
+      cursor: { seconds: 0, nanoseconds: 0 },
     });
-  });
-
-  it('cursor legado sem docId migra para o piso do instante', async () => {
-    const store = memoryTransactionCacheStore();
-    await store.set('v1:u1', {
-      version: 1,
-      userId: 'u1',
-      savedAt: NOW,
-      cursor: { seconds: Math.floor(NOW / 1000) - 60, nanoseconds: 0 },
-      lastFullSyncAt: NOW - 1000,
-      items: [],
-    });
-    const loaded = await loadTransactionCache(store, 'u1', { now: NOW });
-    expect(loaded.meta.corruption).toBeNull();
-    expect(loaded.meta.cursor).toEqual({
-      seconds: Math.floor(NOW / 1000) - 60,
-      nanoseconds: 0,
-      docId: '',
-    });
-    expect(planTransactionSync(loaded.meta, { now: NOW }).mode).toBe('watermark');
   });
 
   it('item inválido ou de outro usuário descarta a coleção inteira', async () => {

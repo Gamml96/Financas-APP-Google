@@ -9,15 +9,9 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
-    function hasVerifiedEmail() {
+    function isAdmin() {
       return isAuthenticated() &&
         'email' in request.auth.token &&
-        request.auth.token.email is string &&
-        request.auth.token.get('email_verified', false) == true;
-    }
-
-    function isAdmin() {
-      return hasVerifiedEmail() &&
         request.auth.token.email.lower() in [
           'gamml1996@gmail.com',
           'gabrielmmleite96@gmail.com',
@@ -26,7 +20,9 @@ service cloud.firestore {
     }
 
     function isAllowedUser() {
-      return hasVerifiedEmail() &&
+      return isAuthenticated() &&
+        'email' in request.auth.token &&
+        request.auth.token.email != null &&
         exists(/databases/$(database)/documents/allowed_users/$(request.auth.token.email.lower()));
     }
 
@@ -158,7 +154,7 @@ service cloud.firestore {
     function isValidAccount(data) {
       return data.userId is string && data.userId == request.auth.uid &&
         data.name is string && data.name.size() > 0 &&
-        data.type in ['checking', 'savings', 'credit', 'hybrid'] &&
+        data.type in ['checking', 'savings', 'credit_card', 'investment', 'cash', 'wallet'] &&
         data.balance is number &&
         (!('initialBalance' in data) || data.initialBalance == null || data.initialBalance is number) &&
         (!('color' in data) || data.color == null || data.color is string) &&
@@ -211,7 +207,7 @@ service cloud.firestore {
     function isValidCategory(data) {
       return data.userId is string && data.userId == request.auth.uid &&
         data.name is string && data.name.size() > 0 &&
-        data.type in ['income', 'expense', 'both'] &&
+        data.type in ['income', 'expense'] &&
         (!('color' in data) || data.color == null || data.color is string) &&
         (!('icon' in data) || data.icon == null || data.icon is string) &&
         (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
@@ -459,7 +455,9 @@ service cloud.firestore {
     // cliente) ou admin; list (enumeração) só admin. Escrita só admin.
     match /allowed_users/{email} {
       allow get: if isAdmin() ||
-        (hasVerifiedEmail() && request.auth.token.email.lower() == email);
+        (isAuthenticated() && 'email' in request.auth.token &&
+         request.auth.token.email != null &&
+         request.auth.token.email.lower() == email);
       allow list: if isAdmin();
       allow write: if isAdmin();
     }

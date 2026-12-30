@@ -6,7 +6,7 @@
  *
  * Por que é seguro expurgar tombstone antigo:
  *  - o app sincroniza investimentos e transações por watermark
- *    composto (updatedAt + docId)
+ *    (updatedAt > cursor)
  *    e enxerga a exclusão pelo tombstone; aparelho que volta dentro da
  *    retenção ainda encontra o tombstone e apaga localmente;
  *  - aparelho fora por mais que a retenção também passou do intervalo
@@ -119,14 +119,6 @@ async function deleteDocs(db, docs, apply) {
  * Varre uma coleção de tombstones em blocos de cursor até o teto de
  * candidatos da execução. Devolve contagens; `truncated: true` quando
  * o teto foi atingido e pode haver mais (rode de novo).
- *
- * O range é `deletedAt > epoch AND deletedAt < cutoff`: só
- * `deletedAt < cutoff` incluiria todo documento VIVO com
- * `deletedAt: null` (na ordem de tipos do Firestore, null vem antes de
- * qualquer Timestamp), varrendo a coleção inteira a cada expurgo e
- * cobrando leitura de documento que nunca é candidato. O piso no epoch
- * exclui null/ausente e mantém só tombstone com carimbo real; com
- * `--uid`, o índice composto `userId + deletedAt` serve o range.
  */
 export async function purgeTombstoneCollection(db, collection, options) {
   const { cutoff, maxDeletes, apply, uid = null } = options;
@@ -139,10 +131,7 @@ export async function purgeTombstoneCollection(db, collection, options) {
   let cursor = null;
 
   while (candidates < maxDeletes) {
-    let query = db
-      .collection(collection)
-      .where('deletedAt', '>', new Date(0))
-      .where('deletedAt', '<', cutoff);
+    let query = db.collection(collection).where('deletedAt', '<', cutoff);
     if (uid) query = query.where('userId', '==', uid);
     query = query.orderBy('deletedAt').orderBy('__name__').limit(400);
     if (cursor) query = query.startAfter(cursor);
