@@ -46,6 +46,7 @@ import {
   serverTimestamp,
   db,
 } from '../firebase';
+import { watermarkQueryConstraints } from '../services/watermarkQuery';
 import { getDocsFromServer } from 'firebase/firestore';
 import { cn } from '../utils/cn';
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
@@ -760,12 +761,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
           ? query(
               collection(db, firestoreCollection),
               where('userId', '==', userId),
-              orderBy('updatedAt'),
-              orderBy(documentId()),
-              startAfter(
-                new Timestamp(runtime.cursor.seconds, runtime.cursor.nanoseconds),
-                runtime.cursor.docId ?? ''
-              )
+              ...watermarkQueryConstraints(db, firestoreCollection, runtime.cursor)
             )
           : query(collection(db, firestoreCollection), where('userId', '==', userId));
 
