@@ -360,16 +360,42 @@
       "collectionGroup": "transactions",
       "queryScope": "COLLECTION",
       "fields": [
-        { "fieldPath": "userId", "order": "ASCENDING" },
-        { "fieldPath": "updatedAt", "order": "ASCENDING" }
+        {
+          "fieldPath": "userId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "updatedAt",
+          "order": "ASCENDING"
+        }
       ]
     },
     {
       "collectionGroup": "budgets",
       "queryScope": "COLLECTION",
       "fields": [
-        { "fieldPath": "userId", "order": "ASCENDING" },
-        { "fieldPath": "month", "order": "ASCENDING" }
+        {
+          "fieldPath": "userId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "month",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "transactions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "userId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "deletedAt",
+          "order": "ASCENDING"
+        }
       ]
     }
   ],
@@ -377,6 +403,21 @@
     {
       "collectionGroup": "fundQuotaCache",
       "fieldPath": "series",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "userSummaries",
+      "fieldPath": "balanceDays",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "userSummaries",
+      "fieldPath": "byAccount",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "userSummaries",
+      "fieldPath": "accounts",
       "indexes": []
     }
   ]

@@ -296,32 +296,26 @@ export function recordQuotaUsage(
 }
 
 // ---------------------------------------------------------------------------
-// Janela de budgets
+// Budgets: só o mês exibido
 // ---------------------------------------------------------------------------
 
-export interface BudgetWindow {
-  /** YYYY-MM inicial (inclusive). */
-  startMonth: string;
-  /** YYYY-MM final (inclusive). */
-  endMonth: string;
-}
+const BUDGET_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 /**
- * Janela do listener de budgets: o ano do mês filtrado ± 1 ano.
- * Antes ouvia todos os budgets de todos os meses para sempre; a tela
- * só usa o mês filtrado (BudgetManager e progresso). Quantizar por
- * ano evita requery a cada clique de mês: navegar dentro do ano não
- * relê nada, cruzar o ano relê só a janela nova (poucos documentos).
- * Mês inválido cai para o ano corrente.
+ * Mês (`YYYY-MM`) que o listener de budgets deve ouvir: só o mês
+ * exibido na tela. A tela só usa esse mês (BudgetManager e progresso
+ * filtram por ele), então ouvir uma janela de anos relia orçamentos
+ * de meses que ninguém estava vendo a cada abertura fria. Navegar de
+ * mês relê só os poucos documentos do mês novo. Mês inválido cai
+ * para o mês de reserva (ou o mês corrente, se ele também for
+ * inválido).
  */
-export function budgetWindowForMonth(
+export function budgetMonthForDisplay(
   month: string,
-  fallbackYear: number = new Date().getFullYear()
-): BudgetWindow {
-  const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(month ?? '');
-  const year = match ? Number(match[1]) : fallbackYear;
-  return {
-    startMonth: `${year - 1}-01`,
-    endMonth: `${year + 1}-12`,
-  };
+  fallbackMonth?: string
+): string {
+  if (BUDGET_MONTH_RE.test(month ?? '')) return month;
+  if (fallbackMonth && BUDGET_MONTH_RE.test(fallbackMonth)) return fallbackMonth;
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 }

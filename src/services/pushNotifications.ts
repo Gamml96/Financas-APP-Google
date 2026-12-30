@@ -8,7 +8,12 @@
 
 import { db, doc, updateDoc, Timestamp } from '../firebase';
 import {
+  isPushOptedOut,
+  planDisablePush,
+  setPushOptedOut,
+  shouldAutoSyncPush,
   shouldSavePushSubscription,
+  type PushOptOutStorage,
   type SavedPushSubscription,
 } from './quotaGuards';
 
@@ -134,6 +139,16 @@ export interface KnownPushState {
   /** Assinatura deste aparelho já no perfil; null = perfil sem ela. */
   subscription: SavedPushSubscription | null;
   pushEnabled?: boolean;
+  /** Outro aparelho do usuário tem assinatura válida no perfil. */
+  hasOtherSubscriptions?: boolean;
+}
+
+function optOutStorage(): PushOptOutStorage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
 }
 
 async function saveSubscription(
@@ -200,6 +215,10 @@ export async function enablePush(userId: string, known?: KnownPushState): Promis
     return { status: 'error', message: 'Chave pública de push não configurada no app.' };
   }
 
+  // "Ativar" explícito desfaz o opt-out deste aparelho (o sync
+  // automático nunca faz isso sozinho).
+  setPushOptedOut(optOutStorage(), userId, getDeviceId(), false);
+
   if (Notification.permission === 'denied') {
     return {
       status: 'denied',
@@ -246,19 +265,33 @@ export async function enablePush(userId: string, known?: KnownPushState): Promis
   }
 }
 
-/** Remove a assinatura deste dispositivo. */
+/**
+ * Remove a assinatura deste dispositivo e registra o opt-out local:
+ * sem ele, a permissão já concedida fazia o syncPush reassinar na
+ * abertura seguinte. Se era o último aparelho, a flag global vai a
+ * false (o cron para de enviar e limpa o resíduo uma vez); com outro
+ * aparelho assinado, a flag fica/volta a true.
+ */
 export async function disablePush(userId: string, known?: KnownPushState): Promise<PushActionResult> {
+  const deviceId = getDeviceId();
+  // Opt-out primeiro: mesmo se a escrita no perfil falhar, este
+  // aparelho não ressuscita a assinatura; a entrada velha no perfil
+  // morre no cron (404/410) ou na limpeza de desativado.
+  setPushOptedOut(optOutStorage(), userId, deviceId, true);
   try {
     if ('serviceWorker' in navigator) {
       const registration = await navigator.serviceWorker.ready.catch(() => null);
       const subscription = await registration?.pushManager.getSubscription();
       if (subscription) await subscription.unsubscribe();
     }
-    const deviceId = getDeviceId();
-    // Guarda no-op: perfil já sem assinatura deste aparelho não regrava.
-    if (!known || known.subscription) {
+    const plan = planDisablePush(known);
+    // Guarda no-op: perfil já desativado/sem assinatura não regrava.
+    if (plan.write) {
       await updateDoc(doc(db, 'users', userId), {
         [`pushSubscriptions.${deviceId}`]: null,
+        ...(plan.pushEnabled !== undefined
+          ? { pushEnabled: plan.pushEnabled }
+          : {}),
         updatedAt: Timestamp.now(),
       });
     }
@@ -273,12 +306,25 @@ export async function disablePush(userId: string, known?: KnownPushState): Promi
 /**
  * Garante que, se a permissão já foi concedida, a assinatura existe e está
  * salva no Firestore. Roda ao abrir o app (sem pedir permissão de novo).
+ * Desativado neste aparelho (opt-out local) ou no perfil
+ * (`pushEnabled: false` sem assinatura deste aparelho) NÃO ressuscita:
+ * só o "Ativar" explícito volta a assinar. Assinatura perdida/renovada
+ * com push habilitado continua se curando sozinha aqui.
  */
 export async function syncPush(userId: string, known?: KnownPushState): Promise<PushStatus> {
   const support = getPushSupport();
   if (support === 'ios-needs-install') return 'ios-needs-install';
   if (support === 'insecure' || support === 'unsupported') return 'unsupported';
   if (!VAPID_PUBLIC_KEY) return 'error';
+
+  const deviceId = getDeviceId();
+  const optedOut = isPushOptedOut(optOutStorage(), userId, deviceId);
+  if (!shouldAutoSyncPush(known, optedOut)) {
+    // Desativado no perfil: propaga para este aparelho, para ele
+    // seguir desativado mesmo se outro aparelho reativar o global.
+    if (!optedOut) setPushOptedOut(optOutStorage(), userId, deviceId, true);
+    return 'disabled';
+  }
 
   if (Notification.permission === 'denied') return 'denied';
   if (Notification.permission !== 'granted') return 'disabled';

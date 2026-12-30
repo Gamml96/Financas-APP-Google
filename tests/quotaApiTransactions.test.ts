@@ -127,7 +127,9 @@ function txData(partial: Record<string, unknown> = {}): Record<string, unknown> 
 }
 
 function summaryOf(txs: SummaryTx[]): UserSummary {
-  return buildUserSummary('u1', ACCOUNTS, txs, 7);
+  // Hoje fixo: o rollup de 400 dias do balanceDays não pode depender
+  // da data da máquina que roda o teste.
+  return buildUserSummary('u1', ACCOUNTS, txs, 7, { today: new Date('2026-12-30T15:00:00Z') });
 }
 
 describe('commitServerTransactionWrites (API)', () => {

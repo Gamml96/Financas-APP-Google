@@ -20,7 +20,10 @@ import {
   where,
   onSnapshot,
   orderBy,
+  documentId,
+  startAfter,
   limit,
+  getCountFromServer,
   addDoc,
   deleteDoc,
   updateDoc,
@@ -100,8 +103,10 @@ const databaseId = firebaseConfig.firestoreDatabaseId && !firebaseConfig.firesto
 // resume barato em reconexão rápida — mas, pela regra de billing,
 // listener desconectado por mais de 30 minutos é cobrado como query
 // nova sobre todo o conjunto de resultados. A economia real entre
-// aberturas espaçadas vem da query de watermark dos investimentos
-// (updatedAt > cursor, ver src/services/investmentCache.ts), cujo
+// aberturas espaçadas vem da query de watermark composto dos
+// investimentos e transações (orderBy('updatedAt') +
+// orderBy(documentId()) + startAfter(cursor.updatedAt, cursor.docId),
+// ver src/services/investmentCache.ts), cujo
 // conjunto é só o que mudou. O gerenciador multi-aba sincroniza
 // queries e escritas entre abas abertas.
 //
@@ -155,9 +160,12 @@ export {
   getDocs,
   query, 
   where, 
-  onSnapshot, 
-  orderBy, 
-  limit, 
+  onSnapshot,
+  orderBy,
+  documentId,
+  startAfter,
+  limit,
+  getCountFromServer,
   addDoc, 
   deleteDoc, 
   updateDoc, 

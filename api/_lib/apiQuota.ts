@@ -62,7 +62,7 @@ export const MARKET_RATE_LIMIT_PER_MINUTE = 240;
  * permitem continuar sem reler o que já foi varrido.
  */
 export const API_QUOTA_BUDGETS = {
-  /** GET /summary: soma das 3 consultas direcionadas do mês. */
+  /** GET /summary: documentos da consulta OR única do mês (sem duplicar). */
   summaryReads: 5_000,
   /** GET /transactions: documentos varridos por página. */
   transactionsScanPerPage: 2_000,
@@ -88,6 +88,13 @@ export const API_QUOTA_BUDGETS = {
   externalIdScan: 500,
   /** Documentos lidos na dedup de operações (unitária ou lote inteiro). */
   operationsDedupReads: 2_000,
+  /**
+   * Documentos varridos (vivos + tombstones) ao excluir um
+   * investimento: pré-contagem acima disso responde 413 antes de
+   * escrever qualquer coisa (excluir operações em lotes/expurgar
+   * tombstones antes), em vez de tombstonar sem teto numa requisição.
+   */
+  investmentDeleteOperations: 2_000,
 } as const;
 
 export interface RateLimitDecision {

@@ -45,7 +45,7 @@
 import process from 'node:process';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Filter, Timestamp } from 'firebase-admin/firestore';
 import type {
   DocumentData,
   DocumentReference,
@@ -195,13 +195,23 @@ const DEFAULT_SCOPES: Scope[] = [
 /** Origens liberadas para chamadas feitas pelo navegador (o bot não precisa de CORS). */
 const STATIC_ORIGINS = [
   'https://financas-app-google.vercel.app',
-  'https://vidi-fatura-preview.vercel.app',
+  'https://vidi-preview-gamml.vercel.app',
+];
+// Localhost só fora de produção (dev/preview local); em produção a API
+// não reflete origem local nenhuma.
+const LOCAL_ORIGINS = [
   'http://localhost:3000',
   'http://localhost:5173',
   'http://127.0.0.1:3000',
+  'http://127.0.0.1:5173',
 ];
-
-const PREVIEW_ORIGIN = /^https:\/\/(financas-app-google|vidi-fatura-preview)[a-z0-9-]*\.vercel\.app$/;
+export function isAllowedCorsOrigin(
+  origin: string,
+  vercelEnv: string | undefined = process.env.VERCEL_ENV
+): boolean {
+  if (STATIC_ORIGINS.includes(origin)) return true;
+  return vercelEnv !== 'production' && LOCAL_ORIGINS.includes(origin);
+}
 
 const DEFAULT_CATEGORIES: Array<{ name: string; type: 'income' | 'expense' | 'both' }> = [
   { name: 'Salário', type: 'income' },
@@ -267,7 +277,7 @@ function applyBaseHeaders(res: VercelResponse): void {
 
 function applyCors(res: VercelResponse, origin: string): void {
   if (!origin) return;
-  if (STATIC_ORIGINS.includes(origin) || PREVIEW_ORIGIN.test(origin)) {
+  if (isAllowedCorsOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key, X-API-Key');
@@ -1582,50 +1592,115 @@ async function handleDeleteCategory(
   ok(res, 200, { deleted: 1, ids: [id] });
 }
 
+/** Campos projetados no resumo (tombstone entra e sai do total). */
+export const SUMMARY_TX_FIELDS = [
+  'type',
+  'amount',
+  'category',
+  'accountId',
+  'paymentType',
+  'invoiceAccountId',
+  'invoiceDueDate',
+  'isPaid',
+  'date',
+  'dueDate',
+  'deletedAt',
+] as const;
+
 /**
- * Lê uma query em blocos de cursor até o fim, debitando um orçamento
- * compartilhado de leituras. Passou do orçamento: 413, sem devolver
- * parcial como se fosse completo. Memória limitada ao bloco.
+ * Query única do resumo mensal: `Filter.or` com as três condições do
+ * mês. Antes eram três consultas separadas unidas por id no cliente:
+ * lançamento com `date` E `dueDate` no mês (o caso comum) era lido
+ * duas vezes — e pagamento de fatura, até três — debitando o
+ * orçamento em duplicidade. Com o OR o Firestore devolve cada
+ * documento uma única vez. Índices compostos já existentes cobrem
+ * cada ramo: (userId,date), (userId,dueDate) e
+ * (userId,category,invoiceDueDate) em firestore.indexes.json.
+ * Sem orderBy: a ordem não importa para somar, e ordenar por um dos
+ * campos de desigualdade excluiria documentos sem esse campo.
  */
-async function loadQueryWithinBudget(
-  baseQuery: Query,
-  budget: { reads: number; limit: number },
-  what: string,
-  hint: string,
-  into: Map<string, DocumentData>
-): Promise<void> {
-  let cursor: QueryDocumentSnapshot | null = null;
-  for (;;) {
-    const remaining = budget.limit - budget.reads;
-    if (remaining < 0) throw quotaBudgetError(what, budget.limit, hint, budget.reads);
-    let pageQuery = baseQuery.limit(Math.min(500, remaining + 1));
-    if (cursor) pageQuery = pageQuery.startAfter(cursor);
-    const page = await pageQuery.get();
-    budget.reads += Math.max(1, page.size);
-    if (budget.reads > budget.limit) {
-      throw quotaBudgetError(what, budget.limit, hint, budget.reads);
-    }
-    for (const doc of page.docs) {
-      if (!into.has(doc.id)) into.set(doc.id, doc.data());
-    }
-    if (page.size < Math.min(500, remaining + 1)) break;
-    cursor = page.docs[page.docs.length - 1];
+export function summaryMonthQuery(
+  db: Firestore,
+  uid: string,
+  start: Date,
+  end: Date,
+  firstDay: string,
+  lastDay: string
+): Query {
+  const startTs = Timestamp.fromDate(start);
+  const endTs = Timestamp.fromDate(end);
+  return db
+    .collection('transactions')
+    .where('userId', '==', uid)
+    .where(
+      Filter.or(
+        Filter.and(
+          Filter.where('date', '>=', startTs),
+          Filter.where('date', '<=', endTs)
+        ),
+        Filter.and(
+          Filter.where('dueDate', '>=', startTs),
+          Filter.where('dueDate', '<=', endTs)
+        ),
+        Filter.and(
+          Filter.where('category', '==', 'Transferência'),
+          Filter.where('invoiceDueDate', '>=', firstDay),
+          Filter.where('invoiceDueDate', '<=', lastDay)
+        )
+      )
+    )
+    .select(...SUMMARY_TX_FIELDS);
+}
+
+/**
+ * Lê o conjunto do resumo uma única vez, com `limit(orçamento + 1)`:
+ * o documento extra é só o sinal de estouro (413, sem devolver
+ * parcial como se fosse completo) e teto real de leituras da rota.
+ * Sem paginação por cursor: cursor sobre OR com três campos de
+ * desigualdade exigiria os três no snapshot (documento casado por
+ * `date` pode não ter `dueDate`/`invoiceDueDate`) e o conjunto já
+ * ficava inteiro em memória para somar. Consulta vazia conta 1
+ * leitura, como o Firestore cobra.
+ */
+export async function loadSummaryMonthTransactions(
+  db: Firestore,
+  uid: string,
+  start: Date,
+  end: Date,
+  firstDay: string,
+  lastDay: string,
+  budgetLimit: number = API_QUOTA_BUDGETS.summaryReads
+): Promise<{ byId: Map<string, DocumentData>; reads: number }> {
+  const page = await summaryMonthQuery(db, uid, start, end, firstDay, lastDay)
+    .limit(budgetLimit + 1)
+    .get();
+  const reads = Math.max(1, page.size);
+  if (page.size > budgetLimit) {
+    throw quotaBudgetError(
+      'O resumo do mês',
+      budgetLimit,
+      'Use GET /transactions paginando o período, ou peça um mês com menos lançamentos.',
+      reads
+    );
   }
+  const byId = new Map<string, DocumentData>();
+  for (const doc of page.docs) byId.set(doc.id, doc.data());
+  return { byId, reads };
 }
 
 /**
  * Resumo mensal: totais por data do lançamento + vencimentos do mês.
  *
- * Três consultas direcionadas (índices em firestore.indexes.json),
- * unidas por id — antes era uma varredura de 4 meses de lançamentos
- * (para alcançar fatura lançada antes e vencendo no mês), com teto de
- * 5.000 e `truncated: true` silencioso no meio dos totais:
+ * Uma consulta OR direcionada (ver summaryMonthQuery) — antes era
+ * uma varredura de 4 meses de lançamentos (para alcançar fatura
+ * lançada antes e vencendo no mês), com teto de 5.000 e
+ * `truncated: true` silencioso no meio dos totais:
  *  1. `date` dentro do mês (totais/categoria/conta);
  *  2. `dueDate` dentro do mês (vencimentos e faturas de crédito);
  *  3. pagamentos de fatura vinculados ao mês (`category=Transferência`
  *     + `invoiceDueDate` no mês), qualquer que seja a data do
- *     pagamento — pagar em fevereiro a fatura de janeiro agora conta
- *     como paga no resumo de janeiro.
+ *     pagamento — pagar em fevereiro a fatura de janeiro conta como
+ *     paga no resumo de janeiro.
  * Orçamento total de leituras: passou, 413 quota-budget-exceeded em
  * vez de total parcial. `truncated` segue na resposta (sempre false)
  * por compatibilidade.
@@ -1656,62 +1731,15 @@ async function handleSummary(
   const startMs = start.getTime();
   const endMs = end.getTime();
 
-  const fields = [
-    'type',
-    'amount',
-    'category',
-    'accountId',
-    'paymentType',
-    'invoiceAccountId',
-    'invoiceDueDate',
-    'isPaid',
-    'date',
-    'dueDate',
-    // Tombstone entra na varredura (conta na cota) e sai do total.
-    'deletedAt',
-  ];
-  const byId = new Map<string, DocumentData>();
-  const budget = { reads: 0, limit: API_QUOTA_BUDGETS.summaryReads };
-  const hint =
-    'Use GET /transactions paginando o período, ou peça um mês com menos lançamentos.';
-  const base = () => db.collection('transactions').where('userId', '==', auth.uid);
-
-  await loadQueryWithinBudget(
-    base()
-      .where('date', '>=', Timestamp.fromDate(start))
-      .where('date', '<=', Timestamp.fromMillis(endMs))
-      .orderBy('date')
-      .orderBy('__name__')
-      .select(...fields),
-    budget,
-    'O resumo do mês',
-    hint,
-    byId
-  );
-  await loadQueryWithinBudget(
-    base()
-      .where('dueDate', '>=', Timestamp.fromDate(start))
-      .where('dueDate', '<=', Timestamp.fromMillis(endMs))
-      .orderBy('dueDate')
-      .orderBy('__name__')
-      .select(...fields),
-    budget,
-    'O resumo do mês',
-    hint,
-    byId
-  );
-  await loadQueryWithinBudget(
-    base()
-      .where('category', '==', 'Transferência')
-      .where('invoiceDueDate', '>=', range.firstDay)
-      .where('invoiceDueDate', '<=', range.lastDay)
-      .orderBy('invoiceDueDate')
-      .orderBy('__name__')
-      .select(...fields),
-    budget,
-    'O resumo do mês',
-    hint,
-    byId
+  const budgetLimit = API_QUOTA_BUDGETS.summaryReads;
+  const { byId, reads } = await loadSummaryMonthTransactions(
+    db,
+    auth.uid,
+    start,
+    end,
+    range.firstDay,
+    range.lastDay,
+    budgetLimit
   );
 
   const accounts = await loadAccounts(db, auth.uid, ['name']);
@@ -1740,7 +1768,7 @@ async function handleSummary(
     endMs
   );
 
-  const estimatedReads = budget.reads + Math.max(1, accounts.length);
+  const estimatedReads = reads + Math.max(1, accounts.length);
   logApiUsage(
     'GET /summary',
     { estimatedReads, estimatedWrites: 0 },
@@ -1749,7 +1777,7 @@ async function handleSummary(
   ok(res, 200, {
     month: range.month,
     truncated: false,
-    usage: { estimatedReads, estimatedWrites: 0, readBudget: budget.limit },
+    usage: { estimatedReads, estimatedWrites: 0, readBudget: budgetLimit },
     ...summary,
   });
 }
@@ -5518,39 +5546,82 @@ async function handleDeleteInvestment(
     throw new ApiError(404, 'not-found', 'Investimento não encontrado.');
   }
 
-  // Tombstone das operações em blocos de cursor (memória limitada);
-  // antes carregava todas as operações do ativo de uma vez. Falha no
-  // meio deixa o ativo vivo e repetir a exclusão retoma de onde parou
-  // (operação já tombstone é pulada).
-  let deletedOperations = 0;
+  // Pré-contagem ANTES de escrever qualquer coisa: a varredura tem
+  // teto (vivos + tombstones, que é o que ela leria). Acima do teto,
+  // 413 sem tombstonar metade do histórico — exclua operações em
+  // lotes ou expurgue tombstones antigos antes (mesma regra do
+  // rename de categoria). Antes paginava sem teto total.
+  const operationsQuery = db
+    .collection('investmentOperations')
+    .where('userId', '==', auth.uid)
+    .where('investmentId', '==', id);
+  const budget = API_QUOTA_BUDGETS.investmentDeleteOperations;
+  const total = (await operationsQuery.count().get()).data().count;
+  if (total > budget) {
+    throw quotaBudgetError(
+      'Excluir o investimento',
+      budget,
+      `São ${total} operações neste investimento (incluindo já excluídas); ` +
+        'exclua operações em lotes ou expurgue tombstones antigos antes.',
+      total
+    );
+  }
+
+  // Coleta paginada por cursor dentro do teto (só ids vivos, memória
+  // limitada ao orçamento) e só depois grava: se crescer entre a
+  // pré-contagem e a varredura e passar do teto, aborta sem escrever.
+  // Falha no meio da gravação deixa o ativo vivo e repetir a exclusão
+  // retoma de onde parou (operação já tombstone é pulada).
+  const liveRefs: Array<QueryDocumentSnapshot['ref']> = [];
   let scanned = 0;
   let cursor: QueryDocumentSnapshot | null = null;
   for (;;) {
-    let pageQuery = db
-      .collection('investmentOperations')
-      .where('userId', '==', auth.uid)
-      .where('investmentId', '==', id)
+    const pageSize = Math.min(400, budget - scanned);
+    if (pageSize <= 0) {
+      if (scanned < total) {
+        throw quotaBudgetError(
+          'Excluir o investimento',
+          budget,
+          'O histórico cresceu durante a exclusão; tente de novo ou exclua operações em lotes antes.',
+          scanned
+        );
+      }
+      break;
+    }
+    let pageQuery = operationsQuery
       .orderBy('__name__')
       .select('deletedAt')
-      .limit(400);
+      .limit(pageSize);
     if (cursor) pageQuery = pageQuery.startAfter(cursor);
     const page = await pageQuery.get();
     if (page.empty) break;
     scanned += page.size;
-    const live = page.docs.filter((doc) => !isTombstoned(doc.data()));
-    if (live.length > 0) {
-      const batch = db.batch();
-      for (const doc of live) {
-        batch.update(doc.ref, {
-          deletedAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-      }
-      await batch.commit();
-      deletedOperations += live.length;
+    for (const doc of page.docs) {
+      if (!isTombstoned(doc.data())) liveRefs.push(doc.ref);
+    }
+    if (page.size < pageSize) break;
+    if (scanned >= budget && scanned < total) {
+      throw quotaBudgetError(
+        'Excluir o investimento',
+        budget,
+        'O histórico cresceu durante a exclusão; tente de novo ou exclua operações em lotes antes.',
+        scanned
+      );
     }
     cursor = page.docs[page.docs.length - 1];
-    if (page.size < 400) break;
+  }
+
+  let deletedOperations = 0;
+  for (let i = 0; i < liveRefs.length; i += 400) {
+    const batch = db.batch();
+    for (const operationRef of liveRefs.slice(i, i + 400)) {
+      batch.update(operationRef, {
+        deletedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    deletedOperations += Math.min(400, liveRefs.length - i);
   }
   await ref.update({
     deletedAt: FieldValue.serverTimestamp(),
@@ -5559,7 +5630,8 @@ async function handleDeleteInvestment(
 
   logApiUsage(
     'DELETE /investments/:id',
-    { estimatedReads: scanned + 1, estimatedWrites: deletedOperations + 1 },
+    // ativo + pré-contagem agregada + varredura paginada
+    { estimatedReads: scanned + 2, estimatedWrites: deletedOperations + 1 },
     { deletedOperations }
   );
   ok(res, 200, { deleted: true, id, deletedOperations });

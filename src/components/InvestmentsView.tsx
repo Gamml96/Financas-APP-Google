@@ -38,6 +38,10 @@ import {
   query,
   where,
   orderBy,
+  documentId,
+  startAfter,
+  limit,
+  getCountFromServer,
   Timestamp,
   serverTimestamp,
   db,
@@ -146,8 +150,18 @@ import {
   type B3Proposal,
 } from '../services/b3Import';
 import { importChunkPauseMs } from '../services/quota';
+import {
+  assetDeletionBudgetMessage,
+  nextAssetDeletionPageSize,
+  planAssetDeletion,
+} from '../services/assetDeletion';
 import IrDarfCard from './IrDarfCard';
 import { shouldLoadMarketData, shouldRememberBroker } from '../services/quotaGuards';
+import {
+  selectBrokerSettings,
+  subscribeUserSettings,
+  updateUserSettings,
+} from '../services/userSettings';
 import {
   lastUsedBrokerId,
   normalizeBrokerFees,
@@ -451,26 +465,23 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
   // Falha ao carregar corretoras: aviso próprio (≠ nenhuma cadastrada).
   const [brokersLoadError, setBrokersLoadError] = useState<string | null>(null);
   useEffect(() => {
-    return onSnapshot(
-      doc(db, 'userSettings', userId),
-      (snap) => {
-        const data = snap.exists()
-          ? (snap.data() as { brokerFees?: unknown; lastBrokerId?: unknown })
-          : undefined;
-        setBrokers(normalizeBrokerFees(data?.brokerFees));
-        storedLastBrokerIdRef.current =
-          typeof data?.lastBrokerId === 'string' ? data.lastBrokerId : null;
-        setStoredLastBrokerId(storedLastBrokerIdRef.current);
-        setBrokersLoadError(null);
-      },
-      () => {
+    // Store singleton de userSettings: mesmo listener do App/Ajustes,
+    // seletor só acorda quando corretoras/última usada mudam.
+    return subscribeUserSettings(userId, selectBrokerSettings, (selected) => {
+      if (selected.error) {
         // Mantém a última lista conhecida (se houver) e avisa: lista
         // vazia aqui NÃO significa "nenhuma corretora cadastrada".
         setBrokersLoadError(
           'Não consegui carregar as corretoras de Ajustes — a lista pode estar vazia ou desatualizada e a taxa estimada do DARF pode ficar zero. Confira a conexão e recarregue a tela.'
         );
+        return;
       }
-    );
+      if (!selected.loaded) return;
+      setBrokers(normalizeBrokerFees(selected.brokerFees));
+      storedLastBrokerIdRef.current = selected.lastBrokerId;
+      setStoredLastBrokerId(storedLastBrokerIdRef.current);
+      setBrokersLoadError(null);
+    });
   }, [userId]);
   const defaultBrokerId =
     storedLastBrokerId && brokers.some((broker) => broker.id === storedLastBrokerId)
@@ -482,7 +493,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
     storedLastBrokerIdRef.current = brokerId!;
     setStoredLastBrokerId(brokerId!);
     try {
-      await setDoc(doc(db, 'userSettings', userId), { lastBrokerId: brokerId }, { merge: true });
+      await updateUserSettings(userId, { lastBrokerId: brokerId });
     } catch {
       // Última corretora é conveniência: falhar aqui não desfaz a operação.
     }
@@ -516,8 +527,9 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
   // Carrega investimentos e operações do usuário com leitura
   // incremental real (ver src/services/investmentCache.ts):
   //
-  // - Com cursor salvo e reconciliação em dia, o listener ouve só
-  //   `updatedAt > cursor` (índice composto userId+updatedAt): reabrir
+  // - Com cursor salvo e reconciliação em dia, o listener ouve só o
+  //   que está depois do par composto (`updatedAt`, docId) do cursor,
+  //   sem folga/overlap (índice composto userId+updatedAt): reabrir
   //   cobra os documentos alterados, mesmo com a desconexão >30 min
   //   que faria a query inteira ser cobrada de novo.
   // - Sem cache/cursor (primeira vez ou legado), reconciliação vencida
@@ -748,12 +760,12 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
           ? query(
               collection(db, firestoreCollection),
               where('userId', '==', userId),
-              where(
-                'updatedAt',
-                '>',
-                new Timestamp(runtime.cursor.seconds, runtime.cursor.nanoseconds)
-              ),
-              orderBy('updatedAt')
+              orderBy('updatedAt'),
+              orderBy(documentId()),
+              startAfter(
+                new Timestamp(runtime.cursor.seconds, runtime.cursor.nanoseconds),
+                runtime.cursor.docId ?? ''
+              )
             )
           : query(collection(db, firestoreCollection), where('userId', '==', userId));
 
@@ -815,7 +827,9 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
         // esvaziou (cursor volta a null). No watermark, só avança.
         const nextCursor = advanceWatermark(
           runtime.cursor,
-          docsData.filter((doc) => !doc.pending).map((doc) => doc.data.updatedAt),
+          docsData
+            .filter((doc) => !doc.pending)
+            .map((doc) => ({ id: doc.id, updatedAt: doc.data.updatedAt })),
           {
             reset:
               runtime.mode === 'full' && runtime.fullReconciled && !runtime.fullSyncRecorded,
@@ -1990,7 +2004,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
     if (!window.confirm('Excluir esta operação? O preço médio e a posição serão recalculados.')) return;
     try {
       // Tombstone, não deleteDoc: a exclusão precisa entrar pela query
-      // de watermark (updatedAt > cursor) nos outros aparelhos.
+      // de watermark composto (updatedAt + docId) nos outros aparelhos.
       await updateDoc(doc(db, 'investmentOperations', operation.id), {
         deletedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2010,48 +2024,122 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
     if (!window.confirm(`Excluir "${assetDisplayLabel(asset)}" e todo o histórico de operações?`)) return;
     deletingAssetRef.current = true;
     try {
-      // A lista local pode estar velha (cache): operação lançada em
-      // outro aparelho não está nela e sobreviveria órfã ao tombstone
-      // do ativo. Busca as operações NO SERVIDOR antes de excluir
-      // qualquer coisa; se a busca falhar (offline/cota), nada é
-      // excluído — excluir pela metade com base no cache, não.
+      // Teto de varredura + pré-contagem + atalho local (ver
+      // services/assetDeletion.ts): sincronizado, a lista local é o
+      // conjunto do servidor e a exclusão não relê nada; sem sync
+      // confirmado, a lista local pode estar velha (operação de outro
+      // aparelho sobreviveria órfã), então conta e varre NO SERVIDOR
+      // antes de excluir qualquer coisa — paginado e dentro do teto.
+      // Acima do teto ou com a busca falhando (offline/cota), nada é
+      // excluído: excluir pela metade com base no cache, não.
+      const localOperationIds = (operationsByAsset.get(asset.id) || []).map(
+        (operation) => operation.id
+      );
+      const localCount = localOperationIds.length;
       let serverOperationIds: string[];
-      try {
-        const snapshot = await getDocsFromServer(
-          query(
+      const localPlan = planAssetDeletion({
+        synced: bothCollectionsSynced,
+        localCount,
+      });
+      if (localPlan.source === 'local') {
+        if (localPlan.exceedsBudget) {
+          setFeedback({
+            type: 'error',
+            message: assetDeletionBudgetMessage(localCount),
+          });
+          return;
+        }
+        serverOperationIds = localOperationIds;
+      } else {
+        try {
+          const operationsQuery = query(
             collection(db, 'investmentOperations'),
             where('userId', '==', userId),
             where('investmentId', '==', asset.id)
-          )
-        );
-        serverOperationIds = snapshot.docs
-          .filter((docSnap) => {
-            const data = docSnap.data() as { deletedAt?: unknown };
-            return data.deletedAt === undefined || data.deletedAt === null;
-          })
-          .map((docSnap) => docSnap.id);
-      } catch (error) {
-        console.error('[investments] erro ao buscar operações no servidor:', error);
-        setFeedback({
-          type: 'error',
-          message:
-            'Não foi possível confirmar as operações deste investimento no servidor, então nada foi excluído. Confira sua conexão e tente de novo.',
-        });
-        return;
-      }
+          );
+          // Pré-contagem agregada (vivos + tombstones, que é o que a
+          // varredura leria): acima do teto, aborta antes de escrever.
+          const serverCount = (await getCountFromServer(operationsQuery)).data().count;
+          const serverPlan = planAssetDeletion({
+            synced: false,
+            localCount,
+            serverCount,
+          });
+          if (serverPlan.exceedsBudget) {
+            setFeedback({
+              type: 'error',
+              message: assetDeletionBudgetMessage(serverCount),
+            });
+            return;
+          }
+          const liveIds: string[] = [];
+          let scanned = 0;
+          let cursor: Awaited<ReturnType<typeof getDocsFromServer>>['docs'][number] | null =
+            null;
+          for (;;) {
+            const pageSize = nextAssetDeletionPageSize(
+              scanned,
+              serverPlan.budget,
+              serverPlan.pageSize
+            );
+            if (pageSize === 0) {
+              // Cresceu entre a pré-contagem e a varredura: nada foi
+              // escrito ainda, abortar é limpo.
+              setFeedback({
+                type: 'error',
+                message: assetDeletionBudgetMessage(scanned),
+              });
+              return;
+            }
+            const page: Awaited<ReturnType<typeof getDocsFromServer>> =
+              await getDocsFromServer(
+                cursor
+                  ? query(operationsQuery, orderBy(documentId()), startAfter(cursor), limit(pageSize))
+                  : query(operationsQuery, orderBy(documentId()), limit(pageSize))
+              );
+            scanned += page.size;
+            for (const docSnap of page.docs) {
+              const data = docSnap.data() as { deletedAt?: unknown };
+              if (data.deletedAt === undefined || data.deletedAt === null) {
+                liveIds.push(docSnap.id);
+              }
+            }
+            if (page.size < pageSize || scanned >= serverCount) break;
+            if (scanned >= serverPlan.budget && scanned < serverCount) {
+              // Página cheia no teto e a pré-contagem diz que há mais
+              // (cresceu entre contar e varrer): aborta sem escrever.
+              // scanned == serverCount == teto é o caso exato válido.
+              setFeedback({
+                type: 'error',
+                message: assetDeletionBudgetMessage(scanned),
+              });
+              return;
+            }
+            cursor = page.docs[page.docs.length - 1];
+          }
+          serverOperationIds = liveIds;
+        } catch (error) {
+          console.error('[investments] erro ao buscar operações no servidor:', error);
+          setFeedback({
+            type: 'error',
+            message:
+              'Não foi possível confirmar as operações deste investimento no servidor, então nada foi excluído. Confira sua conexão e tente de novo.',
+          });
+          return;
+        }
 
-      // Servidor tem operação que a tela não mostrava: o usuário
-      // confirma de novo sabendo o tamanho real do que vai sair.
-      const localCount = (operationsByAsset.get(asset.id) || []).length;
-      if (
-        serverOperationIds.length !== localCount &&
-        !window.confirm(
-          `No servidor este investimento tem ${serverOperationIds.length} ${
-            serverOperationIds.length === 1 ? 'operação' : 'operações'
-          } (a tela mostrava ${localCount}). Excluir o investimento e todas elas mesmo assim?`
-        )
-      ) {
-        return;
+        // Servidor tem operação que a tela não mostrava: o usuário
+        // confirma de novo sabendo o tamanho real do que vai sair.
+        if (
+          serverOperationIds.length !== localCount &&
+          !window.confirm(
+            `No servidor este investimento tem ${serverOperationIds.length} ${
+              serverOperationIds.length === 1 ? 'operação' : 'operações'
+            } (a tela mostrava ${localCount}). Excluir o investimento e todas elas mesmo assim?`
+          )
+        ) {
+          return;
+        }
       }
 
       // Tombstone nas operações e depois no ativo (ver
