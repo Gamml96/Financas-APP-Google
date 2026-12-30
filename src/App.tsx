@@ -15,23 +15,29 @@ import { TransactionForm } from './components/TransactionForm';
 import { TransactionList } from './components/TransactionList';
 import { BottomNav, ErrorBoundary, LazyFallback, Logo } from './components/layout';
 import { SummaryCard } from './components/ui';
-import { OperationType, Timestamp, User, addDoc, auth, collection, db, deleteDoc, doc, getDoc, getDocs, handleFirestoreError, onAuthStateChanged, onSnapshot, orderBy, query, setDoc, signInWithGoogle, updateDoc, where, writeBatch } from './firebase';
+import { OperationType, Timestamp, User, addDoc, auth, collection, db, deleteDoc, doc, getDoc, getDocs, handleFirestoreError, increment, onAuthStateChanged, onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, signInWithGoogle, updateDoc, where, writeBatch } from './firebase';
 import { signOut } from 'firebase/auth';
 import { clearIndexedDbPersistence, terminate, waitForPendingWrites } from 'firebase/firestore';
+import { advanceWatermark, classifyInvestmentSyncError, initialInvestmentSyncState, isLegacyEpochCursor, transitionInvestmentSync, watermarksEqual, LEGACY_EPOCH_CURSOR, type InvestmentSyncState, type InvestmentWatermark } from './services/investmentCache';
 import { clearInvestmentCache, defaultInvestmentCacheStorage, resumeInvestmentCachePersist } from './services/investmentCache';
+import { applyTransactionDocChanges, clearTransactionCache, defaultTransactionCacheStore, loadTransactionCache, planTransactionSync, reconcileTransactionSnapshot, resumeTransactionCachePersist, saveTransactionCache } from './services/transactionCache';
+import { USER_SUMMARY_COLLECTION, USER_SUMMARY_VERSION, buildUserSummary, parseUserSummary, summaryDelta, summaryDeltaPayload, userSummaryMatches, type UserSummary } from './services/userSummary';
 import { runLogoutFlow } from './services/logoutFlow';
 import { useBodyScrollLock } from './hooks/useBodyScrollLock';
 import { useSheetDrag } from './hooks/useSheetDrag';
 import { ADMIN_EMAIL, APP_ICON, DEFAULT_CATEGORIES, FINANCIAL_TIPS, safeStorage } from './lib/appShared';
 import { normalizeDescription } from './services/categorySuggestion';
 import { calculateDueDate } from './services/dueDate';
-import { filterDuplicates, hashGroupId, transactionKey } from './services/faturaDedup';
+import { addExistingForDedup, buildFaturaDedupQueryPlan, filterDuplicates, hashGroupId } from './services/faturaDedup';
+import { planSpreadsheetImport } from './services/spreadsheetImport';
+import { clampReminderDays, shouldLearnCategory } from './services/quotaGuards';
 import { buildFaturaSchedule } from './services/faturaSchedule';
 import { type FaturaTransaction } from './services/faturaService';
 import { invoiceKey, summarizeInvoices, toDateKey } from './services/invoicePayments';
 import { appliesToPaidStatus, defaultPaidForNewTx, effectiveBalanceDate, isOpen } from './services/paidStatus';
 import { buildCashFlowSeries } from './services/cashFlow';
-import { type PushStatus, disablePush, enablePush, syncPush } from './services/pushNotifications';
+import { budgetWindowForMonth, loadQuotaUsage, recordQuotaUsage, type QuotaUsage } from './services/quota';
+import { type PushStatus, disablePush, enablePush, getDeviceId, syncPush } from './services/pushNotifications';
 import { type Account, type AccountInput, type Budget, type Category, type CategoryInput, type Transaction, type TransactionFormData, type TransactionPayload, type UserProfile, type UserProfileUpdate } from './types';
 import { cn } from './utils/cn';
 import { addDays, addMonths, addWeeks, addYears, eachDayOfInterval, endOfDay, endOfMonth, format, isAfter, isBefore, isSameDay, isToday, isWithinInterval, parseISO, startOfDay, startOfMonth, subDays, subMonths } from 'date-fns';
@@ -72,6 +78,9 @@ const INVESTMENT_CACHE_PREFIX = 'vidi:investments-cache:';
  * as flags ficam de propósito, o dado sai.
  */
 function clearAllLocalCaches(currentUid: string | undefined): void {
+  // Cache de transações em IndexedDB (todos os usuários do aparelho):
+  // flag anti-flush síncrona + remoção assíncrona best-effort.
+  void clearTransactionCache();
   const storage = defaultInvestmentCacheStorage();
   if (!storage || typeof window === 'undefined') return;
   try {
@@ -111,6 +120,16 @@ function clearAllLocalCaches(currentUid: string | undefined): void {
         // Idem.
       }
     }
+    // Uso estimado de cota por usuário/dia também sai no logout.
+    for (const key of keys) {
+      if (key.startsWith('vidi:quota-usage:')) {
+        try {
+          local.removeItem(key);
+        } catch {
+          // Idem.
+        }
+      }
+    }
   } catch {
     // localStorage inacessível (modo privado etc.): sem cache para limpar.
   }
@@ -127,26 +146,69 @@ export default function App() {
 function AppContent() {
   const [user, setUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const userProfileRef = useRef<UserProfile | null>(null);
+  const userProfileUidRef = useRef<string | null>(null);
+  const [loadedProfileUid, setLoadedProfileUid] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const transactionsRef = useRef<Transaction[]>([]);
+  const transactionsOwnerRef = useRef<string | null>(null);
+  const [txSync, setTxSync] = useState<InvestmentSyncState>(() =>
+    initialInvestmentSyncState('full', null)
+  );
+  const [txSyncNotice, setTxSyncNotice] = useState<string | null>(null);
+  const [forceTxFullSyncNonce, setForceTxFullSyncNonce] = useState(0);
+  const [userSummary, setUserSummary] = useState<UserSummary | null>(null);
+  const userSummaryRef = useRef<UserSummary | null>(null);
+  const [summaryLoadedUid, setSummaryLoadedUid] = useState<string | null>(null);
+  const summaryDirtyRef = useRef(false);
+  // Geração do dirty: reconstrução só limpa o dirty que ela mesma viu;
+  // dirty marcado DURANTE a reconstrução (conta mexida, delta pendente)
+  // sobrevive e dispara nova conferência ao fim do voo.
+  const summaryDirtyGenerationRef = useRef(0);
+  const summaryRebuildInFlightRef = useRef(false);
+  const [summaryDirtyNonce, setSummaryDirtyNonce] = useState(0);
+  const [accountsServerReadyUid, setAccountsServerReadyUid] = useState<string | null>(null);
+  const [quotaUsage, setQuotaUsage] = useState<QuotaUsage>({ reads: 0, writes: 0 });
+  const markSummaryDirty = () => {
+    summaryDirtyRef.current = true;
+    summaryDirtyGenerationRef.current += 1;
+    setSummaryDirtyNonce((n) => n + 1);
+  };
+  const recordUsage = (delta: Partial<QuotaUsage>) => {
+    if (!user) return;
+    setQuotaUsage(recordQuotaUsage(defaultInvestmentCacheStorage(), user.uid, delta));
+  };
   const [learnedCategories, setLearnedCategories] = useState<Record<string, string>>({});
+  // Espelho síncrono para a guarda no-op não depender do timing do estado.
+  const learnedCategoriesRef = useRef<Record<string, string>>({});
 
-  // Salva um mapeamento aprendido (descrição normalizada -> categoria) no Firestore
+  // Salva um mapeamento aprendido (descrição normalizada -> categoria) no Firestore.
+  // Guarda no-op: mapeamento já igual não regrava (era 1 escrita por
+  // lançamento criado/editado, mesmo sem mudar nada).
   const handleLearnCategory = async (description: string, category: string) => {
     if (!user) return;
     const key = normalizeDescription(description);
-    if (!key) return;
+    if (!shouldLearnCategory(learnedCategoriesRef.current, key, category)) return;
+    learnedCategoriesRef.current = { ...learnedCategoriesRef.current, [key]: category };
     try {
       const ref = doc(db, 'userSettings', user.uid);
       await setDoc(ref, { categoryMappings: { [key]: category } }, { merge: true });
       setLearnedCategories((prev) => ({ ...prev, [key]: category }));
     } catch (e) {
+      // Escrita falhou: desfaz o espelho para uma próxima tentativa gravar.
+      if (learnedCategoriesRef.current[key] === category) {
+        const next = { ...learnedCategoriesRef.current };
+        delete next[key];
+        learnedCategoriesRef.current = next;
+      }
       console.warn('Falha ao salvar categoria aprendida:', e);
     }
   };
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [customCategories, setCustomCategories] = useState<Category[]>([]);
   const [budgets, setBudgets] = useState<Budget[]>([]);
+  const [budgetIndexFallback, setBudgetIndexFallback] = useState(false);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [isAuthorized, setIsAuthorized] = useState<boolean | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -367,12 +429,28 @@ function AppContent() {
     }
   }, []);
 
+  // Assinatura push deste aparelho já salva no perfil (para a guarda
+  // no-op: sincronizar sem mudança não grava nada).
+  const knownPushState = () => {
+    const profile = userProfileRef.current;
+    // Perfil de outro usuário (troca de conta sem recarregar) não vale
+    // como conhecido: a assinatura salva é a dele, não a do atual.
+    if (!profile || userProfileUidRef.current !== user?.uid) return undefined;
+    return {
+      subscription: profile.pushSubscriptions?.[getDeviceId()] ?? null,
+      pushEnabled: profile.pushEnabled,
+    };
+  };
+
   // Sincroniza a assinatura de push (notificações com o app fechado).
   // Só assina automaticamente se a permissão já tiver sido concedida.
+  // Espera o perfil carregar: com a assinatura conhecida, a abertura do
+  // app não regrava a mesma assinatura (era 1 escrita por abertura).
+  const profileLoaded = userProfile !== null && loadedProfileUid === user?.uid;
   useEffect(() => {
-    if (!user || !isAuthReady) return;
+    if (!user || !isAuthReady || !profileLoaded) return;
     let cancelled = false;
-    syncPush(user.uid)
+    syncPush(user.uid, knownPushState())
       .then((status) => {
         if (cancelled) return;
         setPushStatus(status);
@@ -384,14 +462,14 @@ function AppContent() {
     return () => {
       cancelled = true;
     };
-  }, [user?.uid, isAuthReady]);
+  }, [user?.uid, isAuthReady, profileLoaded]);
 
   // O navegador pode renovar a assinatura; nesse caso salvamos de novo.
   useEffect(() => {
     if (!('serviceWorker' in navigator) || !user) return;
     const handleMessage = (event: MessageEvent) => {
       if (event.data?.type === 'PUSH_SUBSCRIPTION_CHANGED') {
-        syncPush(user.uid).then(setPushStatus).catch(() => {});
+        syncPush(user.uid, knownPushState()).then(setPushStatus).catch(() => {});
       }
     };
     navigator.serviceWorker.addEventListener('message', handleMessage);
@@ -402,7 +480,7 @@ function AppContent() {
     if (!user) return;
     setPushBusy(true);
     try {
-      const result = await enablePush(user.uid);
+      const result = await enablePush(user.uid, knownPushState());
       setPushStatus(result.status);
 
       if (result.status === 'enabled') {
@@ -438,7 +516,7 @@ function AppContent() {
     if (!user) return;
     setPushBusy(true);
     try {
-      const result = await disablePush(user.uid);
+      const result = await disablePush(user.uid, knownPushState());
       setPushStatus(result.status);
       setToast({ message: result.message, type: 'info' });
     } finally {
@@ -466,7 +544,7 @@ function AppContent() {
         return;
       }
 
-      const reminderDays = userProfile?.reminderDaysBefore !== undefined ? userProfile.reminderDaysBefore : 3;
+      const reminderDays = clampReminderDays(userProfile?.reminderDaysBefore);
       const futureDate = endOfDay(addDays(now, reminderDays));
       const startRange = startOfDay(now);
 
@@ -577,30 +655,313 @@ function AppContent() {
     return () => unsubscribe();
   }, []);
 
-  // Transactions Listener
+  // Transactions Listener: watermark + cache IndexedDB, igual aos
+  // investimentos. Primeira abertura/sem cache/reconciliação vencida
+  // (7 dias)/manual = sincronização completa (conjunto autoritativo,
+  // cursor nasce dela); depois só `updatedAt > cursor`. O conjunto
+  // completo fica em memória/cache, então saldo e histórico seguem
+  // exatos sem reler a coleção a cada abertura. Deleção é tombstone.
   useEffect(() => {
     if (!user || !isAuthReady) return;
+    const uid = user.uid;
+    if (transactionsOwnerRef.current !== uid) {
+      // Troca de conta sem reload: nunca mostrar transação do anterior.
+      transactionsOwnerRef.current = uid;
+      transactionsRef.current = [];
+      setTransactions([]);
+    }
+    resumeTransactionCachePersist();
+    setQuotaUsage(loadQuotaUsage(defaultInvestmentCacheStorage(), uid));
+    let cancelled = false;
+    let generation = 0;
+    let unsubscribe: (() => void) | null = null;
+    let persistTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingPersist: {
+      items: Transaction[];
+      cursor: InvestmentWatermark | null;
+      lastFullSyncAt: number | null;
+      cursorlessReconciled: boolean;
+      savedAt: number;
+    } | null = null;
+    const runtime = {
+      mode: 'full' as 'full' | 'watermark',
+      cursor: null as InvestmentWatermark | null,
+      lastFullSyncAt: null as number | null,
+      cursorlessReconciled: false,
+      hasCache: false,
+      indexFallback: false,
+      fullReconciled: false,
+      fullSyncRecorded: false,
+      sync: initialInvestmentSyncState('full', null),
+    };
+    const store = defaultTransactionCacheStore();
+    const publishSync = () => {
+      if (!cancelled) setTxSync(runtime.sync);
+    };
+    const applyTransactions = (next: Transaction[]) => {
+      transactionsRef.current = next;
+      if (!cancelled) setTransactions(next);
+    };
+    const flushPersist = () => {
+      if (persistTimer) clearTimeout(persistTimer);
+      persistTimer = null;
+      const pending = pendingPersist;
+      pendingPersist = null;
+      if (!pending) return;
+      void saveTransactionCache(
+        store,
+        uid,
+        pending.items,
+        {
+          cursor: pending.cursor,
+          lastFullSyncAt: pending.lastFullSyncAt,
+          cursorlessReconciled: pending.cursorlessReconciled,
+        },
+        pending.savedAt
+      );
+    };
+    const schedulePersist = (items: Transaction[], savedAt: number) => {
+      pendingPersist = {
+        items,
+        cursor: runtime.cursor,
+        lastFullSyncAt: runtime.lastFullSyncAt,
+        cursorlessReconciled: runtime.cursorlessReconciled,
+        savedAt,
+      };
+      if (persistTimer) clearTimeout(persistTimer);
+      persistTimer = setTimeout(flushPersist, 400);
+    };
+    const onPageHide = () => flushPersist();
+    window.addEventListener('pagehide', onPageHide);
 
-    const q = query(
-      collection(db, 'transactions'),
-      where('userId', '==', user.uid),
-      orderBy('date', 'desc')
-    );
+    const startListener = (mode: 'full' | 'watermark') => {
+      runtime.mode = mode;
+      runtime.fullReconciled = false;
+      runtime.fullSyncRecorded = false;
+      const gen = ++generation;
+      const q =
+        mode === 'watermark' && runtime.cursor
+          ? query(
+              collection(db, 'transactions'),
+              where('userId', '==', uid),
+              where(
+                'updatedAt',
+                '>',
+                new Timestamp(runtime.cursor.seconds, runtime.cursor.nanoseconds)
+              ),
+              orderBy('updatedAt')
+            )
+          : query(collection(db, 'transactions'), where('userId', '==', uid));
+      let firstServerSnapshot = true;
+      unsubscribe = onSnapshot(
+        q,
+        { includeMetadataChanges: true },
+        (snapshot) => {
+          if (cancelled || gen !== generation) return;
+          const current = transactionsRef.current;
+          const fromServer = !snapshot.metadata.fromCache;
+          const hasPendingWrites = snapshot.metadata.hasPendingWrites;
+          const changes = snapshot.docChanges().map((change) => ({
+            type: change.type,
+            id: change.doc.id,
+            data:
+              change.type === 'removed'
+                ? undefined
+                : (change.doc.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>),
+          }));
+          let next: Transaction[];
+          let docsData: { id: string; data: Record<string, unknown>; pending: boolean }[] | null = null;
+          if (runtime.mode === 'full' && fromServer && !runtime.fullReconciled) {
+            docsData = snapshot.docs.map((docSnap) => ({
+              id: docSnap.id,
+              data: docSnap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>,
+              pending: docSnap.metadata.hasPendingWrites,
+            }));
+            next = reconcileTransactionSnapshot(current, docsData);
+            runtime.fullReconciled = true;
+          } else {
+            next = applyTransactionDocChanges(current, changes);
+          }
+          if (next !== current) applyTransactions(next);
+          if (!fromServer) return;
+          // Uso estimado de cota: abertura cobra o conjunto devolvido
+          // (completa = tudo; watermark = alterados, mínimo 1);
+          // depois, só os documentos que mudaram em cada snapshot.
+          if (firstServerSnapshot) {
+            firstServerSnapshot = false;
+            recordUsage({ reads: Math.max(1, snapshot.size) });
+          } else if (changes.length > 0) {
+            recordUsage({ reads: changes.length });
+          }
+          const confirmedAt = Date.now();
+          if (!docsData) {
+            docsData = snapshot.docs.map((docSnap) => ({
+              id: docSnap.id,
+              data: docSnap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>,
+              pending: docSnap.metadata.hasPendingWrites,
+            }));
+          }
+          const nextCursor = advanceWatermark(
+            runtime.cursor,
+            docsData.filter((d) => !d.pending).map((d) => d.data.updatedAt),
+            {
+              reset:
+                runtime.mode === 'full' && runtime.fullReconciled && !runtime.fullSyncRecorded,
+            }
+          );
+          const cursorChanged = !watermarksEqual(nextCursor, runtime.cursor);
+          runtime.cursor = nextCursor;
+          if (nextCursor && !isLegacyEpochCursor(nextCursor)) {
+            runtime.cursorlessReconciled = false;
+          }
+          let fullSyncChanged = false;
+          if (
+            runtime.mode === 'full' &&
+            runtime.fullReconciled &&
+            !runtime.fullSyncRecorded &&
+            !hasPendingWrites
+          ) {
+            runtime.fullSyncRecorded = true;
+            runtime.lastFullSyncAt = confirmedAt;
+            runtime.cursorlessReconciled = nextCursor === null;
+            fullSyncChanged = true;
+            // Reconciliação completa também confere o documento resumo.
+            markSummaryDirty();
+          }
+          if (hasPendingWrites) {
+            if (runtime.sync.status === 'synced') {
+              runtime.sync = transitionInvestmentSync(runtime.sync, {
+                type: 'start',
+                mode: runtime.mode,
+              });
+              publishSync();
+            }
+            return;
+          }
+          runtime.sync = transitionInvestmentSync(runtime.sync, {
+            type: 'server-confirmed',
+            savedAt: confirmedAt,
+          });
+          runtime.hasCache = true;
+          publishSync();
+          setTxSyncNotice(null);
+          if (next !== current || cursorChanged || fullSyncChanged) {
+            schedulePersist(next, confirmedAt);
+          }
+          if (
+            runtime.mode === 'full' &&
+            (runtime.cursor || runtime.cursorlessReconciled) &&
+            !runtime.indexFallback
+          ) {
+            if (!runtime.cursor) runtime.cursor = LEGACY_EPOCH_CURSOR;
+            runtime.sync = { ...runtime.sync, mode: 'watermark' };
+            const oldUnsubscribe = unsubscribe;
+            startListener('watermark');
+            oldUnsubscribe?.();
+          }
+        },
+        (error) => {
+          if (cancelled || gen !== generation) return;
+          console.error('[transactions] erro ao sincronizar transações:', error);
+          if (
+            runtime.mode === 'watermark' &&
+            !runtime.indexFallback &&
+            classifyInvestmentSyncError(error) === 'index'
+          ) {
+            runtime.indexFallback = true;
+            runtime.sync = transitionInvestmentSync(runtime.sync, { type: 'error', error });
+            runtime.sync = transitionInvestmentSync(runtime.sync, {
+              type: 'start',
+              mode: 'full',
+            });
+            publishSync();
+            setTxSyncNotice(
+              'Índice de sincronização incremental de transações ainda não publicado no Firestore: usando sincronização completa temporária. Publique firestore.indexes.json.'
+            );
+            const oldUnsubscribe = unsubscribe;
+            startListener('full');
+            oldUnsubscribe?.();
+            return;
+          }
+          runtime.sync = transitionInvestmentSync(runtime.sync, { type: 'error', error });
+          publishSync();
+          setTxSyncNotice(
+            runtime.hasCache || transactionsRef.current.length > 0
+              ? 'Não foi possível sincronizar agora (cota ou conexão). Exibindo a cópia salva neste aparelho; o saldo pode estar desatualizado.'
+              : 'Não foi possível carregar as transações agora (cota ou conexão).'
+          );
+          try {
+            handleFirestoreError(error, OperationType.LIST, 'transactions');
+          } catch (e) {
+            console.error(e);
+          }
+        }
+      );
+    };
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const txs = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      })) as Transaction[];
-      setTransactions(txs);
-    }, (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, 'transactions');
-      } catch (e) {
-        console.error(e);
+    void (async () => {
+      const loaded = await loadTransactionCache(store, uid);
+      if (cancelled) return;
+      runtime.cursor = loaded.meta.cursor;
+      runtime.lastFullSyncAt = loaded.meta.lastFullSyncAt;
+      runtime.cursorlessReconciled = loaded.meta.cursorlessReconciled;
+      runtime.hasCache = loaded.meta.hasCache;
+      applyTransactions(loaded.transactions);
+      const plan = planTransactionSync(loaded.meta, {
+        forceFull: forceTxFullSyncNonce > 0,
+      });
+      runtime.cursor = plan.cursor;
+      runtime.sync = initialInvestmentSyncState(
+        plan.mode,
+        loaded.meta.savedAt,
+        forceTxFullSyncNonce > 0 ? null : loaded.meta.corruption
+      );
+      runtime.sync = transitionInvestmentSync(runtime.sync, {
+        type: 'start',
+        mode: plan.mode,
+      });
+      if (forceTxFullSyncNonce === 0 && loaded.meta.corruption) {
+        runtime.sync = transitionInvestmentSync(runtime.sync, { type: 'corrupt-cache' });
+        setTxSyncNotice(
+          'A cópia das transações salva neste aparelho estava inválida. Recarregando por completo do servidor.'
+        );
       }
-    });
+      publishSync();
+      startListener(plan.mode);
+    })();
 
+    return () => {
+      cancelled = true;
+      generation++;
+      window.removeEventListener('pagehide', onPageHide);
+      unsubscribe?.();
+      flushPersist();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, isAuthReady, forceTxFullSyncNonce]);
+
+  // Documento resumo por usuário: 1 leitura (listener do documento).
+  useEffect(() => {
+    if (!user || !isAuthReady) return;
+    const uid = user.uid;
+    userSummaryRef.current = null;
+    setUserSummary(null);
+    setSummaryLoadedUid(null);
+    const unsubscribe = onSnapshot(
+      doc(db, USER_SUMMARY_COLLECTION, uid),
+      (snap) => {
+        const parsed = snap.exists() ? parseUserSummary(snap.data(), uid) : null;
+        userSummaryRef.current = parsed;
+        setUserSummary(parsed);
+        setSummaryLoadedUid(uid);
+      },
+      (error) => {
+        // Resumo é conferência: sem ele a tela segue exata pelo cache
+        // completo; a reconstrução tenta de novo na reconciliação.
+        console.warn('[summary] erro ao ler documento resumo:', error);
+        setSummaryLoadedUid(uid);
+      }
+    );
     return () => unsubscribe();
   }, [user, isAuthReady]);
 
@@ -610,7 +971,10 @@ function AppContent() {
 
     const unsubscribe = onSnapshot(doc(db, 'users', user.uid), (docSnap) => {
       if (docSnap.exists()) {
-        setUserProfile(docSnap.data() as UserProfile);
+        userProfileRef.current = docSnap.data() as UserProfile;
+        userProfileUidRef.current = user.uid;
+        setLoadedProfileUid(user.uid);
+        setUserProfile(userProfileRef.current);
       } else {
         // Create initial profile if it doesn't exist
         setDoc(doc(db, 'users', user.uid), {
@@ -642,30 +1006,60 @@ function AppContent() {
     const unsubscribe = onSnapshot(ref, (snap) => {
       if (snap.exists()) {
         const data = snap.data() as { categoryMappings?: Record<string, string> } | undefined;
-        setLearnedCategories(data?.categoryMappings || {});
+        learnedCategoriesRef.current = data?.categoryMappings || {};
+        setLearnedCategories(learnedCategoriesRef.current);
       } else {
+        learnedCategoriesRef.current = {};
         setLearnedCategories({});
       }
     }, () => setLearnedCategories({}));
     return () => unsubscribe();
   }, [user, isAuthReady]);
 
-  // Budgets Listener
+  // Budgets Listener: janela de 3 anos em volta do mês filtrado
+  // (ano ± 1), não todos os meses para sempre. Navegar dentro do ano
+  // não relê; cruzar o ano relê só a janela nova. Tombstone fora.
+  const budgetWindow = budgetWindowForMonth(format(filterMonth, 'yyyy-MM'));
+  useEffect(() => {
+    // Janela nova tenta o índice de novo (pode ter sido publicado).
+    setBudgetIndexFallback(false);
+  }, [budgetWindow.startMonth]);
   useEffect(() => {
     if (!user || !isAuthReady) return;
 
-    const q = query(
-      collection(db, 'budgets'),
-      where('userId', '==', user.uid)
-    );
+    const q = budgetIndexFallback
+      ? query(collection(db, 'budgets'), where('userId', '==', user.uid))
+      : query(
+          collection(db, 'budgets'),
+          where('userId', '==', user.uid),
+          where('month', '>=', budgetWindow.startMonth),
+          where('month', '<=', budgetWindow.endMonth),
+          orderBy('month')
+        );
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      const bgs = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      })) as Budget[];
+      const bgs = snapshot.docs
+        .map(doc => ({
+          id: doc.id,
+          ...doc.data()
+        }) as Budget)
+        .filter(
+          (b) =>
+            !b.deletedAt &&
+            b.month >= budgetWindow.startMonth &&
+            b.month <= budgetWindow.endMonth
+        );
       setBudgets(bgs);
     }, (error) => {
+      // Índice userId+month ainda não publicado: cai para a query
+      // antiga (só userId) filtrando a janela no cliente, em vez de
+      // ficar sem budgets. Publicar firestore.indexes.json resolve;
+      // a próxima troca de janela tenta o índice de novo.
+      if (!budgetIndexFallback && classifyInvestmentSyncError(error) === 'index') {
+        console.warn('[budgets] índice userId+month ausente; usando query sem janela no servidor.');
+        setBudgetIndexFallback(true);
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.LIST, 'budgets');
       } catch (e) {
@@ -674,24 +1068,30 @@ function AppContent() {
     });
 
     return () => unsubscribe();
-  }, [user, isAuthReady]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, isAuthReady, budgetWindow.startMonth, budgetWindow.endMonth, budgetIndexFallback]);
 
   // Accounts Listener
   useEffect(() => {
     if (!user || !isAuthReady) return;
+    const uid = user.uid;
+    setAccountsServerReadyUid(null);
 
     const q = query(
       collection(db, 'accounts'),
-      where('userId', '==', user.uid),
+      where('userId', '==', uid),
       orderBy('createdAt', 'desc')
     );
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
+    const unsubscribe = onSnapshot(q, { includeMetadataChanges: true }, (snapshot) => {
       const accs = snapshot.docs.map(doc => ({
         id: doc.id,
         ...doc.data()
       })) as Account[];
       setAccounts(accs);
+      // Resumo só reconcilia com contas confirmadas pelo servidor:
+      // reconstruir de cache velho gravaria saldo inicial errado.
+      if (!snapshot.metadata.fromCache) setAccountsServerReadyUid(uid);
     }, (error) => {
       try {
         handleFirestoreError(error, OperationType.LIST, 'accounts');
@@ -1079,6 +1479,146 @@ function AppContent() {
     return dataMax / (dataMax - dataMin);
   }, [dailyBalanceData]);
 
+  // Reconciliação do documento resumo: reconstrói do conjunto
+  // completo quando ele não existe, quando uma escrita não pôde
+  // aplicar delta (conta mexida, resumo ausente) ou na sincronização
+  // completa periódica/manual. Só com transações e contas confirmadas
+  // pelo servidor — reconstruir de cache velho gravaria resumo errado.
+  // A gravação é transacional com checagem de revision: delta de
+  // outra escrita/aba no meio aborta a reconstrução (ela tenta de
+  // novo) em vez de sobrescrever o incremento.
+  useEffect(() => {
+    if (!user || !isAuthReady) return;
+    const uid = user.uid;
+    if (summaryLoadedUid !== uid || accountsServerReadyUid !== uid) return;
+    if (txSync.status !== 'synced') return;
+    if (userSummary && !summaryDirtyRef.current) return;
+    if (summaryRebuildInFlightRef.current) return;
+    const dirtyGenerationAtStart = summaryDirtyGenerationRef.current;
+    const expected = buildUserSummary(uid, accounts, transactions, (userSummary?.revision ?? 0) + 1);
+    if (userSummary && userSummaryMatches(userSummary, expected)) {
+      if (summaryDirtyGenerationRef.current === dirtyGenerationAtStart) {
+        summaryDirtyRef.current = false;
+      }
+      return;
+    }
+    summaryRebuildInFlightRef.current = true;
+    const baseRevision = userSummary?.revision ?? 0;
+    void (async () => {
+      try {
+        await runTransaction(db, async (tx) => {
+          const ref = doc(db, USER_SUMMARY_COLLECTION, uid);
+          const snap = await tx.get(ref);
+          const current = snap.exists() ? parseUserSummary(snap.data(), uid) : null;
+          if ((current?.revision ?? 0) !== baseRevision) {
+            throw new Error('summary-changed');
+          }
+          tx.set(ref, {
+            ...expected,
+            updatedAt: serverTimestamp(),
+            reconciledAt: serverTimestamp(),
+          });
+        });
+        if (summaryDirtyGenerationRef.current === dirtyGenerationAtStart) {
+          summaryDirtyRef.current = false;
+        }
+        userSummaryRef.current = expected;
+        setUserSummary(expected);
+        recordUsage({ writes: 1 });
+      } catch (error) {
+        if ((error as Error)?.message !== 'summary-changed') {
+          console.warn('[summary] falha ao reconciliar documento resumo:', error);
+        }
+        // Mantém dirty: próxima sincronização/escrita tenta de novo.
+      } finally {
+        summaryRebuildInFlightRef.current = false;
+        // Dirty que chegou em voo: o efeito rodou e saiu pelo guarda
+        // in-flight; sem novo nonce ninguém reconferia.
+        if (summaryDirtyRef.current && summaryDirtyGenerationRef.current !== dirtyGenerationAtStart) {
+          setSummaryDirtyNonce((n) => n + 1);
+        }
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, isAuthReady, summaryLoadedUid, accountsServerReadyUid, txSync.status, userSummary, accounts, transactions, summaryDirtyNonce]);
+
+  interface TxWriteOp {
+    id: string;
+    kind: 'set' | 'update' | 'tombstone';
+    data?: Record<string, unknown>;
+    before?: Transaction | null;
+    after?: Record<string, unknown> | Transaction | null;
+  }
+
+  const newTransactionId = () => doc(collection(db, 'transactions')).id;
+
+  /**
+   * Único caminho de escrita de transações do cliente: carimba
+   * `updatedAt` (serverTimestamp, watermark), exclusão vira tombstone
+   * e o documento resumo recebe o delta no MESMO lote (increment).
+   * Lotes de até 399 transações + 1 resumo (teto de 500 do batch).
+   * Sem resumo ainda, marca dirty para reconciliar depois que o
+   * listener confirmar o novo conjunto.
+   */
+  const commitTransactionWrites = async (ops: TxWriteOp[]) => {
+    if (!user || ops.length === 0) return;
+    const uid = user.uid;
+    let summaryDeltaPending = false;
+    for (let i = 0; i < ops.length; i += 399) {
+      const chunk = ops.slice(i, i + 399);
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        const ref = doc(db, 'transactions', op.id);
+        if (op.kind === 'tombstone') {
+          batch.update(ref, {
+            deletedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (op.kind === 'set') {
+          batch.set(ref, {
+            ...(op.data ?? {}),
+            deletedAt: null,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.update(ref, {
+            ...(op.data ?? {}),
+            deletedAt: null,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      const delta = summaryDelta(
+        chunk.map((op) => op.before).filter((tx): tx is Transaction => Boolean(tx)),
+        chunk
+          .map((op) => op.after)
+          .filter((tx): tx is Record<string, unknown> => Boolean(tx)) as unknown as Transaction[]
+      );
+      let summaryWrites = 0;
+      if (delta.length > 0) {
+        if (userSummaryRef.current) {
+          batch.set(
+            doc(db, USER_SUMMARY_COLLECTION, uid),
+            {
+              userId: uid,
+              version: USER_SUMMARY_VERSION,
+              revision: increment(1),
+              updatedAt: serverTimestamp(),
+              ...summaryDeltaPayload(delta, increment),
+            },
+            { merge: true }
+          );
+          summaryWrites = 1;
+        } else {
+          summaryDeltaPending = true;
+        }
+      }
+      await batch.commit();
+      recordUsage({ writes: chunk.length + summaryWrites });
+    }
+    if (summaryDeltaPending) markSummaryDirty();
+  };
+
   const handleAddTransaction = async (data: TransactionFormData) => {
     if (!user) return;
     try {
@@ -1088,6 +1628,7 @@ function AppContent() {
       const totalIterations = Math.max(numInstallments, numRecurring);
       
       const groupId = totalIterations > 1 ? (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2, 15)) : undefined;
+      const writeOps: TxWriteOp[] = [];
       const purchaseDate = parseISO(data.date);
       if (isNaN(purchaseDate.getTime())) throw new Error("Data de compra inválida");
       
@@ -1202,7 +1743,7 @@ function AppContent() {
             sourceData.isRecurring = true;
             sourceData.frequency = frequency;
           }
-          await addDoc(collection(db, 'transactions'), sourceData);
+          writeOps.push({ id: newTransactionId(), kind: 'set', data: sourceData as Record<string, unknown>, after: sourceData as Record<string, unknown> });
 
           // 2. Create Income (Destination)
           const destData: TransactionPayload = {
@@ -1223,7 +1764,7 @@ function AppContent() {
             destData.isRecurring = true;
             destData.frequency = frequency;
           }
-          await addDoc(collection(db, 'transactions'), destData);
+          writeOps.push({ id: newTransactionId(), kind: 'set', data: destData as Record<string, unknown>, after: destData as Record<string, unknown> });
         } else {
           const transactionData: TransactionPayload = {
             ...baseData,
@@ -1246,9 +1787,10 @@ function AppContent() {
             transactionData.groupId = groupId;
           }
 
-          await addDoc(collection(db, 'transactions'), transactionData);
+          writeOps.push({ id: newTransactionId(), kind: 'set', data: transactionData as Record<string, unknown>, after: transactionData as Record<string, unknown> });
         }
       }
+      await commitTransactionWrites(writeOps);
       // Aprende a categoria para futuras sugestões (manual e importação)
       if (baseData.description && baseData.category) {
         handleLearnCategory(baseData.description, baseData.category).catch(() => {});
@@ -1269,23 +1811,26 @@ function AppContent() {
         const batch = writeBatch(db);
         accounts.forEach(acc => {
           if (acc.isFavorite) {
-            batch.update(doc(db, 'accounts', acc.id), { isFavorite: false });
+            batch.update(doc(db, 'accounts', acc.id), { isFavorite: false, updatedAt: serverTimestamp() });
           }
         });
         const newDocRef = doc(collection(db, 'accounts'));
         batch.set(newDocRef, {
           ...data,
           userId: user.uid,
-          createdAt: Timestamp.now()
+          createdAt: Timestamp.now(),
+          updatedAt: serverTimestamp()
         });
         await batch.commit();
       } else {
         await addDoc(collection(db, 'accounts'), {
           ...data,
           userId: user.uid,
-          createdAt: Timestamp.now()
+          createdAt: Timestamp.now(),
+          updatedAt: serverTimestamp()
         });
       }
+      markSummaryDirty();
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'accounts');
     }
@@ -1299,20 +1844,21 @@ function AppContent() {
         const batch = writeBatch(db);
         accounts.forEach(acc => {
           if (acc.id !== id && acc.isFavorite) {
-            batch.update(doc(db, 'accounts', acc.id), { isFavorite: false });
+            batch.update(doc(db, 'accounts', acc.id), { isFavorite: false, updatedAt: serverTimestamp() });
           }
         });
         batch.update(doc(db, 'accounts', id), {
           ...data,
-          updatedAt: Timestamp.now()
+          updatedAt: serverTimestamp()
         });
         await batch.commit();
       } else {
         await updateDoc(doc(db, 'accounts', id), {
           ...data,
-          updatedAt: Timestamp.now()
+          updatedAt: serverTimestamp()
         });
       }
+      markSummaryDirty();
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `accounts/${id}`);
     }
@@ -1348,37 +1894,58 @@ function AppContent() {
     const creditAccount = accounts.find(acc => acc.id === accountId);
     const createFuture = options.createFutureInstallments !== false;
 
-    // 🔒 Deduplicação: lê as transações existentes DIRETO do Firestore (não do estado
-    // React), para não depender do timing do onSnapshot — se a importação anterior
-    // acabou de gravar as parcelas futuras, o estado pode ainda estar desatualizado.
+    // 🔒 Deduplicação SEM scan total: antes lia TODAS as transações do
+    // usuário a cada importação. Agora une (a) o estado já carregado no
+    // app (zero leituras; cobre legado/manual sem groupId) com
+    // (b) consultas alvo no servidor — parceladas pelo groupId
+    // determinístico e avulsas pela janela de datas da fatura — para
+    // não depender do timing do onSnapshot se a importação anterior
+    // acabou de gravar as parcelas futuras. Falha numa consulta alvo
+    // (ex.: índice ainda não publicado) degrada para o estado local,
+    // como o fallback antigo, sem bloquear a importação.
     const existingGroups = new Map<string, number[]>();
     const existingByDate = new Map<string, boolean>();
-    try {
-      const snap = await getDocs(query(collection(db, 'transactions'), where('userId', '==', user.uid)));
-      snap.forEach((docSnap) => {
-        const tx = { id: docSnap.id, ...docSnap.data() } as Transaction & { installmentTotal?: number };
-        const total = Number(tx.totalInstallments ?? tx.installmentTotal ?? 0);
-        if (total > 1) {
-          const key = hashGroupId(tx);
-          const amt = Number(tx.amount || 0);
-          const list = existingGroups.get(key) || [];
-          if (!list.some((a) => Math.abs(a - amt) < 0.005)) list.push(amt);
-          existingGroups.set(key, list);
-        }
-        existingByDate.set(transactionKey(tx), true);
-      });
-    } catch (e) {
-      console.warn('[dedup] falha ao ler Firestore, usando estado local:', e);
-      transactions.forEach((tx) => {
-        const total = Number(tx.totalInstallments ?? (tx as Transaction & { installmentTotal?: number }).installmentTotal ?? 0);
-        if (total > 1) {
-          const key = hashGroupId(tx);
-          const amt = Number(tx.amount || 0);
-          const list = existingGroups.get(key) || [];
-          if (!list.some((a) => Math.abs(a - amt) < 0.005)) list.push(amt);
-          existingGroups.set(key, list);
-        }
-        existingByDate.set(transactionKey(tx), true);
+    transactions.forEach((tx) => addExistingForDedup(existingGroups, existingByDate, tx));
+    const dedupPlan = buildFaturaDedupQueryPlan(extractedTransactions);
+    const dedupQueries: Array<ReturnType<typeof query>> = [];
+    for (const chunk of dedupPlan.groupIdChunks) {
+      dedupQueries.push(
+        query(
+          collection(db, 'transactions'),
+          where('userId', '==', user.uid),
+          where('groupId', 'in', chunk)
+        )
+      );
+    }
+    if (dedupPlan.dateWindow) {
+      dedupQueries.push(
+        query(
+          collection(db, 'transactions'),
+          where('userId', '==', user.uid),
+          where('accountId', '==', accountId),
+          where('date', '>=', Timestamp.fromDate(startOfDay(parseISO(dedupPlan.dateWindow.start)))),
+          where('date', '<', Timestamp.fromDate(addDays(startOfDay(parseISO(dedupPlan.dateWindow.end)), 1)))
+        )
+      );
+    }
+    const dedupResults = await Promise.allSettled(dedupQueries.map((q) => getDocs(q)));
+    recordUsage({
+      reads: dedupResults.reduce(
+        (sum, result) => sum + (result.status === 'fulfilled' ? Math.max(1, result.value.size) : 0),
+        0
+      ),
+    });
+    for (const result of dedupResults) {
+      if (result.status === 'rejected') {
+        console.warn('[dedup] consulta alvo falhou, seguindo com o estado local:', result.reason);
+        continue;
+      }
+      result.value.forEach((docSnap) => {
+        addExistingForDedup(
+          existingGroups,
+          existingByDate,
+          docSnap.data() as Transaction & { installmentTotal?: number }
+        );
       });
     }
 
@@ -1458,15 +2025,17 @@ function AppContent() {
       });
     });
 
-    // Firestore aceita até 500 operações por batch — envia em blocos de 400.
+    // Lotes via commitTransactionWrites: updatedAt de watermark +
+    // delta do documento resumo no mesmo lote.
     try {
-      for (let i = 0; i < payloads.length; i += 400) {
-        const batch = writeBatch(db);
-        payloads.slice(i, i + 400).forEach((payload) => {
-          batch.set(doc(colRef), payload);
-        });
-        await batch.commit();
-      }
+      await commitTransactionWrites(
+        payloads.map((payload) => ({
+          id: doc(colRef).id,
+          kind: 'set' as const,
+          data: payload as Record<string, unknown>,
+          after: payload as Record<string, unknown>,
+        }))
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'transactions');
       throw new Error('Não foi possível salvar os lançamentos no banco. Tente novamente.');
@@ -1483,6 +2052,7 @@ function AppContent() {
   const handleDeleteAccount = async (id: string) => {
     try {
       await deleteDoc(doc(db, 'accounts', id));
+      markSummaryDirty();
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `accounts/${id}`);
     }
@@ -1524,7 +2094,7 @@ function AppContent() {
       }
 
       if (updateFuture && editingTransaction.groupId) {
-        const batch = writeBatch(db);
+        const writeOps: TxWriteOp[] = [];
         const currentTxDate = editingTransaction.date instanceof Timestamp 
           ? editingTransaction.date.toDate() 
           : (typeof editingTransaction.date === 'string' ? parseISO(editingTransaction.date) : new Date(editingTransaction.date));
@@ -1625,20 +2195,33 @@ function AppContent() {
           }
 
           if (Object.keys(updateData).length > 0) {
-            batch.update(doc(db, 'transactions', tx.id), updateData);
+            writeOps.push({
+              id: tx.id,
+              kind: 'update',
+              data: updateData as Record<string, unknown>,
+              before: tx,
+              after: { ...tx, ...updateData } as Record<string, unknown>,
+            });
           }
         });
-        
-        await batch.commit();
+
+        await commitTransactionWrites(writeOps);
         setToast({ message: `${futureTransactions.length} transações atualizadas com sucesso!`, type: 'success' });
       } else {
-        await updateDoc(doc(db, 'transactions', editingTransaction.id), {
+        const updateData = {
           ...baseData,
           ...paidUpdate,
           date: Timestamp.fromDate(purchaseDate),
           dueDate: Timestamp.fromDate(dueDate),
           splits: data.splits || null
-        });
+        };
+        await commitTransactionWrites([{
+          id: editingTransaction.id,
+          kind: 'update',
+          data: updateData as Record<string, unknown>,
+          before: editingTransaction,
+          after: { ...editingTransaction, ...updateData } as Record<string, unknown>,
+        }]);
         setToast({ message: "Transação atualizada com sucesso!", type: 'success' });
       }
       setEditingTransaction(null);
@@ -1654,13 +2237,18 @@ function AppContent() {
     return { id, data };
   };
 
-  /** Recria documentos apagados preservando o mesmo ID. */
+  /** Restaura tombstones preservando o mesmo ID (deletedAt volta a null). */
   const restoreTransactions = async (docs: Array<{ id: string; data: Omit<Transaction, 'id'> }>) => {
     if (docs.length === 0) return;
     try {
-      const batch = writeBatch(db);
-      docs.forEach((d) => batch.set(doc(db, 'transactions', d.id), d.data));
-      await batch.commit();
+      await commitTransactionWrites(
+        docs.map((d) => ({
+          id: d.id,
+          kind: 'set' as const,
+          data: d.data as unknown as Record<string, unknown>,
+          after: d.data as unknown as Record<string, unknown>,
+        }))
+      );
       setToast({
         message: docs.length > 1 ? `${docs.length} transações restauradas!` : 'Transação restaurada!',
         type: 'success',
@@ -1724,9 +2312,9 @@ function AppContent() {
       : [paymentTx];
     try {
       const snapshots = legs.map(snapshotForUndo);
-      const batch = writeBatch(db);
-      legs.forEach(t => batch.delete(doc(db, 'transactions', t.id)));
-      await batch.commit();
+      await commitTransactionWrites(
+        legs.map((t) => ({ id: t.id, kind: 'tombstone' as const, before: t }))
+      );
       toastDeleted('Pagamento da fatura excluído.', snapshots);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, 'transactions-invoice-payment');
@@ -1737,13 +2325,21 @@ function AppContent() {
   const handleTogglePaid = async (tx: Transaction) => {
     try {
       if (isOpen(tx)) {
-        await updateDoc(doc(db, 'transactions', tx.id), {
+        const updateData = {
           isPaid: true,
           paidAt: Timestamp.fromDate(startOfDay(new Date())),
-        });
+        };
+        await commitTransactionWrites([{
+          id: tx.id, kind: 'update', data: updateData, before: tx,
+          after: { ...tx, ...updateData } as Record<string, unknown>,
+        }]);
         setToast({ message: tx.type === 'income' ? 'Marcado como recebido!' : 'Marcado como pago!', type: 'success' });
       } else {
-        await updateDoc(doc(db, 'transactions', tx.id), { isPaid: false, paidAt: null });
+        const updateData = { isPaid: false, paidAt: null };
+        await commitTransactionWrites([{
+          id: tx.id, kind: 'update', data: updateData, before: tx,
+          after: { ...tx, ...updateData } as Record<string, unknown>,
+        }]);
         setToast({ message: 'Cobrança reaberta.', type: 'success' });
       }
     } catch (error) {
@@ -1758,7 +2354,7 @@ function AppContent() {
     } else if (tx) {
       try {
         const snapshot = snapshotForUndo(tx);
-        await deleteDoc(doc(db, 'transactions', id));
+        await commitTransactionWrites([{ id, kind: 'tombstone', before: tx }]);
         toastDeleted('Transação excluída.', [snapshot]);
       } catch (error) {
         handleFirestoreError(error, OperationType.DELETE, `transactions/${id}`);
@@ -1782,11 +2378,9 @@ function AppContent() {
     if (!user) return;
     setIsResetting(true);
     try {
-      const batch = writeBatch(db);
-      transactions.forEach((tx) => {
-        batch.delete(doc(db, 'transactions', tx.id));
-      });
-      await batch.commit();
+      await commitTransactionWrites(
+        transactions.map((tx) => ({ id: tx.id, kind: 'tombstone' as const, before: tx }))
+      );
       setShowResetModal(false);
       setShowSettingsModal(false);
     } catch (error) {
@@ -1911,7 +2505,7 @@ function AppContent() {
                   if (tx.paymentType !== 'credit' && tx.isPaid === true) return false;
                   const dueDate = tx.dueDate instanceof Timestamp ? tx.dueDate.toDate() : new Date(tx.dueDate!);
                   const now = new Date();
-                  const reminderDays = userProfile?.reminderDaysBefore !== undefined ? userProfile.reminderDaysBefore : 3;
+                  const reminderDays = clampReminderDays(userProfile?.reminderDaysBefore);
                   const futureDate = endOfDay(addDays(now, reminderDays));
                   return dueDate >= startOfDay(now) && dueDate <= futureDate;
                 }) && (
@@ -2302,6 +2896,29 @@ function AppContent() {
                 </AnimatePresence>
               </div>
             </div>
+
+        {/* Sincronização incremental de transações */}
+        <div className="flex flex-wrap items-center gap-2 -mt-4 mb-6 text-xs text-slate-500 dark:text-slate-400">
+          <span>
+            {txSync.status === 'synced'
+              ? 'Transações sincronizadas (leitura só dos alterados).'
+              : txSync.status === 'error'
+                ? 'Transações exibidas da cópia local.'
+                : 'Sincronizando transações…'}
+          </span>
+          <button
+            onClick={() => setForceTxFullSyncNonce((n) => n + 1)}
+            className="font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
+          >
+            Sincronizar tudo
+          </button>
+          <span>
+            Cota estimada hoje neste aparelho: ~{quotaUsage.reads} leituras / ~{quotaUsage.writes} escritas.
+          </span>
+          {txSyncNotice && (
+            <span className="w-full text-amber-600 dark:text-amber-400">{txSyncNotice}</span>
+          )}
+        </div>
 
         {/* Summary Cards */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-6 mb-8">
@@ -2779,19 +3396,29 @@ function AppContent() {
                     const monthStr = format(filterMonth, 'yyyy-MM');
                     const existing = budgets.find(b => b.category === category && b.month === monthStr);
                     if (existing) {
-                      await updateDoc(doc(db, 'budgets', existing.id), { amount });
+                      await updateDoc(doc(db, 'budgets', existing.id), {
+                        amount,
+                        deletedAt: null,
+                        updatedAt: serverTimestamp(),
+                      });
                     } else {
                       await addDoc(collection(db, 'budgets'), {
                         userId: user.uid,
                         category,
                         amount,
                         month: monthStr,
-                        createdAt: Timestamp.now()
+                        createdAt: Timestamp.now(),
+                        updatedAt: serverTimestamp()
                       });
                     }
+                    recordUsage({ writes: 1 });
                   }}
                   onDelete={async (id) => {
-                    await deleteDoc(doc(db, 'budgets', id));
+                    await updateDoc(doc(db, 'budgets', id), {
+                      deletedAt: serverTimestamp(),
+                      updatedAt: serverTimestamp(),
+                    });
+                    recordUsage({ writes: 1 });
                   }}
                 />
               </div>
@@ -2948,23 +3575,43 @@ function AppContent() {
                   </button>
                 </div>
                 
-                <ImportModal 
+                <ImportModal
+                  quotaUsage={quotaUsage}
                   accounts={accounts}
                   categories={allCategories}
-                  onImport={async (transactions) => {
-                    if (!user) return;
+                  onImport={async (imported) => {
+                    if (!user) throw new Error('Sessão expirada. Faça login novamente.');
+                    // Plano antes de gravar: teto de linhas, deduplicação
+                    // contra o estado já carregado (zero leituras) e id
+                    // determinístico — reimportar não duplica e repetir
+                    // após erro parcial regrava o mesmo documento.
+                    // Escrita em lotes de 400, não 1 addDoc por linha.
+                    const plan = planSpreadsheetImport(user.uid, imported, transactions);
                     try {
-                      for (const tx of transactions) {
-                        await addDoc(collection(db, 'transactions'), {
-                          ...tx,
-                          userId: user.uid,
-                          createdAt: Timestamp.now()
-                        });
-                      }
-                      setShowImportModal(false);
+                      await commitTransactionWrites(
+                        plan.writes.map(({ id, row }) => {
+                          const data = {
+                            ...row,
+                            userId: user.uid,
+                            createdAt: Timestamp.now(),
+                          } as unknown as Record<string, unknown>;
+                          return { id, kind: 'set' as const, data, after: data };
+                        })
+                      );
                     } catch (error) {
                       handleFirestoreError(error, OperationType.WRITE, 'transactions');
+                      throw new Error(
+                        'Não foi possível salvar os lançamentos. Importar o mesmo arquivo de novo é seguro: linhas já gravadas são deduplicadas.'
+                      );
                     }
+                    setShowImportModal(false);
+                    setToast({
+                      message:
+                        plan.skippedDuplicates > 0
+                          ? `Importação concluída: ${plan.writes.length} lançamento(s) novo(s), ${plan.skippedDuplicates} duplicado(s) ignorado(s).`
+                          : `Importação concluída: ${plan.writes.length} lançamento(s).`,
+                      type: 'success',
+                    });
                   }}
                   onCancel={() => setShowImportModal(false)}
                 />
@@ -3000,6 +3647,7 @@ function AppContent() {
                 
                 <Suspense fallback={<LazyFallback />}>
                 <FaturaImportModal
+                  quotaUsage={quotaUsage}
                   accounts={accounts}
                   categories={faturaCategories}
                   learnedCategories={learnedCategories}
@@ -3073,7 +3721,7 @@ function AppContent() {
                   onClick={async () => {
                     try {
                       const snapshot = snapshotForUndo(transactionToDelete);
-                      await deleteDoc(doc(db, 'transactions', transactionToDelete.id));
+                      await commitTransactionWrites([{ id: transactionToDelete.id, kind: 'tombstone', before: transactionToDelete }]);
                       toastDeleted('Transação excluída.', [snapshot]);
                     } catch (error) {
                       handleFirestoreError(error, OperationType.DELETE, `transactions/${transactionToDelete.id}`);
@@ -3087,7 +3735,6 @@ function AppContent() {
                 <button
                   onClick={async () => {
                     try {
-                      const batch = writeBatch(db);
                       const currentTxDate = transactionToDelete.date instanceof Timestamp 
                         ? transactionToDelete.date.toDate() 
                         : (typeof transactionToDelete.date === 'string' ? parseISO(transactionToDelete.date) : new Date(transactionToDelete.date));
@@ -3099,11 +3746,10 @@ function AppContent() {
                                tx.type === transactionToDelete.type &&
                                txDate >= currentTxDate;
                       });
-                      futureTransactions.forEach(tx => {
-                        batch.delete(doc(db, 'transactions', tx.id));
-                      });
                       const snapshots = futureTransactions.map(snapshotForUndo);
-                      await batch.commit();
+                      await commitTransactionWrites(
+                        futureTransactions.map((tx) => ({ id: tx.id, kind: 'tombstone' as const, before: tx }))
+                      );
                       toastDeleted(`${futureTransactions.length} transações excluídas.`, snapshots);
                     } catch (error) {
                       handleFirestoreError(error, OperationType.DELETE, 'transactions-batch');
@@ -3194,7 +3840,7 @@ function AppContent() {
               <div className="flex-1 overflow-y-auto p-6 bg-slate-50/50 dark:bg-slate-950/50">
                 {(() => {
                   const now = new Date();
-                  const reminderDays = userProfile?.reminderDaysBefore !== undefined ? userProfile.reminderDaysBefore : 3;
+                  const reminderDays = clampReminderDays(userProfile?.reminderDaysBefore);
                   const futureDate = endOfDay(addDays(now, reminderDays));
                   const startRange = startOfDay(now);
 
@@ -3299,7 +3945,7 @@ function AppContent() {
               
               <div className="p-4 bg-white dark:bg-slate-900 border-t border-slate-100 dark:border-slate-800 text-center">
                 <p className="text-[10px] text-slate-400 dark:text-slate-500 font-medium">
-                  Você será notificado {userProfile?.reminderDaysBefore || 3} dias antes do vencimento.
+                  Você será notificado {clampReminderDays(userProfile?.reminderDaysBefore)} dias antes do vencimento.
                 </p>
               </div>
             </motion.div>

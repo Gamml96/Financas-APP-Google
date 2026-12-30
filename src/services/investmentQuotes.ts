@@ -1,11 +1,14 @@
 /**
  * Busca e cache local de cotações de renda variável (ações, FIIs, ETFs).
  *
- * As cotações vêm do nosso próprio endpoint `/api/quotes` (proxy no Vercel,
- * que consulta Yahoo Finance e usa a brapi como fallback). O cache fica no
+ * As cotações vêm do nosso próprio endpoint interno autenticado
+ * `/api/quotes` (proxy no Vercel, que consulta Yahoo Finance e usa a brapi
+ * como fallback). O cache fica no
  * localStorage por 5 minutos para evitar chamadas repetidas e permitir exibir
  * a última cotação conhecida quando estiver offline.
  */
+
+import { sessionHeaders } from './sessionHeaders';
 
 export interface Quote {
   ticker: string;
@@ -114,21 +117,33 @@ export async function fetchQuotes(
 
   if (toFetch.length === 0) return result;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  let data: { quotes?: Record<string, Record<string, unknown>> };
-  try {
-    const response = await fetch(`/api/quotes?tickers=${encodeURIComponent(toFetch.join(','))}`, {
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      throw new Error(`Falha ao buscar cotações (${response.status})`);
-    }
-    data = await response.json();
-  } finally {
-    clearTimeout(timer);
-  }
+  // Lotes abaixo do teto do servidor (30): carteira com mais papéis tinha
+  // o excedente cortado em silêncio e ficava sem cotação.
+  const headers = await sessionHeaders();
+  const data: { quotes: Record<string, Record<string, unknown>> } = { quotes: {} };
+  const chunks: string[][] = [];
+  for (let i = 0; i < toFetch.length; i += 25) chunks.push(toFetch.slice(i, i + 25));
+  await Promise.all(
+    chunks.map(async (chunk) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      try {
+        const response = await fetch(
+          `/api/quotes?tickers=${encodeURIComponent(chunk.join(','))}`,
+          { headers, signal: controller.signal }
+        );
+        if (!response.ok) {
+          throw new Error(`Falha ao buscar cotações (${response.status})`);
+        }
+        const payload = (await response.json()) as {
+          quotes?: Record<string, Record<string, unknown>>;
+        };
+        Object.assign(data.quotes, payload.quotes || {});
+      } finally {
+        clearTimeout(timer);
+      }
+    })
+  );
 
   const fetchedAt = Date.now();
   let cacheChanged = false;

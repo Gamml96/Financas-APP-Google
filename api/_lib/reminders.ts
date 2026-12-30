@@ -10,6 +10,8 @@
  * ~17 mil leituras/dia e ajudou a estourar a cota gratuita do Firestore.
  */
 
+import { isTombstonedTx } from './paidStatus.js';
+
 export const REMINDER_TZ = 'America/Sao_Paulo';
 
 export interface StoredSubscription {
@@ -40,6 +42,8 @@ export interface EligibleUser {
   data: Record<string, unknown>;
   subscriptions: Array<[string, StoredSubscription]>;
   reminderDays: number;
+  /** Snooze vencido hoje: libera um novo envio mesmo já tendo havido push/check hoje. */
+  snoozeDue: boolean;
 }
 
 function normalizeCategory(value: unknown): string {
@@ -159,11 +163,19 @@ export function toDate(value: unknown): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-/** Dias de antecedência do lembrete; padrão 3 quando não configurado. */
+/** Teto de antecedência do lembrete (dias), igual ao da tela e das rules. */
+export const MAX_REMINDER_DAYS = 30;
+
+/**
+ * Dias de antecedência do lembrete; padrão 3 quando não configurado.
+ * Limitado a 0–30: sem teto, um valor absurdo gravado no perfil
+ * (ex.: 3650) fazia o cron consultar anos de lançamentos a cada
+ * execução, estourando a cota de leituras.
+ */
 export function reminderDaysOf(data: Record<string, unknown>): number {
-  return Number.isFinite(Number(data.reminderDaysBefore))
-    ? Number(data.reminderDaysBefore)
-    : 3;
+  const parsed = Number(data.reminderDaysBefore);
+  if (!Number.isFinite(parsed)) return 3;
+  return Math.min(MAX_REMINDER_DAYS, Math.max(0, Math.floor(parsed)));
 }
 
 /**
@@ -175,9 +187,17 @@ export function reminderDaysOf(data: Record<string, unknown>): number {
 export function eligibleUsers(
   users: ReminderDoc[],
   now: Date
-): { eligible: EligibleUser[]; users: number; skipped: number; today: string } {
+): {
+  eligible: EligibleUser[];
+  users: number;
+  skipped: number;
+  today: string;
+  /** Snooze vencido em dia anterior: o handler limpa (1 escrita, uma vez). */
+  expiredSnoozeIds: string[];
+} {
   const { date: today, hour, minute } = getZonedParts(now, REMINDER_TZ);
   const eligible: EligibleUser[] = [];
+  const expiredSnoozeIds: string[] = [];
   let counted = 0;
   let skipped = 0;
 
@@ -194,15 +214,28 @@ export function eligibleUsers(
     }
 
     // "Lembrar mais tarde": enquanto o horário escolhido não chega, não envia.
-    // Quando chega, o envio é liberado mesmo que já tenha havido push hoje.
+    // Quando chega (hoje), o envio é liberado mesmo que já tenha havido
+    // push ou verificação hoje. Snooze vencido em dia ANTERIOR expirou:
+    // não libera nada (antes liberava para sempre — se nenhum push o
+    // limpasse, o usuário ficava elegível de hora em hora, consultando
+    // a janela o dia todo) e o handler limpa o campo uma única vez.
     const snoozeUntil = toDate(data.snoozeUntil);
     const snoozeActive = Boolean(snoozeUntil && snoozeUntil.getTime() > now.getTime());
     if (snoozeActive) {
       skipped += 1;
       continue;
     }
-    const snoozeDue = Boolean(snoozeUntil);
-    if (data.lastPushDate === today && !snoozeDue) {
+    const snoozeDue = Boolean(
+      snoozeUntil && getZonedParts(snoozeUntil, REMINDER_TZ).date === today
+    );
+    if (snoozeUntil && !snoozeDue) expiredSnoozeIds.push(userDoc.id);
+    // Já recebeu push hoje OU já foi verificado hoje sem contas a vencer
+    // (o handler marca lastReminderCheckDate): não reconsulta a janela
+    // de hora em hora pelo resto do dia.
+    if (
+      (data.lastPushDate === today || data.lastReminderCheckDate === today) &&
+      !snoozeDue
+    ) {
       skipped += 1;
       continue;
     }
@@ -212,10 +245,11 @@ export function eligibleUsers(
       data,
       subscriptions,
       reminderDays: reminderDaysOf(data),
+      snoozeDue,
     });
   }
 
-  return { eligible, users: counted, skipped, today };
+  return { eligible, users: counted, skipped, today, expiredSnoozeIds };
 }
 
 /**
@@ -247,9 +281,11 @@ export function reminderWindow(
  * (pagamentos/antecipações vinculados abatem; paga não gera lembrete).
  */
 export function buildBillsByUser(
-  docs: ReminderDoc[],
+  allDocs: ReminderDoc[],
   accountNames: Map<string, string>
 ): Map<string, Map<string, Bill>> {
+  // Tombstone (exclusão lógica) não cobra nem abate fatura paga.
+  const docs = allDocs.filter((doc) => !isTombstonedTx(doc.data));
   // Grupos que contêm despesa e receita são transferências (par de
   // lançamentos com o mesmo vencimento, então as duas pernas vêm juntas
   // na consulta por janela).

@@ -260,8 +260,8 @@ curl -X DELETE "https://financas-app-google.vercel.app/api/v1/transactions/abc12
 
 - `scope=future` replica a regra do app e exige que o lançamento tenha `groupId` (senão `400`).
 - Lançamento de outro usuário responde `404`; id inexistente responde `404`.
-- `DELETE` é naturalmente idempotente.
-- **Não há "Desfazer"** via API — a exclusão é definitiva (no app, o "Desfazer" recria o documento preservando o mesmo id, mas um `DELETE` pela API não deixa backup). Use com cuidado.
+- A exclusão é lógica (tombstone `deletedAt` + `updatedAt`) para o app sincronizar pelo watermark: o lançamento some de lista/detalhe/resumo, repetir o `DELETE` responde `404` e recriar com o mesmo `externalId` é permitido.
+- **Não há "Desfazer"** via API. Use com cuidado.
 
 Resposta `200`:
 
@@ -271,8 +271,8 @@ Resposta `200`:
 
 ### Idempotência e deduplicação
 
-- **`Idempotency-Key`** (header, 8–200 caracteres): se a mesma chave for repetida em até 24h, a resposta original é devolvida sem criar nada de novo (`Idempotent-Replay: true`). Enquanto a primeira requisição está em andamento, a repetição recebe `409 idempotency-in-progress`.
-- **`externalId`**: se já existir um lançamento seu com esse valor, a API responde `200` com `duplicate: true` e o lançamento existente em `transactions`, em vez de duplicar.
+- **`Idempotency-Key`** (header, 8–200 caracteres): se a mesma chave for repetida na mesma rota e com o mesmo corpo em até 24h, a resposta original é devolvida sem criar nada de novo (`Idempotent-Replay: true`). Enquanto a primeira requisição está em andamento, a repetição recebe `409 idempotency-in-progress`; mesma chave com corpo diferente recebe `409 idempotency-key-reuse`.
+- **`externalId`**: se já existir um lançamento **vivo** seu com esse valor, a API responde `200` com `duplicate: true` e o lançamento existente em `transactions`, em vez de duplicar. Lançamento excluído (tombstone) com o mesmo `externalId` não bloqueia recriar.
 
 Use os dois juntos em integrações: `externalId` protege contra reprocessar a mesma compra; `Idempotency-Key` protege contra retry de rede.
 
@@ -315,7 +315,7 @@ curl "https://financas-app-google.vercel.app/api/v1/summary?month=2026-11" \
 
 ### Limites e erros
 
-- **Rate limit**: 60 requisições por minuto por chave. As respostas trazem `X-RateLimit-Limit`, `X-RateLimit-Remaining` e `X-RateLimit-Reset`; ao exceder, vem `429` com `Retry-After`.
+- **Rate limit**: 60 requisições por minuto por chave, contado em memória por instância do servidor (sem leitura/escrita no Firestore por requisição; teto efetivo pode passar um pouco com várias instâncias quentes). As respostas trazem `X-RateLimit-Limit`, `X-RateLimit-Remaining` e `X-RateLimit-Reset`; ao exceder, vem `429` com `Retry-After`. Orçamentos de cota por requisição e tradeoffs em `docs/api-quota.md`.
 - **Corpo**: máximo 32 KB (`413`).
 - **Sem cache**: todas as respostas usam `Cache-Control: no-store` e `X-Content-Type-Options: nosniff`.
 - **CORS**: liberado apenas para os domínios do app e `localhost`; bots não precisam de CORS.
@@ -340,8 +340,8 @@ Erros seguem o formato:
 ### Segurança
 
 - Tokens nunca são gravados em texto puro (scrypt com salt por chave) e nunca voltam em nenhuma resposta.
-- `apiKeys` e `apiIdempotency` são **inacessíveis pelo cliente** pelas regras do Firestore (default-deny), então hash, salt e contadores não vazam.
-- Cada chave tem escopos próprios, limite de uso e revogação imediata; a lista em Ajustes mostra o último uso de cada uma.
+- `apiKeys` e `apiIdempotency` são **inacessíveis pelo cliente** pelas regras do Firestore (default-deny), então hash e salt não vazam.
+- Cada chave tem escopos próprios e limite de uso; revogar vale na hora na instância que revogou e em até 30s nas demais (cache de autenticação, ver `docs/api-quota.md`). A lista em Ajustes mostra o último uso conhecido de cada uma (aproximado).
 - Uma chave só enxerga, escreve e edita os dados do próprio dono: conta de outro usuário responde `403` na criação/edição e `404` na leitura; lançamento de outro usuário responde `404` também na edição.
 - Editar e excluir são escopos separados (`transactions:update` e `transactions:delete`), então uma chave criada apenas para lançar não altera nem apaga o histórico.
 - A sessão do app (Firebase ID token) é verificada no servidor com `node:crypto` e os certificados públicos do Google — sem `firebase-admin/auth`, que quebra no runtime da Vercel por causa do `jwks-rsa`.
@@ -971,8 +971,8 @@ curl -s -X DELETE "https://financas-app-google.vercel.app/api/v1/transactions/ID
 2. **Chaves são scrypt com salt** — o servidor guarda apenas o hash, jamais o token em texto puro.
 3. **Escopos são independentes** — uma chave criada com apenas `write` não consegue editar nem excluir nada.
 4. **Isolamento por usuário** — um token só acessa os dados do próprio dono. Conta de outro usuário responde `403` ou `404`.
-5. **Revogação imediata** — ao revogar, o token para de funcionar no próximo request. Sem delay.
-6. **`apiKeys` e `apiIdempotency` são protegidos** pelas regras do Firestore (default-deny), então hashes, salts e contadores de rate-limit não vazam para o cliente.
+5. **Revogação rápida** — ao revogar, o token para de funcionar na hora na instância que revogou e em até 30 segundos nas demais (cache de autenticação de 30s para não ler o Firestore a cada requisição; ver `docs/api-quota.md`).
+6. **`apiKeys` e `apiIdempotency` são protegidos** pelas regras do Firestore (default-deny), então hashes e salts não vazam para o cliente.
 7. **CORS restrito** — apenas domínios oficiais do Vidi e `localhost` recebem respostas com CORS habilitado. Bots que fazem requisição direta (sem navegador) não precisam de CORS.
 
 ---

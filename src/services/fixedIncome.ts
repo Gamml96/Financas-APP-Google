@@ -16,6 +16,7 @@ import {
   type Investment,
   type InvestmentOperation,
 } from './investments';
+import { sessionHeaders } from './sessionHeaders';
 
 export type FixedIncomeRateType = 'pre' | 'post';
 export type FixedIncomeIndexer = 'cdi' | 'selic' | 'ipca';
@@ -569,7 +570,7 @@ export async function fetchIndices(fromIso: string, options: { force?: boolean }
   const timer = setTimeout(() => controller.abort(), INDEX_REQUEST_TIMEOUT_MS);
   try {
     const response = await fetch(`/api/indices?from=${encodeURIComponent(fromIso)}`, {
-      headers: { Accept: 'application/json' },
+      headers: await sessionHeaders(),
       signal: controller.signal,
     });
     if (!response.ok) {

@@ -20,7 +20,7 @@
 
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { brazilTodayIso } from './_lib/cvmFunds.js';
-import { SessionAuthError, requireAllowedSession } from './_lib/sessionAuth.js';
+import { authorizeMarketRequest } from './_lib/sessionAuth.js';
 import {
   loadTesouroBonds,
   loadTesouroPuForDate,
@@ -45,16 +45,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(405).json({ error: 'method-not-allowed' });
   }
 
-  try {
-    await requireAllowedSession(req.headers.authorization);
-  } catch (error) {
-    if (error instanceof SessionAuthError) {
-      res.setHeader('Cache-Control', 'no-store');
-      return res.status(error.status).json({ error: error.code });
-    }
-    console.error('[tesouro] falha de auth:', error instanceof Error ? error.message : error);
+  const auth = await authorizeMarketRequest(req.headers.authorization);
+  if (!auth.ok) {
     res.setHeader('Cache-Control', 'no-store');
-    return res.status(503).json({ error: 'auth-unavailable' });
+    return res.status(auth.status).json({ error: auth.error });
   }
 
   const rawBond = firstString(req.query.bond).trim();
@@ -66,6 +60,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
     if (rawDate > brazilTodayIso()) {
       return res.status(400).json({ error: 'future-date' });
+    }
+    if (rawDate < '2005-01-01') {
+      return res.status(400).json({ error: 'date-before-floor', minDate: '2005-01-01' });
     }
     try {
       const picked = await loadTesouroPuForDate(ref, rawDate);

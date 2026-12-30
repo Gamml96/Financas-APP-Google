@@ -20,6 +20,7 @@ import {
 import { cn } from '../utils/cn';
 import { extractFaturaFromPdf, computeNetTotal, FaturaResult, FaturaTransaction } from '../services/faturaService';
 import { extractPdfPages } from '../services/pdfText';
+import { assessUserQuotaBudget, estimateTransactionImportQuota, type QuotaUsage } from '../services/quota';
 
 export interface ImportSummary {
   imported: number;
@@ -60,6 +61,8 @@ interface FaturaImportModalProps {
   ) => Promise<ImportSummary>;
   /** Callback ao fechar o modal */
   onClose: () => void;
+  /** Uso estimado de cota hoje neste aparelho (orçamento por usuário) */
+  quotaUsage?: QuotaUsage;
   /** Se true, mostra botão "Ver JSON" em vez de importar */
 }
 
@@ -72,7 +75,7 @@ const PROCESSING_STEPS = [
   'Conferindo os totais da fatura...',
 ];
 
-export default function FaturaImportModal({ onClose, onImport, accounts, categories = [], learnedCategories = {}, transactions = [], onLearnCategory }: FaturaImportModalProps) {
+export default function FaturaImportModal({ onClose, onImport, accounts, categories = [], learnedCategories = {}, transactions = [], onLearnCategory, quotaUsage = { reads: 0, writes: 0 } }: FaturaImportModalProps) {
   const [step, setStep] = useState<Step>('select');
   const [file, setFile] = useState<File | null>(null);
   const [result, setResult] = useState<FaturaResult | null>(null);
@@ -81,6 +84,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
   const [summary, setSummary] = useState<ImportSummary | null>(null);
   const [createFutureInstallments, setCreateFutureInstallments] = useState(true);
+  const [confirmedQuota, setConfirmedQuota] = useState(false);
   const [processingStep, setProcessingStep] = useState(0);
   const [invoiceDueDate, setInvoiceDueDate] = useState('');
   /** Senha do PDF, quando o banco protege a fatura */
@@ -273,6 +277,10 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
       setStep('account');
       return;
     }
+    if (quotaAssessment.requiresConfirmation && !confirmedQuota) {
+      setError(quotaAssessment.message);
+      return;
+    }
     setIsImporting(true);
     try {
       const importSummary = await onImport(result.transactions, selectedAccountId, {
@@ -297,6 +305,16 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
     if (tx.type === 'refund' || total <= 1 || current <= 0 || current >= total) return acc;
     return acc + (total - current);
   }, 0);
+
+  // Estimativa de cota: lançamentos + parcelas futuras (teto; dedup
+  // pode gravar menos) contra o orçamento diário do usuário.
+  const quotaAssessment = assessUserQuotaBudget(
+    quotaUsage,
+    estimateTransactionImportQuota(
+      (result?.transactions.length || 0) +
+        (createFutureInstallments ? futureInstallmentCount : 0)
+    )
+  );
 
   const formatValue = (amount: number) =>
     new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(amount);
@@ -652,6 +670,24 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
             </label>
           )}
 
+          {/* Orçamento de cota por usuário */}
+          <div className="p-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-xs space-y-2">
+            <p className={quotaAssessment.level === 'ok' ? 'text-slate-600 dark:text-slate-300' : 'text-amber-600 dark:text-amber-400 font-medium'}>
+              {quotaAssessment.message}
+            </p>
+            {quotaAssessment.requiresConfirmation && (
+              <label className="flex items-start gap-2 cursor-pointer text-slate-600 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={confirmedQuota}
+                  onChange={(e) => setConfirmedQuota(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>Confirmo importar mesmo assim (estimativa de até {quotaAssessment.estimate.transactionWrites} lançamentos).</span>
+              </label>
+            )}
+          </div>
+
           {/* Lista de transações */}
           <div className="space-y-2">
             <h4 className="font-semibold text-slate-900 dark:text-slate-100 text-sm">Lançamentos detectados</h4>
@@ -986,7 +1022,7 @@ export default function FaturaImportModal({ onClose, onImport, accounts, categor
         {step === 'preview' && (
           <button
             onClick={handleConfirmImport}
-            disabled={isImporting || result?.transactions.length === 0}
+            disabled={isImporting || result?.transactions.length === 0 || (quotaAssessment.requiresConfirmation && !confirmedQuota)}
             className="flex-1 py-3 bg-indigo-600 text-white rounded-xl font-semibold hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-100 dark:shadow-none disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
           >
             {isImporting ? (

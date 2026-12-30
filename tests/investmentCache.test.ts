@@ -1034,10 +1034,10 @@ describe('fiação no app (fonte)', () => {
 
   it('rules limitam updatedAt/deletedAt a request.time + 5 min sem quebrar legado', () => {
     const rules = readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8');
-    // Teto anti-futuro nas duas coleções do watermark.
+    // Teto anti-futuro nas coleções do watermark/resumo.
     expect(rules).toContain("data[field] <= request.time + duration.value(5, 'm')");
     const writeTsUses = [...rules.matchAll(/optWriteTs\(data, '(updatedAt|deletedAt)'\)/g)];
-    expect(writeTsUses).toHaveLength(4); // investments + investmentOperations
+    expect(writeTsUses).toHaveLength(9); // investments/operations/transactions/budgets (2 cada) + userSummaries (updatedAt)
     // Ausente/null continua válido (legado sem updatedAt não quebra).
     expect(rules).toContain("return !(field in data) || data[field] == null ||");
   });

@@ -28,6 +28,12 @@ import {
   type OptionType,
 } from './derivatives';
 import { isValidTesouroBondRef, type TesouroBondRef } from './tesouro';
+import { B3_IMPORT_CHUNK_SIZE } from './quota';
+
+// Estimativa de cota da importação (escritas + eco do listener),
+// reexportada aqui porque é neste módulo que a aprovação a procura;
+// a conta pura mora em services/quota.ts.
+export { estimateB3ImportQuota, type B3ImportQuotaEstimate } from './quota';
 
 export type B3ProposalKind =
   | 'buy'
@@ -1238,8 +1244,13 @@ export function setB3FilteredSelection(
   return next;
 }
 
-/** Teto de escritas por writeBatch na aprovação (limite Firestore: 500). */
-export const B3_MAX_WRITES_PER_BATCH = 400;
+/**
+ * Escritas por writeBatch na aprovação, por padrão: 200 (era 400).
+ * Não é o teto do Firestore (500, clamp em chunkB3Writes) — é ritmo:
+ * lote menor + pausa entre lotes espalha o pico de escrita e do eco
+ * do listener de watermark contra a cota. Ver services/quota.ts.
+ */
+export const B3_MAX_WRITES_PER_BATCH = B3_IMPORT_CHUNK_SIZE;
 
 /** Fatia escritas em lotes abaixo do limite do writeBatch. */
 export function chunkB3Writes<T>(

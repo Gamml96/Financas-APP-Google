@@ -1,7 +1,7 @@
 ---
 name: vidi-financas
 description: Use o Vidi (Finanças APP) pela API v1 — lançar despesas/receitas, consultar saldos e vencimentos, registrar pagamento de fatura, marcar débitos como pagos/abertos e gerenciar contas, categorias e investimentos, sempre confirmando com o usuário antes de gravar.
-version: 2026-12-29
+version: 2026-12-30
 ---
 
 # Vidi — Finanças APP (skill para assistentes)
@@ -20,7 +20,7 @@ colar a chave no chat; ela deve ficar guardada no cofre/conector do assistente.
 
 - Base: `https://financas-app-google.vercel.app/api/v1`
 - Autenticação: `Authorization: Bearer <chave>` (também aceita `X-API-Key: <chave>`)
-- Corpo e resposta em JSON. Limite de corpo: 32 KB. Limite: 60 requisições/minuto por chave (HTTP 429 com `Retry-After`).
+- Corpo e resposta em JSON. Limite de corpo: 32 KB (exceção: `POST /investments/operations:batch`, 256 KB). Limite: 60 requisições/minuto por chave (HTTP 429 com `Retry-After` e headers `X-RateLimit-*`) — o lote conta como 1 requisição. O contador é local por instância do servidor, então o teto efetivo pode passar um pouco de 60/min; respeite sempre o `Retry-After`.
 - Datas em `YYYY-MM-DD`, fuso `America/Sao_Paulo`. Valores em reais (número, ex.: `47.9`).
 - Primeiro passo em qualquer conversa: `GET /me` para confirmar a chave e os escopos dela. Se faltar escopo para o que o usuário pediu, diga qual falta e peça para ele criar uma chave nova no app com esse escopo — não tente contornar.
 
@@ -47,11 +47,16 @@ Sem o escopo, a API responde `403 insufficient-scope`.
    reconhecível no futuro (ex.: "Padaria", "Pagamento fatura C6 · vence 05/01/2027").
 4. **Não duplicar.** Antes de lançar algo que pode já existir, consulte os
    lançamentos do período. Em criações que podem ser repetidas, envie
-   `externalId` estável + header `Idempotency-Key`: repetição devolve o
-   lançamento existente com `duplicate: true` em vez de criar outro.
-5. **Somar paginando tudo.** Listagens são paginadas (`hasMore`/`nextCursor`,
-   `limit` 1–200). Total de fatura/mês só com todas as páginas — ou use
-   `GET /summary`, que já soma no servidor.
+   `externalId` estável + header `Idempotency-Key`: repetição idêntica em
+   até 24 h devolve a resposta original (`Idempotent-Replay: true`) ou o
+   existente com `duplicate: true`. A chave vale por rota e por corpo:
+   reusar a mesma chave com corpo diferente retorna
+   `409 idempotency-key-reuse` — chave nova para requisição nova.
+5. **Somar paginando tudo.** Listagens são paginadas (`hasMore`/`nextCursor`).
+   Total de fatura/mês só com todas as páginas — ou use `GET /summary`, que
+   já soma no servidor. Página vazia com `hasMore: true` não é o fim:
+   continue com o `nextCursor` (a varredura da página tem orçamento de
+   cota e o cursor avança mesmo sem item entregue).
 6. **Erro não se corrige sozinho.** Se uma gravação falhar ou der timeout,
    leia o estado atual antes de tentar de novo (a primeira tentativa pode ter
    funcionado) e conte o erro ao usuário sem inventar correção.
@@ -80,7 +85,9 @@ Sem o escopo, a API responde `403 insufficient-scope`.
 (filtra pela data do lançamento) e
 `GET /transactions?dueFrom=YYYY-MM-DD&dueTo=YYYY-MM-DD` (filtra pelo
 **vencimento**, inclusivo — é o filtro certo para "o que vence esta semana").
-`GET /transactions/:id` lê um lançamento.
+`limit` 1–200 (padrão 50); resposta traz `transactions`, `hasMore`,
+`nextCursor`, `scanned` e `usage` estimado. `GET /transactions/:id` lê um
+lançamento.
 
 ### Criar
 
@@ -134,7 +141,11 @@ Sem o escopo, a API responde `403 insufficient-scope`.
   lançamento; `future` edita esse e os seguintes do mesmo `groupId`
   (parcelas/recorrentes). Confira o `updated` da resposta: se vier `1` num
   `future`, edite os demais um a um.
-- `DELETE /transactions/:id?scope=single|future` — definitivo, sem desfazer.
+- `DELETE /transactions/:id?scope=single|future` — exclusão lógica
+  (tombstone) para o app sincronizar; sem desfazer via API e repetir o
+  DELETE responde `404`. Lançamento excluído some de lista/detalhe/
+  resumo e pode ser recriado com o mesmo `externalId`. Respostas de
+  transação trazem `updatedAt` (carimbo da última escrita).
 
 ## Fatura de cartão: total, pago e restante
 
@@ -181,9 +192,12 @@ POST /transactions
 
 `GET /summary?month=YYYY-MM` (escopo `transactions:read`): totais de
 receita/despesa do mês, quebra por categoria e por conta, e o bloco `due` com
-o que vence no mês — faturas pelo **restante** e débitos em aberto. É a
-resposta certa para "como está meu mês?" e "o que vence em janeiro?" sem
-paginar centenas de lançamentos. Para vencimentos de um dia específico, use
+o que vence no mês — faturas pelo **restante** (pagamento vinculado conta
+mesmo se pago depois do fim do mês) e débitos em aberto. É a resposta certa
+para "como está meu mês?" e "o que vence em janeiro?" sem paginar centenas
+de lançamentos. Se o mês for grande demais para o orçamento de leitura, a
+API responde `413 quota-budget-exceeded` em vez de total parcial — nesse
+caso, some paginando `GET /transactions`. Para vencimentos de um dia específico, use
 `GET /transactions?dueFrom=<dia>&dueTo=<dia>` paginando tudo e desconte o que
 já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 
@@ -192,7 +206,26 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - `GET /investments` — carteira completa: resumo (investido, valor atual,
   lucro/prejuízo, alocação por tipo), cada posição (nome, tipo, ticker,
   quantidade, preço médio, preço atual, valor investido/atual, fonte e hora da
-  cotação) e suas operações. Filtros: `?type=stock|fii|etf|fund|fixed_income&ticker=XXXX11`.
+  cotação) e suas operações. Filtros: `?type=stock|fii|etf|fund|fixed_income&ticker=XXXX11`
+  (com filtro, só as operações dos ativos filtrados são lidas). É a leitura
+  mais cara da API (ativos + todas as operações): prefira os recortes abaixo
+  sempre que bastarem.
+  - `?summary=1` — só os ativos, **sem operações nem posição**: campos
+    básicos (`id`, `name`, `nickname`, `type`, `ticker`, `fundCnpj`,
+    `tesouro`, `manualValue`, `externalId`, datas), `count`/`totalCount`,
+    `summary: null` (sem operações não há valor para somar) e
+    `countsByType` (quantos ativos de cada tipo no recorte filtrado). É o
+    jeito barato de achar o `id` de um ativo antes de lançar operação.
+  - `?limit=50&cursor=...` — pagina os ativos na ordem de sempre (tipo,
+    nome), lendo operações só da página. Resposta traz `totalCount`,
+    `hasMore` e `nextCursor` (passe o `nextCursor` como `cursor` da próxima
+    página; `limit` de 1 a 200, cursor sem limit usa 50). Paginando, o
+    `summary` financeiro cobre **só a página** (`summaryScope: "page"`; sem
+    paginação, `"all"` = recorte filtrado inteiro).
+  - `?includeOperations=0` — omite o array `operations` de cada posição
+    (a posição continua calculada; economiza payload, não leitura).
+  - Os recortes combinam: `?summary=1&type=fii&limit=20`,
+    `?ticker=KNRI11&includeOperations=0` etc.
 - `POST /investments` `{ "name": "KNRI11", "type": "fii", "ticker": "KNRI11", "notes": "..." }`
   — `name` é o nome automático do ativo (ticker, nome oficial do fundo ou
   produto de renda fixa); apelido opcional vai em `"nickname": "..."`
@@ -242,6 +275,12 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   `422 insufficient-position`.
 - Operações: `GET|POST /investments/:id/operations`,
   `GET|PATCH|DELETE /investments/:id/operations/:operationId`.
+  A listagem é paginada por data: `GET /investments/:id/operations?limit=200&cursor=...`
+  (padrão 200, máx. 500; resposta com `count` da página, `hasMore`,
+  `nextCursor` e `usage`). Para o histórico inteiro, pagine até
+  `hasMore: false`. `PATCH`/`DELETE` de operação e `PATCH` de investimento
+  aceitam `?detail=0` para resposta enxuta sem o objeto `investment`
+  recalculado (mais barato; o padrão continua com detalhe).
   Criar: `{ "type": "buy", "date": "2026-12-23", "quantity": 40, "unitPrice": 142.45, "amount": 5698 }`
   (`type`: `buy`, `sell`, `adjust`, `income`, `corporate` ou `derivative`).
   A operação devolve `source`: `"b3"` (importada do extrato da B3) ou
@@ -262,6 +301,57 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   liquidação da ação (tabela clássica sobre o volume total exercido
   nela), fatiada entre as séries liquidadas; sem corretora a taxa
   estimada é zero, com aviso no DARF.
+- **Resposta enxuta ao criar operação:** `POST /investments/:id/operations`
+  devolve por padrão só `{ operation, warnings: [] }` (mais `duplicate: true`
+  quando o `externalId` já existia) — **sem** o objeto `investment` completo.
+  Para a resposta completa de antes (posição recalculada + avisos de
+  cotação), peça `POST /investments/:id/operations?detail=1`. Com
+  `externalId`, o id da operação é determinístico
+  (`ext-<hash de usuário+ativo+externalId>`): repetir a criação devolve a
+  existente como `duplicate: true` em vez de duplicar, inclusive operação
+  antiga gravada com id aleatório e o mesmo `externalId`.
+- **Lote de operações (importação):** `POST /investments/operations:batch`
+  cria até **400 operações numa requisição** (corpo até 256 KB), de ativos
+  diferentes, com os mesmos campos do POST individual mais `investmentId`
+  em cada item:
+
+  ```json
+  { "operations": [
+    { "investmentId": "<id do ativo>", "type": "derivative", "date": "2025-10-17",
+      "quantity": 300, "unitPrice": 0.31, "derivativeCode": "BBASK219",
+      "derivativeSide": "sell", "externalId": "b3-..." },
+    { "investmentId": "<outro ativo>", "type": "buy", "date": "2025-10-17",
+      "quantity": 40, "unitPrice": 142.45, "externalId": "b3-..." }
+  ] }
+  ```
+
+  - Envie `externalId` estável em cada item + header `Idempotency-Key` do
+    lote (chave nova para cada lote distinto): item já gravado (ou repetido
+    dentro do lote) é pulado e contado em `duplicates`, não é erro —
+    repetir o lote inteiro é seguro. Sem `externalId`, repetir o lote
+    duplica as operações (a `Idempotency-Key` só protege a repetição
+    idêntica da requisição). `brokerId` por item segue a regra de sempre:
+    só id configurado em Ajustes, nunca chute.
+  - Validação é tudo-ou-nada: um item inválido (ativo inexistente, venda
+    maior que a posição, `brokerId` fora da configuração) aborta o lote
+    **sem gravar nada**, com erro apontando `operations[<índice>]`. Corrija
+    e reenvie o lote inteiro.
+  - A ordem importa: venda/ajuste validam contra o histórico mais o que
+    veio antes no mesmo lote (compra antes da venda no lote conta).
+  - A deduplicação por `externalId` tem orçamento de leituras: lote com
+    tombstones/duplicados legados demais responde
+    `413 quota-budget-exceeded` sem gravar — divida o lote ou limpe os
+    tombstones antigos e reenvie.
+  - Resposta: `total`, `created`, `duplicates`, `createdIds`,
+    `duplicateIds`, `results[]` por item (`index`, `investmentId`,
+    `externalId`, `status: "created"|"duplicate"`, `operationId`) e
+    `usage` com leituras/escritas estimadas no Firestore (sem o custo fixo
+    de autenticação da chave). Status `201` se
+    criou algo, `200` se era tudo duplicado.
+  - Mais de 400 itens → `413 batch-too-large`: fatie em lotes de até 400
+    (não é rate limit; o lote inteiro conta 1 requisição no limite/minuto).
+  - Use o lote para importação em massa em vez de centenas de POSTs
+    individuais — é o que evita estourar a cota de leitura do Firestore.
 - **Ajuste de posição** (`type: "adjust"`, com `adjustMode`):
   - `reconcile` ("Corrigir quantidade"): corrige só a quantidade para bater com
     o extrato, mantém o preço médio. Para divergência pequena com histórico certo.
@@ -336,9 +426,17 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
 - `400 invalid-category` — categoria não existe ou não combina com o tipo;
   a resposta lista as conhecidas. Pergunte ao usuário ou use uma existente.
 - `404 not-found` — id não existe ou é de outro usuário.
-- `409` — nome duplicado, conta/categoria em uso, ou `idempotency-in-progress`
-  (a primeira requisição ainda está rodando: espere, não reenvie outra).
+- `409` — nome duplicado, conta/categoria em uso, `idempotency-in-progress`
+  (a primeira requisição ainda está rodando: espere o `retryAfterSeconds`,
+  não reenvie outra) ou `idempotency-key-reuse` (mesma chave, corpo
+  diferente: use uma chave nova).
 - `429 rate-limited` — espere o `Retry-After`.
+- `413 payload-too-large` / `batch-too-large` — corpo acima do limite
+  (32 KB; 256 KB no lote) ou lote com mais de 400 operações: fatie o lote.
+- `413 quota-budget-exceeded` — a leitura/escrita passaria do orçamento de
+  cota da requisição: pagine, filtre (`?type=`/`?ticker=`/`?limit=`) ou use
+  `?detail=0`, conforme a dica em `error.details.hint`. Nada foi gravado
+  parcialmente quando esse erro aparece numa escrita.
 
 ## Exemplos de pedidos que você deve saber atender
 

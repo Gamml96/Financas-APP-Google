@@ -20,12 +20,15 @@ import {
   where,
   onSnapshot,
   orderBy,
+  limit,
   addDoc,
   deleteDoc,
   updateDoc,
   writeBatch,
   Timestamp,
-  serverTimestamp
+  serverTimestamp,
+  increment,
+  runTransaction
 } from 'firebase/firestore';
 import defaultFirebaseConfig from '../firebase-applet-config.json';
 
@@ -154,12 +157,15 @@ export {
   where, 
   onSnapshot, 
   orderBy, 
+  limit, 
   addDoc, 
   deleteDoc, 
   updateDoc, 
   writeBatch,
   Timestamp,
   serverTimestamp,
+  increment,
+  runTransaction,
   onAuthStateChanged
 };
 export type { User };

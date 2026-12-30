@@ -38,13 +38,117 @@ service cloud.firestore {
       return isAuthenticated() && request.resource.data.userId == request.auth.uid;
     }
 
-    function isValidUser(data) {
-      return data.email is string && data.email.size() > 0 &&
-        (!('displayName' in data) || data.displayName == null || data.displayName is string) &&
-        (!('photoURL' in data) || data.photoURL == null || data.photoURL is string) &&
+    // Perfil (users/{uid}): criação só com campos conhecidos e válidos;
+    // update só mexe nos campos do cliente e valida os que mudaram
+    // (legado com campo estranho não trava o dono). Campos do servidor
+    // (lastPushDate/lastPushAt/lastReminderCheckDate/snoozeUntil) não
+    // são graváveis pelo cliente — quem grava é o Admin SDK do cron.
+    // Sem isso, qualquer conta Google autenticada (mesmo fora da
+    // whitelist) criava perfil com reminderDaysBefore absurdo e
+    // pushSubscriptions gigante, e o cron horário lia esse perfil e
+    // consultava uma janela enorme de lançamentos: cota queimada por
+    // quem nem tem acesso ao app. Por isso create/update também
+    // exigem isAuthorized(), como a leitura já exigia.
+    function isValidUserProfileFields(data) {
+      return (!('displayName' in data) || data.displayName == null ||
+          (data.displayName is string && data.displayName.size() <= 120)) &&
+        (!('photoURL' in data) || data.photoURL == null ||
+          (data.photoURL is string && data.photoURL.size() <= 2048)) &&
+        (!('currency' in data) || data.currency == null || data.currency == 'BRL') &&
+        (!('reminderDaysBefore' in data) || data.reminderDaysBefore == null ||
+          (data.reminderDaysBefore is int &&
+           data.reminderDaysBefore >= 0 && data.reminderDaysBefore <= 30)) &&
+        (!('reminderTime' in data) || data.reminderTime == null ||
+          (data.reminderTime is string &&
+           data.reminderTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$'))) &&
+        (!('pushEnabled' in data) || data.pushEnabled == null ||
+          data.pushEnabled is bool) &&
+        (!('pushSubscriptions' in data) || data.pushSubscriptions == null ||
+          (data.pushSubscriptions is map &&
+           data.pushSubscriptions.size() <= 20)) &&
+        (!('updatedAt' in data) || data.updatedAt == null ||
+          data.updatedAt is timestamp);
+    }
+    function isValidUserCreate(data) {
+      return data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL',
+          'createdAt', 'currency', 'reminderDaysBefore', 'reminderTime',
+          'role', 'lastLogin', 'updatedAt']) &&
+        data.email is string && data.email.size() > 0 &&
+        data.email.size() <= 254 &&
+        'email' in request.auth.token && request.auth.token.email != null &&
+        data.email.lower() == request.auth.token.email.lower() &&
+        (!('uid' in data) || data.uid == request.auth.uid) &&
         (!('role' in data) || data.role in ['admin', 'user']) &&
-        (!('lastLogin' in data) || data.lastLogin == null || data.lastLogin is timestamp) &&
-        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp);
+        (!('lastLogin' in data) || data.lastLogin == null ||
+          data.lastLogin is timestamp) &&
+        (!('createdAt' in data) || data.createdAt == null ||
+          data.createdAt is timestamp) &&
+        isValidUserProfileFields(data);
+    }
+    function isValidUserUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let data = request.resource.data;
+      // Valida só o que mudou: campo legado inválido já gravado não
+      // pode travar as outras escritas do dono (ex.: salvar push com
+      // reminderDaysBefore antigo fora da faixa continua possível;
+      // corrigir o próprio campo exige valor válido).
+      return changed.hasOnly(['displayName', 'photoURL', 'currency',
+          'reminderDaysBefore', 'reminderTime', 'pushSubscriptions',
+          'pushEnabled', 'updatedAt', 'role']) &&
+        (!changed.hasAny(['displayName']) || data.get('displayName', null) == null ||
+          (data.get('displayName', null) is string && data.get('displayName', null).size() <= 120)) &&
+        (!changed.hasAny(['photoURL']) || data.get('photoURL', null) == null ||
+          (data.get('photoURL', null) is string && data.get('photoURL', null).size() <= 2048)) &&
+        (!changed.hasAny(['currency']) || data.get('currency', null) == null ||
+          data.get('currency', null) == 'BRL') &&
+        (!changed.hasAny(['reminderDaysBefore']) ||
+          data.get('reminderDaysBefore', null) == null ||
+          (data.get('reminderDaysBefore', null) is int &&
+           data.get('reminderDaysBefore', null) >= 0 && data.get('reminderDaysBefore', null) <= 30)) &&
+        (!changed.hasAny(['reminderTime']) || data.get('reminderTime', null) == null ||
+          (data.get('reminderTime', null) is string &&
+           data.get('reminderTime', null).matches('^([01][0-9]|2[0-3]):[0-5][0-9]$'))) &&
+        (!changed.hasAny(['pushEnabled']) || data.get('pushEnabled', null) == null ||
+          data.get('pushEnabled', null) is bool) &&
+        (!changed.hasAny(['pushSubscriptions']) ||
+          data.get('pushSubscriptions', null) == null ||
+          (data.get('pushSubscriptions', null) is map &&
+           data.get('pushSubscriptions', null).size() <= 20)) &&
+        (!changed.hasAny(['updatedAt']) || data.get('updatedAt', null) == null ||
+          data.get('updatedAt', null) is timestamp);
+    }
+
+    function optNum(data, field) {
+      return !(field in data) || data[field] == null || data[field] is number;
+    }
+    function optStr(data, field) {
+      return !(field in data) || data[field] == null || data[field] is string;
+    }
+    function optBool(data, field) {
+      return !(field in data) || data[field] == null || data[field] is bool;
+    }
+    function optTs(data, field) {
+      return !(field in data) || data[field] == null || data[field] is timestamp;
+    }
+
+    // Carimbo de escrita não pode ir para o futuro: updatedAt futuro
+    // envenena o cursor de watermark do cliente (toda escrita real
+    // seguinte ficaria <= cursor e invisível). serverTimestamp()
+    // resolve para request.time; 5 min de tolerância cobre relógio de
+    // cliente levemente adiantado (Timestamp.now()) e é a mesma folga
+    // do teto anti-futuro em src/services/investmentCache.ts.
+    // Ausente/null continua válido: documento legado sem updatedAt e
+    // update parcial de cliente antigo não quebram — só não podem
+    // GRAVAR um carimbo futuro. Documento já envenenado só volta a
+    // ser editável regravando updatedAt são (o app sempre grava
+    // serverTimestamp()), o que também cura o cursor dos clientes.
+    // Admin SDK (API v1) ignora rules; lá quem protege é o teto do
+    // cliente. Vale para investimentos, operações, transações,
+    // budgets e documento resumo (watermark).
+    function optWriteTs(data, field) {
+      return !(field in data) || data[field] == null ||
+        (data[field] is timestamp &&
+         data[field] <= request.time + duration.value(5, 'm'));
     }
 
     function isValidAccount(data) {
@@ -82,7 +186,22 @@ service cloud.firestore {
         (!('destinationAccountId' in data) || data.destinationAccountId == null || data.destinationAccountId is string) &&
         (!('creditCardInvoiceMonth' in data) || data.creditCardInvoiceMonth == null || (data.creditCardInvoiceMonth is string && data.creditCardInvoiceMonth.matches('^[0-9]{4}-[0-9]{2}$'))) &&
         (!('paid' in data) || data.paid == null || data.paid is bool) &&
-        (!('tags' in data) || data.tags == null || data.tags is list);
+        (!('tags' in data) || data.tags == null || data.tags is list) &&
+        // Campos reais do cliente (opcionais por legado) e carimbos do
+        // watermark: updatedAt/deletedAt nunca no futuro (envenenaria
+        // o cursor); tombstone é update com deletedAt, não delete.
+        (!('paymentType' in data) || data.paymentType == null || data.paymentType in ['credit', 'debit']) &&
+        (!('category' in data) || data.category == null || data.category is string) &&
+        (!('groupId' in data) || data.groupId == null || data.groupId is string) &&
+        (!('installment' in data) || data.installment == null || data.installment is int) &&
+        (!('frequency' in data) || data.frequency == null || data.frequency in ['weekly', 'monthly', 'yearly']) &&
+        (!('isPaid' in data) || data.isPaid == null || data.isPaid is bool) &&
+        (!('dueDate' in data) || data.dueDate == null || data.dueDate is timestamp) &&
+        (!('paidAt' in data) || data.paidAt == null || data.paidAt is timestamp) &&
+        (!('invoiceAccountId' in data) || data.invoiceAccountId == null || data.invoiceAccountId is string) &&
+        (!('invoiceDueDate' in data) || data.invoiceDueDate == null || (data.invoiceDueDate is string && data.invoiceDueDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))) &&
+        (!('splits' in data) || data.splits == null || (data.splits is list && data.splits.size() <= 50)) &&
+        optWriteTs(data, 'updatedAt') && optWriteTs(data, 'deletedAt');
     }
 
     function isValidCategory(data) {
@@ -96,43 +215,33 @@ service cloud.firestore {
     }
 
     function isValidBudget(data) {
+      // Formato real do cliente: category/amount/month (o validador
+      // antigo pedia categoryId/limit, que o app nunca gravou).
       return data.userId is string && data.userId == request.auth.uid &&
-        data.categoryId is string && data.categoryId.size() > 0 &&
-        data.limit is number && data.limit >= 0 &&
-        data.month is string && data.month.matches('^[0-9]{4}-[0-9]{2}$') &&
-        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp);
+        data.category is string && data.category.size() > 0 && data.category.size() <= 120 &&
+        data.amount is number && data.amount >= 0 &&
+        data.month is string && data.month.matches('^[0-9]{4}-(0[1-9]|1[0-2])$') &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
+        optWriteTs(data, 'updatedAt') && optWriteTs(data, 'deletedAt');
     }
 
-    function optNum(data, field) {
-      return !(field in data) || data[field] == null || data[field] is number;
-    }
-    function optStr(data, field) {
-      return !(field in data) || data[field] == null || data[field] is string;
-    }
-    function optBool(data, field) {
-      return !(field in data) || data[field] == null || data[field] is bool;
-    }
-    function optTs(data, field) {
-      return !(field in data) || data[field] == null || data[field] is timestamp;
-    }
-
-    // Carimbo de escrita não pode ir para o futuro: updatedAt futuro
-    // envenena o cursor de watermark do cliente (toda escrita real
-    // seguinte ficaria <= cursor e invisível). serverTimestamp()
-    // resolve para request.time; 5 min de tolerância cobre relógio de
-    // cliente levemente adiantado (Timestamp.now()) e é a mesma folga
-    // do teto anti-futuro em src/services/investmentCache.ts.
-    // Ausente/null continua válido: documento legado sem updatedAt e
-    // update parcial de cliente antigo não quebram — só não podem
-    // GRAVAR um carimbo futuro. Documento já envenenado só volta a
-    // ser editável regravando updatedAt são (o app sempre grava
-    // serverTimestamp()), o que também cura o cursor dos clientes.
-    // Admin SDK (API v1) ignora rules; lá quem protege é o teto do
-    // cliente. Vale só para investimentos/operações (watermark).
-    function optWriteTs(data, field) {
-      return !(field in data) || data[field] == null ||
-        (data[field] is timestamp &&
-         data[field] <= request.time + duration.value(5, 'm'));
+    // Documento resumo por usuário (userSummaries/{uid}): agregados em
+    // centavos atualizados por delta nas escritas do cliente e
+    // reconstruídos na reconciliação. Só o dono autorizado; mapas com
+    // teto de contas para não virar depósito arbitrário.
+    function isValidUserSummary(data) {
+      return data.keys().hasOnly(['userId', 'version', 'revision', 'totals',
+          'byAccount', 'accounts', 'balanceDays', 'updatedAt', 'reconciledAt']) &&
+        data.userId == request.auth.uid &&
+        data.version == 1 &&
+        data.revision is int && data.revision >= 0 &&
+        data.totals is map && data.totals.size() <= 10 &&
+        data.byAccount is map && data.byAccount.size() <= 200 &&
+        data.accounts is map && data.accounts.size() <= 200 &&
+        data.balanceDays is map && data.balanceDays.size() <= 200 &&
+        optWriteTs(data, 'updatedAt') &&
+        (!('reconciledAt' in data) || data.reconciledAt == null ||
+          data.reconciledAt is timestamp);
     }
 
     function isValidFixedIncomeConfig(data) {
@@ -291,11 +400,13 @@ service cloud.firestore {
 
     match /users/{userId} {
       allow read: if (isOwner(userId) || isAdmin()) && isAuthorized();
-      allow create: if isOwner(userId) && isValidUser(request.resource.data) &&
+      allow create: if isOwner(userId) && isAuthorized() &&
+        isValidUserCreate(request.resource.data) &&
         (!('role' in request.resource.data) || request.resource.data.role == 'user' || isAdmin());
-      allow update: if isOwner(userId) && isValidUser(request.resource.data) &&
+      allow update: if isOwner(userId) && isAuthorized() &&
+        isValidUserUpdate() &&
         (!('role' in request.resource.data) || request.resource.data.role == resource.data.get('role', 'user') || isAdmin());
-      allow delete: if isAdmin();
+      allow delete: if isAdmin() && isAuthorized();
     }
 
     match /accounts/{accountId} {
@@ -363,6 +474,15 @@ service cloud.firestore {
         isValidUserSettingsUpdate();
       // Delete do dono sempre (request.resource é null no delete:
       // validar o documento novo aqui travaria a exclusão).
+      allow delete: if isOwner(userId) && isAuthorized();
+    }
+
+    match /userSummaries/{userId} {
+      allow read: if isOwner(userId) && isAuthorized();
+      allow create: if isOwner(userId) && isAuthorized() &&
+        isValidUserSummary(request.resource.data);
+      allow update: if isOwner(userId) && isAuthorized() &&
+        isValidUserSummary(request.resource.data);
       allow delete: if isOwner(userId) && isAuthorized();
     }
 

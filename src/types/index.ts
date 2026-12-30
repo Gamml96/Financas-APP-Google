@@ -34,6 +34,10 @@ export interface Transaction {
   invoiceDueDate?: string | null;
   createdAt: DateField;
   splits?: TransactionSplit[] | null;
+  /** Carimbo de escrita (serverTimestamp) do watermark; ausente em legado. */
+  updatedAt?: DateField | null;
+  /** Tombstone: excluído logicamente; fora da tela/cache, avança o cursor. */
+  deletedAt?: DateField | null;
 }
 
 /** Linha consolidada da lista compacta (fatura agrupada por vencimento/conta). */
@@ -80,6 +84,8 @@ export interface Budget {
   amount: number;
   month: string;
   createdAt: DateField;
+  updatedAt?: DateField | null;
+  deletedAt?: DateField | null;
 }
 
 export interface UserProfile {
@@ -87,6 +93,11 @@ export interface UserProfile {
   email?: string | null;
   reminderDaysBefore?: number;
   reminderTime?: string;
+  pushEnabled?: boolean;
+  pushSubscriptions?: Record<
+    string,
+    { endpoint?: string; keys?: { p256dh?: string; auth?: string } } | null
+  >;
   [key: string]: unknown;
 }
 
@@ -136,6 +147,9 @@ export type TransactionPayload = Record<string, unknown> & {
   dueDate?: Timestamp;
   isPaid?: boolean;
   paidAt?: Timestamp | null;
+  /** serverTimestamp() nas escritas do cliente (watermark). */
+  updatedAt?: unknown;
+  deletedAt?: unknown;
 };
 
 export type AccountInput = Omit<Account, 'id' | 'createdAt' | 'userId'>;

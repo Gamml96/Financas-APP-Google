@@ -1,22 +1,33 @@
 import { Timestamp } from '../firebase';
 import { calculateDueDate } from '../services/dueDate';
 import { type SpreadsheetRow, downloadSpreadsheetTemplate, parseSpreadsheet } from '../services/spreadsheet';
+import { estimateSpreadsheetImport } from '../services/spreadsheetImport';
+import { assessUserQuotaBudget, estimateTransactionImportQuota, type QuotaUsage } from '../services/quota';
 import { type Account, type Category, type ImportedTransaction } from '../types';
 import { format } from 'date-fns';
 import { Download, RefreshCcw } from 'lucide-react';
 import React from 'react';
 import { useState } from 'react';
 
-export function ImportModal({ accounts, categories, onImport, onCancel }: { 
-  accounts: Account[], 
-  categories: Category[], 
+export function ImportModal({ accounts, categories, onImport, onCancel, quotaUsage = { reads: 0, writes: 0 } }: {
+  accounts: Account[],
+  categories: Category[],
   onImport: (transactions: ImportedTransaction[]) => Promise<void>,
-  onCancel: () => void 
+  onCancel: () => void,
+  /** Uso estimado de cota hoje neste aparelho (orçamento por usuário). */
+  quotaUsage?: QuotaUsage
 }) {
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<SpreadsheetRow[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmedEstimate, setConfirmedEstimate] = useState(false);
+  const estimate = estimateSpreadsheetImport(preview.length);
+  const quotaAssessment = assessUserQuotaBudget(
+    quotaUsage,
+    estimateTransactionImportQuota(estimate.maxWrites)
+  );
+  const needsConfirmation = estimate.requiresConfirmation || quotaAssessment.requiresConfirmation;
 
   const downloadTemplate = async () => {
     const templateData = [
@@ -45,6 +56,7 @@ export function ImportModal({ accounts, categories, onImport, onCancel }: {
     const selectedFile = e.target.files?.[0];
     if (selectedFile) {
       setFile(selectedFile);
+      setConfirmedEstimate(false);
       processFile(selectedFile);
     }
   };
@@ -91,6 +103,21 @@ export function ImportModal({ accounts, categories, onImport, onCancel }: {
 
   const handleConfirmImport = async () => {
     if (preview.length === 0) return;
+    if (estimate.exceedsCap) {
+      setError(
+        `A planilha tem ${estimate.rows} linhas e o limite por importação é ${estimate.maxRows}. ` +
+          'Divida o arquivo em partes menores e importe uma de cada vez (linhas repetidas são deduplicadas).'
+      );
+      return;
+    }
+    if (needsConfirmation && !confirmedEstimate) {
+      setError(
+        quotaAssessment.requiresConfirmation
+          ? quotaAssessment.message
+          : `Importação grande: confirme a estimativa de até ${estimate.maxWrites} escritas antes de continuar.`
+      );
+      return;
+    }
     if (accounts.length === 0) {
       setError("Você precisa criar pelo menos uma conta antes de importar transações.");
       return;
@@ -152,7 +179,7 @@ export function ImportModal({ accounts, categories, onImport, onCancel }: {
         const rawAmount = getRowValue(row, ['valor', 'amount', 'preço', 'price', 'total']) || '0';
         const amount = typeof rawAmount === 'number' ? rawAmount : parseFloat(String(rawAmount).replace(/[R$\s]/g, '').replace(',', '.'));
         
-        if (isNaN(amount)) {
+        if (isNaN(amount) || amount === 0) {
           throw new Error(`Valor inválido na linha ${index + 1}: ${rawAmount}`);
         }
 
@@ -268,6 +295,37 @@ export function ImportModal({ accounts, categories, onImport, onCancel }: {
             </table>
             {preview.length > 5 && <p className="p-2 text-center text-xs text-slate-400 dark:text-slate-500">E mais {preview.length - 5} linhas...</p>}
           </div>
+          <div className="p-3 bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 rounded-xl text-sm text-slate-600 dark:text-slate-300 space-y-2">
+            <p>
+              Estimativa: até <strong>{estimate.maxWrites}</strong> lançamento(s) gravado(s)
+              em {estimate.batches} lote(s) de até 400. Linhas que já existem são
+              deduplicadas e não contam como escrita nova.
+              Limite por importação: {estimate.maxRows} linhas.
+            </p>
+            <p className={quotaAssessment.level === 'ok' ? undefined : 'text-amber-600 dark:text-amber-400 font-medium'}>
+              {quotaAssessment.message}
+            </p>
+            {estimate.exceedsCap && (
+              <p className="text-rose-600 dark:text-rose-400 font-medium">
+                Arquivo acima do limite: divida em partes de até {estimate.maxRows} linhas.
+              </p>
+            )}
+            {needsConfirmation && !estimate.exceedsCap && (
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmedEstimate}
+                  onChange={(e) => setConfirmedEstimate(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  Confirmo importar até {estimate.maxWrites} lançamentos
+                  ({estimate.batches} lotes, ~{quotaAssessment.estimate.writes} escritas e
+                  ~{quotaAssessment.estimate.estimatedReads} leituras estimadas) nesta importação.
+                </span>
+              </label>
+            )}
+          </div>
         </div>
       )}
 
@@ -280,7 +338,7 @@ export function ImportModal({ accounts, categories, onImport, onCancel }: {
         </button>
         <button
           onClick={handleConfirmImport}
-          disabled={isProcessing || preview.length === 0}
+          disabled={isProcessing || preview.length === 0 || estimate.exceedsCap || (needsConfirmation && !confirmedEstimate)}
           className="flex-1 py-3 bg-indigo-600 text-white rounded-xl font-semibold hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-100 dark:shadow-none disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {isProcessing ? 'Importando...' : 'Confirmar Importação'}

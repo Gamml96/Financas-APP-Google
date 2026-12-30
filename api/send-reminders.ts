@@ -47,6 +47,7 @@ import {
 } from './_lib/reminders.js';
 import type { ReminderDoc, StoredSubscription } from './_lib/reminders.js';
 import {
+  ADMIN_EMAIL,
   SessionAuthError,
   assertServerFirestoreProject,
 } from './_lib/sessionAuth.js';
@@ -227,21 +228,75 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const now = new Date();
   const { hour, minute } = getZonedParts(now, TZ);
 
-  // 1) Só `users`: quem pode receber nesta execução? Na maioria das horas
-  // (antes do horário configurado, ou depois do push do dia) ninguém pode,
-  // e a execução termina aqui sem ler lançamento nenhum.
-  const usersSnap = await db.collection('users').get();
+  // 1) Só `users` COM assinatura de push: quem pode receber nesta
+  // execução? Antes era scan integral da coleção de hora em hora (24U
+  // leituras/dia; U=1.000 usuários => 24 mil/dia, metade da cota) mesmo
+  // para quem nunca ativou push. `!= null` usa o índice de campo único
+  // (por isso pushSubscriptions NÃO ganha isenção em firestore.indexes)
+  // e exclui quem não tem o campo — sem migração/backfill. select()
+  // projeta só os campos da elegibilidade (não muda a contagem de
+  // leituras, corta o payload de perfis com mapa de assinaturas).
+  // Na maioria das horas (antes do horário configurado, ou depois do
+  // push do dia) ninguém pode, e a execução termina aqui sem ler
+  // lançamento nenhum.
+  const usersSnap = await db
+    .collection('users')
+    .where('pushSubscriptions', '!=', null)
+    .select(
+      'email',
+      'pushSubscriptions',
+      'reminderTime',
+      'reminderDaysBefore',
+      'snoozeUntil',
+      'lastPushDate',
+      'lastReminderCheckDate'
+    )
+    .get();
   const userDocs: ReminderDoc[] = usersSnap.docs.map((doc) => ({
     id: doc.id,
     data: doc.data(),
   }));
-  const { eligible, users, skipped, today } = eligibleUsers(userDocs, now);
+  const { eligible: eligibleBeforeWhitelist, users, skipped, today, expiredSnoozeIds } =
+    eligibleUsers(userDocs, now);
   const userRefs = new Map(usersSnap.docs.map((doc) => [doc.id, doc.ref]));
+  // Fora da whitelist não recebe push — e a assinatura é limpa para
+  // não voltar a ser lida toda hora. Admin dispensa a lista.
+  const emailByUid = new Map(
+    userDocs.map((doc) => [doc.id, String(doc.data?.email || '').toLowerCase()])
+  );
+  const toCheck = eligibleBeforeWhitelist.filter(
+    (user) => emailByUid.get(user.id) && emailByUid.get(user.id) !== ADMIN_EMAIL
+  );
+  const allowedSnaps = toCheck.length
+    ? await db.getAll(
+        ...toCheck.map((user) =>
+          db.collection('allowed_users').doc(emailByUid.get(user.id) as string)
+        )
+      )
+    : [];
+  const allowedUids = new Set(
+    toCheck.filter((_, index) => allowedSnaps[index]?.exists).map((user) => user.id)
+  );
+  const eligible = eligibleBeforeWhitelist.filter((user) => {
+    const email = emailByUid.get(user.id);
+    return !email || email === ADMIN_EMAIL || allowedUids.has(user.id);
+  });
+  const removedFromWhitelist = eligibleBeforeWhitelist.filter(
+    (user) => !eligible.includes(user)
+  );
+  if (!isDry && removedFromWhitelist.length) {
+    await Promise.allSettled(
+      removedFromWhitelist.map((user) =>
+        userRefs.get(user.id)?.update({ pushSubscriptions: null })
+      )
+    );
+  }
 
   const summary = {
     date: today,
     localTime: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
     users,
+    checkedNoBills: 0,
     notified: 0,
     sent: 0,
     removed: 0,
@@ -256,29 +311,55 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     items: Array<{ kind: string; description: string; amount: number; due: string; transactions: number }>;
   }> = [];
 
+  // Snooze vencido em dia anterior expirou: limpa uma vez (1 escrita)
+  // para não ficar liberando elegibilidade nem sujando o perfil.
+  // Dry-run não escreve nada.
+  if (!isDry && expiredSnoozeIds.length) {
+    await Promise.allSettled(
+      expiredSnoozeIds.map((uid) =>
+        userRefs.get(uid)?.update({ snoozeUntil: null })
+      )
+    );
+  }
+
   if (!eligible.length) {
     return res.status(200).json({ ok: true, ...summary, ...(isDry ? { dryRun } : {}) });
   }
 
-  // 2) Só a janela do lembrete: lançamentos com vencimento entre hoje e o
-  // maior antecedência configurada, mais os pagamentos das faturas dessa
-  // janela (pelo invoiceDueDate — o pagamento pode ter sido feito antes).
-  // Índices de campo único são automáticos no Firestore.
+  // 2) Só a janela do lembrete E só dos usuários elegíveis: lançamentos
+  // com vencimento entre hoje e a maior antecedência configurada, mais
+  // os pagamentos das faturas dessa janela (pelo invoiceDueDate — o
+  // pagamento pode ter sido feito antes). Sem o filtro por userId, a
+  // janela lia os lançamentos de TODOS os usuários (inclusive quem não
+  // recebe push) a cada execução com alguém elegível. `in` aceita até
+  // 30 valores: fatia os elegíveis. Índices compostos
+  // transactions(userId,dueDate) e (userId,invoiceDueDate) no repo.
   const queryWindow = reminderWindow(today, eligible);
   const txRef = db.collection('transactions');
-  const [dueSnap, paymentSnap] = await Promise.all([
-    txRef
-      .where('dueDate', '>=', Timestamp.fromDate(queryWindow.start))
-      .where('dueDate', '<', Timestamp.fromDate(queryWindow.end))
-      .get(),
-    txRef
-      .where('invoiceDueDate', '>=', today)
-      .where('invoiceDueDate', '<', queryWindow.endDay)
-      .get(),
-  ]);
+  const eligibleIds = eligible.map((user) => user.id);
+  const idChunks: string[][] = [];
+  for (let i = 0; i < eligibleIds.length; i += 30) {
+    idChunks.push(eligibleIds.slice(i, i + 30));
+  }
+  const txSnaps = await Promise.all(
+    idChunks.flatMap((ids) => [
+      txRef
+        .where('userId', 'in', ids)
+        .where('dueDate', '>=', Timestamp.fromDate(queryWindow.start))
+        .where('dueDate', '<', Timestamp.fromDate(queryWindow.end))
+        .get(),
+      txRef
+        .where('userId', 'in', ids)
+        .where('invoiceDueDate', '>=', today)
+        .where('invoiceDueDate', '<', queryWindow.endDay)
+        .get(),
+    ])
+  );
   const txById = new Map<string, ReminderDoc>();
-  for (const doc of [...dueSnap.docs, ...paymentSnap.docs]) {
-    if (!txById.has(doc.id)) txById.set(doc.id, { id: doc.id, data: doc.data() });
+  for (const snap of txSnaps) {
+    for (const doc of snap.docs) {
+      if (!txById.has(doc.id)) txById.set(doc.id, { id: doc.id, data: doc.data() });
+    }
   }
   const txDocs = [...txById.values()];
 
@@ -316,6 +397,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     if (!bills.length) {
       summary.skipped += 1;
+      summary.checkedNoBills += 1;
+      // Marca verificado hoje (1 escrita): sem isso, o cron de hora em
+      // hora reconsultava a janela de lançamentos o dia inteiro para
+      // quem não tinha conta nenhuma a vencer. Um snooze novo ainda
+      // libera nova verificação/envio no mesmo dia. Dry-run não grava.
+      if (!isDry) {
+        try {
+          await userRefs.get(user.id)!.update({
+            lastReminderCheckDate: today,
+            ...(user.snoozeDue ? { snoozeUntil: null } : {}),
+          });
+        } catch (error) {
+          // Falhar a marcação não pode derrubar o cron para os demais;
+          // na próxima hora ele tenta de novo.
+          console.error('Falha ao marcar lembrete verificado:', error);
+        }
+      }
       continue;
     }
 
@@ -390,6 +488,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       await userRefs.get(user.id)!.update({
         lastPushDate: today,
         lastPushAt: Timestamp.now(),
+        lastReminderCheckDate: today,
         snoozeUntil: null,
       });
     }
