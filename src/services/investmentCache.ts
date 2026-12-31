@@ -7,7 +7,7 @@
  *    sincronização completa, o listener de cada coleção
  *    (`investments`/`investmentOperations`) ouve só
  *    `where('userId','==',uid) + orderBy('updatedAt') +
- *    orderBy(documentId()) + startAfter(cursor.updatedAt, doc(db, coleção, cursor.docId))`.
+ *    orderBy(documentId()) + startAfter(cursor.updatedAt, cursor.docId)`.
  *    O cursor é o par (`updatedAt`, docId) do documento confirmado pelo
  *    servidor mais adiante nessa ordem, salvo por usuário/coleção junto
  *    do cache local. Sem folga/overlap: documento no mesmo instante do

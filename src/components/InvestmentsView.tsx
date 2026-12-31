@@ -761,7 +761,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
           ? query(
               collection(db, firestoreCollection),
               where('userId', '==', userId),
-              ...watermarkQueryConstraints(db, firestoreCollection, runtime.cursor)
+              ...watermarkQueryConstraints(runtime.cursor)
             )
           : query(collection(db, firestoreCollection), where('userId', '==', userId));
 
