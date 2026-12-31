@@ -1,7 +1,7 @@
 ---
 name: vidi-financas
 description: Use o Vidi (Finanças APP) pela API v1 — lançar despesas/receitas, consultar saldos e vencimentos, registrar pagamento de fatura, marcar débitos como pagos/abertos e gerenciar contas, categorias e investimentos, sempre confirmando com o usuário antes de gravar.
-version: 2026-12-30
+version: 2026-12-31
 ---
 
 # Vidi — Finanças APP (skill para assistentes)
@@ -304,6 +304,23 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   liquidação da ação (tabela clássica sobre o volume total exercido
   nela), fatiada entre as séries liquidadas; sem corretora a taxa
   estimada é zero, com aviso no DARF.
+- **Corretoras/taxas:** `GET /brokers` lista a configuração de
+  **Ajustes → Corretoras e taxas** (escopo `investments:read`);
+  `PUT /brokers` com `{ "brokers": [ { "id", "name", "equityFee",
+  "optionFee", "exerciseFee", "exerciseFeeMode": "fixed"|"bovespa_classic",
+  "dayTradeFee" } ] }` substitui a lista inteira (escopo
+  `investments:update`; item inválido/duplicado é `400` sem gravar).
+  `POST /brokers/resolve` com `{ "institutions": ["BANCO BTG PACTUAL S/A"] }`
+  devolve `brokerIdByInstitution` (chave = instituição normalizada, sem
+  acento/caixa) criando a base que faltar — mesma regra da importação
+  B3 no app, que grava o `brokerId` automático por linha a partir da
+  instituição do extrato: BTG/Necton R$ 1,50 em tudo (exercício fixo);
+  Clear, Genial, XP, C6 e Itaú zeradas com exercício pela tabela
+  clássica Bovespa; instituição desconhecida zerada/tabela com o nome
+  do extrato; corretora já configurada é reutilizada sem sobrescrever
+  taxas; no teto de 12 corretoras o valor vem `null` (sem vínculo,
+  taxa estimada zero). Confirme com o usuário antes de `PUT`/`resolve` que crie base,
+  e nunca invente taxa que ele não confirmou.
 - **Resposta enxuta ao criar operação:** `POST /investments/:id/operations`
   devolve por padrão só `{ operation, warnings: [] }` (mais `duplicate: true`
   quando o `externalId` já existia) — **sem** o objeto `investment` completo.

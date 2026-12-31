@@ -327,3 +327,138 @@ export function parseBrokerFeeInput(raw: string): number | null {
 export function formatBrokerFeeInput(value: number): string {
   return value.toFixed(2).replace('.', ',');
 }
+
+/**
+ * Instituição do extrato B3 -> corretora configurada.
+ *
+ * A importação grava `brokerId` por linha: a instituição de cada
+ * movimentação manda, não uma escolha única por arquivo. Corretora
+ * conhecida que ainda não existe na configuração é criada com a base
+ * combinada (BTG R$ 1,50 em tudo, exercício fixo; Clear/Genial/XP/C6/
+ * Itaú zeradas com exercício pela tabela clássica Bovespa — taxa que o
+ * usuário não confirmou não é inventada, ele ajusta em Ajustes).
+ * Instituição desconhecida também vira corretora zerada/tabela, com o
+ * nome do extrato, para o vínculo não se perder. Quem já configurou
+ * (ex.: "BTG/Necton" com outro id/taxas) é reutilizado, nunca duplicado
+ * nem sobrescrito.
+ */
+const KNOWN_BROKERS: Array<{
+  key: string;
+  pattern: RegExp;
+  config: BrokerFeeConfig;
+}> = [
+  {
+    key: 'btg',
+    pattern: /\b(btg|necton)\b/,
+    config: { id: 'btg', name: 'BTG Pactual', equityFee: 1.5, optionFee: 1.5, exerciseFee: 1.5, exerciseFeeMode: 'fixed', dayTradeFee: 1.5 },
+  },
+  {
+    key: 'clear',
+    pattern: /\bclear\b/,
+    config: { id: 'clear', name: 'Clear', equityFee: 0, optionFee: 0, exerciseFee: 0, exerciseFeeMode: 'bovespa_classic', dayTradeFee: 0 },
+  },
+  {
+    key: 'genial',
+    pattern: /\bgenial\b/,
+    config: { id: 'genial', name: 'Genial', equityFee: 0, optionFee: 0, exerciseFee: 0, exerciseFeeMode: 'bovespa_classic', dayTradeFee: 0 },
+  },
+  {
+    key: 'xp',
+    pattern: /\bxp\b/,
+    config: { id: 'xp', name: 'XP Investimentos', equityFee: 0, optionFee: 0, exerciseFee: 0, exerciseFeeMode: 'bovespa_classic', dayTradeFee: 0 },
+  },
+  {
+    key: 'c6',
+    pattern: /\bc6\b/,
+    config: { id: 'c6', name: 'C6 Bank', equityFee: 0, optionFee: 0, exerciseFee: 0, exerciseFeeMode: 'bovespa_classic', dayTradeFee: 0 },
+  },
+  {
+    key: 'itau',
+    pattern: /\bitau\b/,
+    config: { id: 'itau', name: 'Itaú', equityFee: 0, optionFee: 0, exerciseFee: 0, exerciseFeeMode: 'bovespa_classic', dayTradeFee: 0 },
+  },
+];
+
+/** Nome comparável: sem acento/caixa/pontuação ("BANCO BTG PACTUAL S/A" -> "banco btg pactual s a"). */
+export function normalizeInstitutionName(value: unknown): string {
+  return String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+function knownBrokerFor(normalized: string) {
+  return KNOWN_BROKERS.find((known) => known.pattern.test(normalized)) || null;
+}
+
+export interface ResolvedInstitutionBrokers {
+  /** Lista completa para gravar em `userSettings.brokerFees` (existentes + criadas). */
+  brokers: BrokerFeeConfig[];
+  /** Só as criadas agora (vazio = nada a gravar em Ajustes). */
+  created: BrokerFeeConfig[];
+  /** Instituição normalizada -> brokerId (null quando não coube no teto). */
+  brokerIdByInstitution: Record<string, string | null>;
+}
+
+export function resolveBrokersForInstitutions(
+  existing: BrokerFeeConfig[],
+  institutions: Iterable<string | null | undefined>
+): ResolvedInstitutionBrokers {
+  const brokers = [...existing];
+  const created: BrokerFeeConfig[] = [];
+  const brokerIdByInstitution: Record<string, string | null> = {};
+  const findExisting = (normalized: string, knownKey: string | null) =>
+    brokers.find((broker) => {
+      const brokerNormalized = normalizeInstitutionName(`${broker.id} ${broker.name}`);
+      if (knownKey) return knownBrokerFor(brokerNormalized)?.key === knownKey;
+      return normalizeInstitutionName(broker.name) === normalized;
+    }) || null;
+
+  for (const raw of institutions) {
+    const normalized = normalizeInstitutionName(raw);
+    if (!normalized || normalized in brokerIdByInstitution) continue;
+    const known = knownBrokerFor(normalized);
+    const match = findExisting(normalized, known?.key ?? null);
+    if (match) {
+      brokerIdByInstitution[normalized] = match.id;
+      continue;
+    }
+    if (brokers.length >= MAX_BROKERS) {
+      // Teto de corretoras: não cria nem inventa vínculo; a linha cai
+      // no fallback manual/sem corretora e o DARF avisa taxa zero.
+      brokerIdByInstitution[normalized] = null;
+      continue;
+    }
+    const base: BrokerFeeConfig = known
+      ? { ...known.config }
+      : {
+          id: brokerIdFromName(String(raw).trim()),
+          name: String(raw).trim().slice(0, 60),
+          equityFee: 0,
+          optionFee: 0,
+          exerciseFee: 0,
+          exerciseFeeMode: 'bovespa_classic',
+          dayTradeFee: 0,
+        };
+    base.id = brokerIdFromName(base.id, brokers.map((broker) => broker.id));
+    if (brokers.some((broker) => broker.name.toLocaleLowerCase('pt-BR') === base.name.toLocaleLowerCase('pt-BR'))) {
+      base.name = `${base.name} (B3)`.slice(0, 60);
+    }
+    brokers.push(base);
+    created.push(base);
+    brokerIdByInstitution[normalized] = base.id;
+  }
+  return { brokers, created, brokerIdByInstitution };
+}
+
+/** brokerId de uma linha do extrato a partir da resolução acima. */
+export function brokerIdForInstitution(
+  resolved: ResolvedInstitutionBrokers,
+  institution: string | null | undefined
+): string | null {
+  const normalized = normalizeInstitutionName(institution);
+  return normalized ? resolved.brokerIdByInstitution[normalized] ?? null : null;
+}

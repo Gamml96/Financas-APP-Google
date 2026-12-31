@@ -36,7 +36,7 @@ interface B3ImportModalProps {
   onClose: () => void;
   /** Corretoras configuradas em Ajustes (taxa estimada no DARF). */
   brokers?: BrokerFeeConfig[];
-  /** Última corretora usada: sugestão inicial, confirmada por arquivo. */
+  /** Última corretora usada: fallback manual p/ linha sem instituição. */
   defaultBrokerId?: string | null;
   /** Falha ao carregar as corretoras (aviso próprio, ≠ nenhuma cadastrada) */
   brokersError?: string | null;
@@ -45,7 +45,7 @@ interface B3ImportModalProps {
     proposals: B3Proposal[],
     onProgress?: (written: number, total: number) => void,
     initialPositions?: Record<string, B3InitialPosition>,
-    brokerId?: string | null
+    fallbackBrokerId?: string | null
   ) => Promise<void>;
 }
 
@@ -174,7 +174,8 @@ export function B3ImportModal({
   const [savingProgress, setSavingProgress] = useState<string | null>(null);
   const [filters, setFilters] = useState<B3ProposalFilters>(B3_ALL_FILTERS);
   const [reconstruction, setReconstruction] = useState(false);
-  // Corretora deste arquivo: perguntada a cada arquivo carregado.
+  // Fallback manual: só vale para linha sem instituição no extrato.
+  // A corretora de cada linha vem automática da instituição dela.
   const [brokerId, setBrokerId] = useState(defaultBrokerId ?? '');
   const [initialPositions, setInitialPositions] = useState<Record<string, B3InitialPosition>>({});
 
@@ -209,7 +210,7 @@ export function B3ImportModal({
         return;
       }
       setFileName(file.name);
-      // Novo arquivo, nova pergunta: volta à sugestão (última usada).
+      // Novo arquivo: fallback volta à sugestão (última usada).
       setBrokerId(defaultBrokerId ?? '');
       setFilters(B3_ALL_FILTERS);
       setProposals(built);
@@ -368,7 +369,7 @@ export function B3ImportModal({
                   htmlFor="b3-broker"
                   className="block text-xs font-bold text-slate-800 dark:text-slate-100"
                 >
-                  Corretora deste arquivo
+                  Corretora automática por linha do extrato
                 </label>
                 <select
                   id="b3-broker"
@@ -384,18 +385,13 @@ export function B3ImportModal({
                   ))}
                 </select>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Vale para as compras/vendas/opções aprovadas deste arquivo e define a taxa
-                  estimada no IR/DARF.
-                  {institutions.length > 0
-                    ? ` Instituição no extrato: ${institutions.join(', ')}.`
-                    : ''}
-                  {brokersError
-                    ? ` ${brokersError}`
-                    : brokers.length === 0
-                      ? ' Nenhuma corretora cadastrada: cadastre as taxas em Ajustes → Corretoras e taxas.'
-                      : defaultBrokerId && brokerId === defaultBrokerId
-                        ? ' Sugestão: última corretora usada — confira antes de aprovar.'
-                        : ''}
+                  Cada compra/venda/opção aprovada recebe a corretora da instituição da
+                  própria linha{institutions.length > 0 ? ` (${institutions.join(', ')})` : ''},
+                  cadastrando a base em Ajustes se ela ainda não existir (BTG R$ 1,50;
+                  demais zeradas com exercício pela tabela clássica — ajuste as taxas em
+                  Ajustes → Corretoras e taxas). O seletor acima é só fallback manual para
+                  linha sem instituição.
+                  {brokersError ? ` ${brokersError}` : ''}
                 </p>
               </div>
               <div className="flex items-center gap-2 text-xs">

@@ -11,6 +11,7 @@
  */
 
 import { db, doc, onSnapshot, setDoc } from '../firebase';
+import { getDocFromServer } from 'firebase/firestore';
 import {
   createUserSettingsStore,
   type UserSettingsData,
@@ -58,4 +59,16 @@ export async function updateUserSettings(
   payload: Record<string, unknown>
 ): Promise<void> {
   await setDoc(doc(db, 'userSettings', uid), payload, { merge: true });
+}
+
+/**
+ * Leitura fresca (servidor, 1 leitura) para mesclar sem sobrescrever
+ * o que outro aparelho gravou — ex.: criar corretora faltante na
+ * importação B3 a partir da lista atual, não da cacheada na tela.
+ */
+export async function loadUserSettingsFromServer(
+  uid: string
+): Promise<UserSettingsData | null> {
+  const snap = await getDocFromServer(doc(db, 'userSettings', uid));
+  return snap.exists() ? (snap.data() as UserSettingsData) : null;
 }
