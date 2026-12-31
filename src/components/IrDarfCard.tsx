@@ -23,6 +23,8 @@ interface Props {
   brokers?: BrokerFeeConfig[];
   /** Falha ao carregar as corretoras: taxas podem estar zeradas/desatualizadas. */
   brokersError?: string | null;
+  /** Corretoras só do cache local: taxas podem estar zeradas/velhas. */
+  brokersStale?: boolean;
   formatCurrency: (v: number) => string;
   /**
    * Ativos/operações confirmados pelo servidor (e online). Sem isso a
@@ -39,7 +41,7 @@ const monthLabel = (month: string) => {
 };
 const dateLabel = (iso: string) => iso.split('-').reverse().join('/');
 
-export default function IrDarfCard({ userId, assets, operations, brokers = [], brokersError = null, formatCurrency, isDataSynced }: Props) {
+export default function IrDarfCard({ userId, assets, operations, brokers = [], brokersError = null, brokersStale = false, formatCurrency, isDataSynced }: Props) {
   const months = useMemo(
     () => computeTaxMonths(assets, operations, undefined, brokers),
     [assets, operations, brokers]
@@ -77,7 +79,7 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], b
   const togglePaid = async (month: string) => {
     // Apuração ou marcações sobre cache velho: o valor/mês pode não
     // ser o atual. Avisa antes de gravar; cancelar não muda nada.
-    if (!isDataSynced || !paidFromServer) {
+    if (!isDataSynced || !paidFromServer || brokersStale) {
       const confirmed = window.confirm(
         'Seus investimentos ainda não sincronizaram com o servidor — esta apuração de IR/DARF pode estar sobre a cópia salva neste aparelho, possivelmente desatualizada. Marcar/desmarcar o DARF como pago mesmo assim?'
       );
@@ -139,6 +141,13 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], b
         {paidError && <p className="text-xs text-rose-600 dark:text-rose-400 mb-2">{paidError}</p>}
         {brokersError && (
           <p className="text-xs text-amber-700 dark:text-amber-300 mb-2">{brokersError}</p>
+        )}
+        {brokersStale && (
+          <p className="text-xs text-amber-700 dark:text-amber-300 mb-2">
+            Corretoras ainda sincronizando com o servidor — a lista de taxas pode estar vazia
+            ou desatualizada neste aparelho e o DARF pode estar calculado com taxa zero.
+            Confira os valores antes de pagar/marcar como pago.
+          </p>
         )}
         {(!isDataSynced || !paidFromServer) && (
           <p className="text-xs text-amber-700 dark:text-amber-300 mb-2">

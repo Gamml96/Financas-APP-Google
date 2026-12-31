@@ -468,6 +468,9 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
   const storedLastBrokerIdRef = useRef<string | null>(null);
   // Falha ao carregar corretoras: aviso próprio (≠ nenhuma cadastrada).
   const [brokersLoadError, setBrokersLoadError] = useState<string | null>(null);
+  // Corretoras só do cache local: lista pode estar vazia/velha e o
+  // DARF calcularia taxa zero como se fosse verdade — avisa stale.
+  const [brokersStale, setBrokersStale] = useState(false);
   useEffect(() => {
     // Store singleton de userSettings: mesmo listener do App/Ajustes,
     // seletor só acorda quando corretoras/última usada mudam.
@@ -482,6 +485,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
       }
       if (!selected.loaded) return;
       setBrokers(normalizeBrokerFees(selected.brokerFees));
+      setBrokersStale(selected.fromCache);
       storedLastBrokerIdRef.current = selected.lastBrokerId;
       setStoredLastBrokerId(storedLastBrokerIdRef.current);
       setBrokersLoadError(null);
@@ -2314,7 +2318,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
             <span>{cacheNotice}</span>
           </div>
         )}
-        <IrDarfCard userId={userId} assets={assets} operations={operations} brokers={brokers} brokersError={brokersLoadError} formatCurrency={formatCurrency} isDataSynced={bothCollectionsSynced} />
+        <IrDarfCard userId={userId} assets={assets} operations={operations} brokers={brokers} brokersError={brokersLoadError} brokersStale={brokersStale} formatCurrency={formatCurrency} isDataSynced={bothCollectionsSynced} />
       </div>
     );
   }

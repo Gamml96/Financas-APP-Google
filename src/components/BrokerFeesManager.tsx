@@ -74,6 +74,13 @@ export function BrokerFeesManager() {
   // trava o salvar: gravar por cima apagaria as corretoras salvas.
   const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Snapshot só de cache: pode ser cópia velha (vazia ou parcial —
+  // corretoras criadas via API/outro aparelho não estão nela). Lista
+  // vazia mostra "sincronizando" em vez de "nenhuma cadastrada"; em
+  // qualquer cache o salvar trava, porque gravar o array inteiro por
+  // cima apagaria corretoras que só existem no servidor.
+  const [brokersFromCache, setBrokersFromCache] = useState(false);
+  const [cacheListEmpty, setCacheListEmpty] = useState(false);
   const dirtyRef = useRef(false);
   const lastBrokerIdRef = useRef<string | null>(null);
 
@@ -97,9 +104,12 @@ export function BrokerFeesManager() {
       }
       if (!selected.loaded) return;
       lastBrokerIdRef.current = selected.lastBrokerId;
+      const brokers = normalizeBrokerFees(selected.brokerFees);
+      setBrokersFromCache(selected.fromCache);
+      setCacheListEmpty(brokers.length === 0);
       // Rascunho em edição não é sobrescrito por snapshot de outro aparelho.
       if (!dirtyRef.current) {
-        setDrafts(normalizeBrokerFees(selected.brokerFees).map(draftFromConfig));
+        setDrafts(brokers.map(draftFromConfig));
       }
       setLoadError(null);
       setLoading(false);
@@ -152,7 +162,7 @@ export function BrokerFeesManager() {
 
   const handleSave = async () => {
     const uid = auth.currentUser?.uid;
-    if (!uid || saving || loadError) return;
+    if (!uid || saving || loadError || brokersFromCache) return;
     const usedIds = new Set(drafts.map((draft) => draft.id).filter(Boolean));
     const configs: BrokerFeeConfig[] = [];
     for (const draft of drafts) {
@@ -225,7 +235,15 @@ export function BrokerFeesManager() {
           {loadError}
         </p>
       )}
-      {!loadError && drafts.length === 0 && (
+      {!loadError && brokersFromCache && (
+        <p className="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-900/20 border border-amber-100 dark:border-amber-900/40 rounded-xl p-2.5">
+          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          Sincronizando corretoras com o servidor — a cópia salva neste aparelho{' '}
+          {cacheListEmpty ? 'está vazia e ' : ''}pode estar desatualizada. Salvar está travado
+          até confirmar a lista real.
+        </p>
+      )}
+      {!loadError && !brokersFromCache && drafts.length === 0 && (
         <p className="text-xs text-slate-400 dark:text-slate-500">
           Nenhuma corretora cadastrada. Adicione uma ou use a sugestão abaixo.
         </p>
@@ -348,14 +366,16 @@ export function BrokerFeesManager() {
         <button
           type="button"
           onClick={addBlank}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+          disabled={brokersFromCache}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <Plus className="w-3.5 h-3.5" /> Adicionar corretora
         </button>
         <button
           type="button"
           onClick={addSuggestion}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 px-3 py-2 text-xs font-semibold text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-900/20"
+          disabled={brokersFromCache}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 px-3 py-2 text-xs font-semibold text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <Plus className="w-3.5 h-3.5" /> Sugestão BTG/Necton (R$ 1,50)
         </button>
@@ -375,7 +395,7 @@ export function BrokerFeesManager() {
       <button
         type="button"
         onClick={() => void handleSave()}
-        disabled={saving || !dirty || Boolean(loadError)}
+        disabled={saving || !dirty || Boolean(loadError) || brokersFromCache}
         className="w-full bg-indigo-600 text-white py-3 rounded-xl text-sm font-bold hover:bg-indigo-700 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
       >
         {saving && <Loader2 className="w-4 h-4 animate-spin" />}
