@@ -118,7 +118,9 @@ import {
 import {
   isValidBrokerFeeConfig,
   isValidBrokerId,
+  isValidTaxOpeningLoss,
   normalizeBrokerFees,
+  normalizeTaxOpeningLoss,
   resolveBrokersForInstitutions,
   validateBrokerFees,
   type BrokerFeeConfig,
@@ -993,6 +995,8 @@ function handleIndex(res: VercelResponse): void {
         'GET  /api/v1/brokers',
         'PUT  /api/v1/brokers',
         'POST /api/v1/brokers/resolve',
+        'GET  /api/v1/tax/opening-loss',
+        'PUT  /api/v1/tax/opening-loss',
         'GET  /api/v1/investments?type=&ticker=&summary=1&limit=&cursor=&includeOperations=0',
         'POST /api/v1/investments',
         'GET  /api/v1/investments/:id',
@@ -3137,6 +3141,42 @@ async function handleResolveBrokers(
     created: resolved.created,
     brokerIdByInstitution: resolved.brokerIdByInstitution,
   });
+}
+
+/** GET /tax/opening-loss: saldo inicial de prejuízo do DARF. */
+async function handleGetTaxOpeningLoss(db: Firestore, auth: AuthInfo, res: VercelResponse): Promise<void> {
+  requireScope(auth, 'investments:read');
+  const snap = await db.collection('userSettings').doc(auth.uid).get();
+  ok(res, 200, {
+    openingLoss: normalizeTaxOpeningLoss(snap.exists ? snap.data()?.taxOpeningLoss : undefined),
+  });
+}
+
+/**
+ * PUT /tax/opening-loss: grava/limpa o saldo inicial de prejuízo por
+ * caixa (`{ openingLoss: { referenceMonth, common, day, fii } }` ou
+ * `{ openingLoss: null }`). A partir do mês seguinte ao de referência
+ * ele substitui o saldo reconstruído pelo extrato no IR/DARF do app.
+ */
+async function handleReplaceTaxOpeningLoss(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:update');
+  const body = readBody(req);
+  const raw = body.openingLoss ?? body.taxOpeningLoss;
+  if (raw !== null && !isValidTaxOpeningLoss(raw)) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"openingLoss" deve ser null ou { referenceMonth: "YYYY-MM", common, day, fii } com saldos maiores ou iguais a zero.'
+    );
+  }
+  const openingLoss = normalizeTaxOpeningLoss(raw);
+  await db.collection('userSettings').doc(auth.uid).set({ taxOpeningLoss: openingLoss }, { merge: true });
+  ok(res, 200, { openingLoss });
 }
 
 function assertBrokerIdsConfigured(
@@ -6879,6 +6919,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       }
       if (method === 'POST' && id === 'resolve' && path.length === 2) {
         await handleResolveBrokers(db, auth, req, res);
+        return;
+      }
+    }
+
+    if (resource === 'tax' && id === 'opening-loss' && path.length === 2) {
+      if (method === 'GET') {
+        await handleGetTaxOpeningLoss(db, auth, res);
+        return;
+      }
+      if (method === 'PUT') {
+        await handleReplaceTaxOpeningLoss(db, auth, req, res);
         return;
       }
     }

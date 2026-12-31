@@ -34,6 +34,45 @@ export interface BrokerFeeConfig {
 
 export type BrokerFeeKind = 'equity' | 'option' | 'exercise' | 'day_trade';
 
+/**
+ * Saldo de prejuízo a compensar vindo de fora do histórico importado
+ * (declaração/myProfit), por caixa, na virada do mês de referência.
+ * A partir do mês seguinte o motor usa este saldo no lugar do que o
+ * extrato reconstruiria até ali — extrato incompleto (futuros, notas,
+ * custo pré-extrato) não pode inventar nem apagar prejuízo declarado.
+ */
+export interface TaxOpeningLoss {
+  /** Mês de referência YYYY-MM; o saldo vale para o mês seguinte. */
+  referenceMonth: string;
+  common: number;
+  day: number;
+  fii: number;
+}
+
+const MAX_OPENING_LOSS = 100000000;
+export function isValidTaxOpeningLoss(value: unknown): value is TaxOpeningLoss {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const loss = value as Record<string, unknown>;
+  const amount = (v: unknown) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= MAX_OPENING_LOSS;
+  return (
+    typeof loss.referenceMonth === 'string' &&
+    /^(19[9][0-9]|20[0-9]{2}|2100)-(0[1-9]|1[0-2])$/.test(loss.referenceMonth) &&
+    amount(loss.common) && amount(loss.day) && amount(loss.fii)
+  );
+}
+
+/** Lê `userSettings.taxOpeningLoss`; inválido/ausente vira null. */
+export function normalizeTaxOpeningLoss(value: unknown): TaxOpeningLoss | null {
+  if (!isValidTaxOpeningLoss(value)) return null;
+  return {
+    referenceMonth: value.referenceMonth,
+    common: round2(value.common),
+    day: round2(value.day),
+    fii: round2(value.fii),
+  };
+}
+
 /** Uma parcela de taxa reconhecida num mês do DARF, com a corretora dela. */
 export interface BrokerFeeAllocation {
   brokerId: string | null;

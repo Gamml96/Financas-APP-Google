@@ -1244,8 +1244,15 @@ export function analyzeDerivatives(
         const long = positionAtExpiry > 0;
         const dustQty = seriesWork.remaining;
         const grossResult = long ? -state.avgPremium * dustQty : state.avgPremium * dustQty;
-        // Pó reconhece a taxa da perna de abertura no mês do vencimento.
-        const feeAllocations = consumeFeePool(state, dustQty, dustQty);
+        // Pó reconhece as duas pernas no mês do vencimento: abertura
+        // (pool) + perna do vencimento, espelhada por ordem de abertura
+        // na mesma corretora — opção paga taxa na abertura e no
+        // encerramento/vencimento, não só na abertura.
+        const openingFees = consumeFeePool(state, dustQty, dustQty);
+        const feeAllocations = [
+          ...openingFees,
+          ...openingFees.map((fee) => ({ ...fee })),
+        ];
         const fees = feesOf(feeAllocations);
         const event: DerivativeRealizedEvent = {
           date: expiry,

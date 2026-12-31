@@ -21,6 +21,7 @@ export interface UserSettingsData {
   brokerFees?: unknown;
   lastBrokerId?: unknown;
   taxDarfPaid?: Record<string, boolean>;
+  taxOpeningLoss?: unknown;
   [key: string]: unknown;
 }
 
@@ -261,6 +262,8 @@ export interface TaxDarfPaidSelection {
   loaded: boolean;
   error: string | null;
   taxDarfPaid: Record<string, boolean>;
+  /** Saldo inicial de prejuízo configurado (validar com normalizeTaxOpeningLoss). */
+  taxOpeningLoss: unknown;
   /** false = marcações confirmadas pelo servidor (não só cache local). */
   fromCache: boolean;
 }
@@ -269,5 +272,6 @@ export const selectTaxDarfPaid: UserSettingsSelector<TaxDarfPaidSelection> = (st
   loaded: state.loaded,
   error: state.error?.message ?? null,
   taxDarfPaid: state.data?.taxDarfPaid ?? {},
+  taxOpeningLoss: state.data?.taxOpeningLoss ?? null,
   fromCache: state.fromCache,
 });
