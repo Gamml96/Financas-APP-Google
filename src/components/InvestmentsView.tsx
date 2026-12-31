@@ -1662,6 +1662,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
       isFund &&
       payload.type !== 'income' &&
       payload.type !== 'derivative' &&
+      payload.type !== 'corporate' &&
       (!editingOperation || editingQuotaFund);
 
     let conversion: FundConversion | null = null;
@@ -1673,6 +1674,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
       payload.type !== 'adjust' &&
       payload.type !== 'income' &&
       payload.type !== 'derivative' &&
+      payload.type !== 'corporate' &&
       !(payload.quantity > 0)
     ) {
       tesouroConversion = await getTesouroConversion(tesouroRef, payload.date, payload.amount);
@@ -1729,6 +1731,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
         contractedRate: tesouroRef ? payload.contractedRate ?? null : null,
         adjustMode: payload.adjustMode,
         incomeKind: payload.incomeKind ?? null,
+        corporateKind: payload.corporateKind ?? null,
         derivativeKind: payload.type === 'derivative' ? 'option' : null,
         derivativeCode: payload.derivativeCode ?? null,
         derivativeSide: payload.derivativeSide ?? null,
@@ -1949,8 +1952,11 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
       }
       if (proposal.kind === 'corporate') {
         opData.corporateKind = proposal.corporateKind ?? 'bonus';
-        opData.amount = 0;
-        opData.unitPrice = 0;
+        // Bonificação preserva custo de ata da linha; split/grupamento zero.
+        if (opData.corporateKind !== 'bonus') {
+          opData.amount = 0;
+          opData.unitPrice = 0;
+        }
       }
       writes.push({
         ref: doc(db, 'investmentOperations', b3ProposalDocId(userId, proposal)),
@@ -3891,7 +3897,9 @@ function InvestmentDetailModal({
                           {isDerivative ? (
                             `${operation.optionType === 'put' ? 'Put' : 'Call'} · ${formatQuantity(operation.quantity)} un. × prêmio ${formatCurrency(operation.unitPrice)} · vence ${formatIsoDateBR(operation.derivativeExpiry)}`
                           ) : isCorporate ? (
-                            `${operation.corporateKind === 'reverse_split' ? '−' : '+'}${formatQuantity(operation.quantity)} un. · custo total preservado, preço médio recalculado`
+                            operation.corporateKind === 'bonus' && Number(operation.amount) > 0
+                              ? `+${formatQuantity(operation.quantity)} un. · custo de ata ${formatCurrency(operation.amount)} (${formatCurrency(operation.unitPrice)}/un.)`
+                              : `${operation.corporateKind === 'reverse_split' ? '−' : '+'}${formatQuantity(operation.quantity)} un. · custo total preservado, preço médio recalculado`
                           ) : isIncome ? (
                             'Provento recebido (retorno, não é aporte)'
                           ) : isAdjust ? (
@@ -3943,6 +3951,8 @@ function InvestmentDetailModal({
                             'text-sm font-bold',
                             isAdjust
                               ? 'text-violet-600 dark:text-violet-400'
+                              : isCorporate
+                                ? 'text-teal-600 dark:text-teal-400'
                               : isIncome || (isDerivative && operation.derivativeSide === 'sell')
                                 ? 'text-emerald-600 dark:text-emerald-400'
                                 : isBuy
@@ -3952,7 +3962,7 @@ function InvestmentDetailModal({
                         >
                           {isBuy || isIncome || (isDerivative && operation.derivativeSide === 'sell')
                             ? '+ '
-                            : isAdjust
+                            : isAdjust || isCorporate
                               ? ''
                               : '- '}
                           {formatCurrency(operation.amount)}

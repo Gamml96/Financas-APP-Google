@@ -549,7 +549,10 @@ function isDuplicateOf(
     return false;
   }
   if (toIsoDate(op.date) !== proposal.date) return false;
-  if (Math.abs(Math.abs(Number(op.amount) || 0) - proposal.amount) > CENT) return false;
+  const existingAmount = Math.abs(Number(op.amount) || 0);
+  const legacyBonusWithoutCost =
+    proposal.kind === 'corporate' && proposal.corporateKind === 'bonus' && existingAmount <= CENT;
+  if (!legacyBonusWithoutCost && Math.abs(existingAmount - proposal.amount) > CENT) return false;
   // Provento deduplica por data+ativo+valor; compra/venda também quantidade
   // (quando os dois lados têm quantidade).
   const opQty = Math.abs(Number(op.quantity) || 0);
@@ -1429,6 +1432,7 @@ export function simulateB3Reconstruction(
         state.quantity = target;
       } else {
         state.quantity += proposal.quantity;
+        if (proposal.corporateKind === 'bonus') state.cost += Math.max(0, proposal.amount || 0);
       }
       if (state.quantity <= 1e-9 && state.quantity >= -1e-9) {
         state.quantity = 0;

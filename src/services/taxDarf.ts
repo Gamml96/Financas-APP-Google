@@ -51,6 +51,7 @@ import {
 export type { BrokerFeeAllocation, BrokerFeeConfig, TaxOpeningLoss };
 import {
   adjustModeOf,
+  corporateBonusCost,
   corporateQuantityDelta,
   sortOperations,
   toIsoDate,
@@ -374,7 +375,7 @@ export function computeTaxMonths(
         if (op.type === 'corporate') {
           // Bonificação: custo fiscal é o valor atribuído em ata (amount,
           // se informado); sem ele, limitação explícita na tela.
-          if (op.corporateKind === 'bonus' && Number(op.amount) > 0) totalCost += Number(op.amount);
+          totalCost += corporateBonusCost(op);
           quantity = Math.max(0, quantity + corporateQuantityDelta(op));
           // Split/bonificação/grupamento: valor total da taxa no custo
           // preservado (espalha pela nova quantidade na fração vendida).
