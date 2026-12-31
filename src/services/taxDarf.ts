@@ -23,9 +23,11 @@
  * a configuração atual vale para todo o histórico): compra capitaliza no
  * custo (reconhecida na venda, na proporção vendida), venda deduz do
  * resultado, opção deduz as duas pernas no mês do encerramento/vencimento
- * (pó: só a abertura), exercício deduz abertura + taxa de exercício no
- * mês do exercício (compra por exercício capitaliza as duas no custo,
- * exibidas no mês do exercício), day trade deduz as duas pernas na caixa
+ * (pó: abertura + perna do vencimento), exercício deduz abertura + taxa
+ * de exercício no mês do exercício, pela corretora da opção/liquidação
+ * — nunca alocada aos lotes históricos da ação nem capitalizada no
+ * custo médio (compra por exercício reconhece as duas no mês, como
+ * resultado negativo da categoria exercício), day trade deduz as duas pernas na caixa
  * day. Operação partida (day/swing/exercício) rateia a taxa fixa pela
  * quantidade; a taxa de exercício é por liquidação da ação (tabela
  * clássica sobre o volume total exercido nela), fatiada entre as
@@ -43,9 +45,10 @@ import {
   feeAllocationFor,
   type BrokerFeeAllocation,
   type BrokerFeeConfig,
+  type TaxOpeningLoss,
 } from './brokerFees';
 
-export type { BrokerFeeAllocation, BrokerFeeConfig };
+export type { BrokerFeeAllocation, BrokerFeeConfig, TaxOpeningLoss };
 import {
   adjustModeOf,
   corporateQuantityDelta,
@@ -187,6 +190,11 @@ interface EffectiveOp {
   exerciseFeeAllocations?: BrokerFeeAllocation[];
 }
 
+function nextMonth(month: string): string {
+  const [y, m] = month.split('-').map(Number);
+  return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`;
+}
+
 /**
  * Apura todos os meses do histórico, do primeiro ao último com venda
  * tributável ou aviso (ex.: pó provisório). `todayIso` decide o pó
@@ -196,7 +204,8 @@ export function computeTaxMonths(
   assets: Investment[],
   operations: InvestmentOperation[],
   todayIso?: string,
-  brokerFees: BrokerFeeConfig[] = []
+  brokerFees: BrokerFeeConfig[] = [],
+  openingLoss: TaxOpeningLoss | null = null
 ): TaxMonth[] {
   const byAsset = new Map<string, InvestmentOperation[]>();
   for (const op of operations) {
@@ -412,15 +421,15 @@ export function computeTaxMonths(
         exercisedQty += allocQty;
         const portion = q > 0 ? (amt * allocQty) / q : 0;
         const ratio = allocation.quantity > 1e-9 ? allocQty / allocation.quantity : 0;
-        // Corretora do exercício: a da liquidação (ou, sem ela, a da
-        // perna de abertura da opção); volume = valor financeiro
+        // Corretora do exercício: a da opção (perna de abertura); sem
+        // ela, a da liquidação da ação. Volume = valor financeiro
         // exercido (strike x quantidade, antes do ajuste do prêmio).
         const openingAllocations = allocation.feeAllocations.map((fee) => ({
           ...fee,
           amount: round2(fee.amount * ratio),
         }));
         const exerciseBrokerId =
-          allocation.stockBrokerId || openingAllocations[0]?.brokerId || null;
+          openingAllocations[0]?.brokerId || allocation.stockBrokerId || null;
         if (
           allocation.stockBrokerId &&
           openingAllocations[0]?.brokerId &&
@@ -428,7 +437,7 @@ export function computeTaxMonths(
         ) {
           addWarning(
             allocation.exerciseDate,
-            `${allocation.code}: exercício com corretora da liquidação (${allocation.stockBrokerId}) diferente da abertura da opção (${openingAllocations[0].brokerId}); taxa de exercício estimada pela liquidação — confira.`
+            `${allocation.code}: exercício com corretora da liquidação (${allocation.stockBrokerId}) diferente da abertura da opção (${openingAllocations[0].brokerId}); taxa de exercício estimada pela corretora da opção — confira.`
           );
         }
         exercisePortions.push({
@@ -501,14 +510,27 @@ export function computeTaxMonths(
       for (const op of dayOps.filter((entry) => entry.exercised)) {
         const exerciseFees = op.exerciseFeeAllocations || [];
         if (op.type === 'buy') {
-          // Compra por exercício: prêmio ajusta o custo e as taxas
-          // (exercício + abertura da opção) capitalizam junto; exibidas
-          // no mês do exercício, sem exibir de novo na venda futura.
+          // Compra por exercício: prêmio ajusta o custo da ação, mas as
+          // taxas (abertura da opção + exercício, pela corretora da
+          // opção/liquidação) deduzem no mês do exercício e NÃO
+          // capitalizam no custo médio. Capitalizar fazia a taxa de um
+          // exercício antigo (ex.: tabela clássica de outra corretora)
+          // voltar anos depois na venda da ação, longe do myProfit.
           const fees = feesOf(exerciseFees);
-          totalCost += op.amount + fees;
+          totalCost += op.amount;
           quantity += op.quantity;
-          pushCostFees(exerciseFees, true);
           addFeeAllocations(date, exerciseFees);
+          if (fees > 0) {
+            sales.push({
+              date, month, ticker,
+              category: cls === 'fii' ? 'fii' : cls === 'etf_bdr' ? 'etf_bdr_swing' : 'exercise',
+              exercised: true,
+              quantity: op.quantity, proceeds: 0, cost: fees,
+              result: round2(-fees),
+              fees,
+              feeAllocations: exerciseFees,
+            });
+          }
         } else {
           const category: TaxCategory =
             cls === 'fii' ? 'fii' : cls === 'etf_bdr' ? 'etf_bdr_swing' : 'exercise';
@@ -654,7 +676,8 @@ export function computeTaxMonths(
     sales.length === 0 &&
     warningMonths.length === 0 &&
     premiumDayMap.size === 0 &&
-    feeAllocationsByMonth.size === 0
+    feeAllocationsByMonth.size === 0 &&
+    !openingLoss
   ) return [];
 
   const premiumMonths = [...premiumDayMap.keys()].map((date) => date.slice(0, 7)).sort();
@@ -670,6 +693,11 @@ export function computeTaxMonths(
       : []),
     // Mês só com taxa reconhecida (ex.: compra por exercício) aparece.
     ...[...feeAllocationsByMonth.keys()].sort(),
+    // Saldo inicial configurado aparece a partir do mês seguinte ao
+    // de referência, mesmo sem venda naquele mês.
+    ...(openingLoss && nextMonth(openingLoss.referenceMonth) <= (todayIso || new Date().toISOString()).slice(0, 7)
+      ? [nextMonth(openingLoss.referenceMonth)]
+      : []),
   ].sort();
   const months: string[] = [];
   const first = monthCandidates[0];
@@ -686,9 +714,25 @@ export function computeTaxMonths(
   const poolOf = (c: TaxCategory) => (c === 'day_trade' ? 'day' : c === 'fii' ? 'fii' : 'common') as 'common' | 'day' | 'fii';
   const irrfPool: Record<'common' | 'day' | 'fii', number> = { common: 0, day: 0, fii: 0 };
   let darfCarry = 0;
+  let openingLossApplied = false;
   const result: TaxMonth[] = [];
 
   for (const month of months) {
+    // Saldo inicial declarado substitui o reconstruído pelo extrato
+    // até o mês de referência (uma vez, no primeiro mês seguinte).
+    if (openingLoss && !openingLossApplied && month > openingLoss.referenceMonth) {
+      lossPool.common = openingLoss.common;
+      lossPool.day = openingLoss.day;
+      lossPool.fii = openingLoss.fii;
+      // A declaração substitui a apuração até a referência inteira:
+      // DARF abaixo do mínimo e crédito de IRRF reconstruídos pelo
+      // extrato não vazam para o mês seguinte (cobrança em dobro).
+      darfCarry = 0;
+      irrfPool.common = 0;
+      irrfPool.day = 0;
+      irrfPool.fii = 0;
+      openingLossApplied = true;
+    }
     const monthSales = sales.filter((s) => s.month === month);
     // Isenção de 20k: só vendas comuns de ações. Venda por exercício não
     // soma no limite nem é isenta (art. 59 §2º IV).

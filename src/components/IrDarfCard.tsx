@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Receipt } from 'lucide-react';
 import {
   selectTaxDarfPaid,
@@ -13,7 +13,9 @@ import {
   computeTaxMonths,
   type BrokerFeeConfig,
   type TaxMonth,
+  type TaxOpeningLoss,
 } from '../services/taxDarf';
+import { normalizeTaxOpeningLoss } from '../services/brokerFees';
 
 interface Props {
   userId: string;
@@ -41,10 +43,21 @@ const monthLabel = (month: string) => {
 };
 const dateLabel = (iso: string) => iso.split('-').reverse().join('/');
 
+const parseLossInput = (raw: string): number | null => {
+  const text = raw.trim().replace(/\s/g, '');
+  if (!text) return 0;
+  const value = Number(text.includes(',') ? text.replace(/\./g, '').replace(',', '.') : text);
+  return Number.isFinite(value) && value >= 0 && value <= 100000000
+    ? Math.round(value * 100) / 100
+    : null;
+};
+const lossInput = (value: number) => value.toFixed(2).replace('.', ',');
+
 export default function IrDarfCard({ userId, assets, operations, brokers = [], brokersError = null, brokersStale = false, formatCurrency, isDataSynced }: Props) {
+  const [openingLoss, setOpeningLoss] = useState<TaxOpeningLoss | null>(null);
   const months = useMemo(
-    () => computeTaxMonths(assets, operations, undefined, brokers),
-    [assets, operations, brokers]
+    () => computeTaxMonths(assets, operations, undefined, brokers, openingLoss),
+    [assets, operations, brokers, openingLoss]
   );
   const years = useMemo(
     () => [...new Set(months.map((m) => m.month.slice(0, 4)))].sort().reverse(),
@@ -57,6 +70,10 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], b
   // Marcações de pago confirmadas pelo servidor? Snapshot só do cache
   // local (fromCache) pode esconder marcação feita em outro aparelho.
   const [paidFromServer, setPaidFromServer] = useState(false);
+  const [lossDraft, setLossDraft] = useState({ referenceMonth: '', common: '0,00', day: '0,00', fii: '0,00' });
+  const [lossError, setLossError] = useState<string | null>(null);
+  const [lossSaved, setLossSaved] = useState(false);
+  const openingKeyRef = useRef<string | null>(null);
   const activeYear = year || years[0] || '';
 
   useEffect(() => {
@@ -72,6 +89,24 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], b
       }
       if (!selected.loaded) return;
       setPaid(selected.taxDarfPaid);
+      const opening = normalizeTaxOpeningLoss(selected.taxOpeningLoss);
+      setOpeningLoss(opening);
+      // Só ressincroniza o rascunho quando o saldo gravado muda de
+      // fato — marcar DARF pago no mesmo card não apaga edição aberta.
+      const openingKey = JSON.stringify(opening);
+      if (openingKey === openingKeyRef.current) {
+        if (!selected.fromCache) setPaidFromServer(true);
+        return;
+      }
+      openingKeyRef.current = openingKey;
+      setLossDraft(opening
+        ? {
+            referenceMonth: opening.referenceMonth,
+            common: lossInput(opening.common),
+            day: lossInput(opening.day),
+            fii: lossInput(opening.fii),
+          }
+        : { referenceMonth: '', common: '0,00', day: '0,00', fii: '0,00' });
       if (!selected.fromCache) setPaidFromServer(true);
     });
   }, [userId]);
@@ -95,7 +130,33 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], b
     }
   };
 
-  if (months.length === 0) return null;
+  const saveOpeningLoss = async (clear = false) => {
+    if (!paidFromServer) {
+      setLossError('Aguardando sincronização com o servidor para salvar o saldo inicial.');
+      return;
+    }
+    const common = parseLossInput(lossDraft.common);
+    const day = parseLossInput(lossDraft.day);
+    const fii = parseLossInput(lossDraft.fii);
+    if (!clear && (!/^\d{4}-(0[1-9]|1[0-2])$/.test(lossDraft.referenceMonth) || common === null || day === null || fii === null)) {
+      setLossError('Confira o mês de referência e os saldos (valores maiores ou iguais a zero).');
+      return;
+    }
+    const next: TaxOpeningLoss | null = clear
+      ? null
+      : { referenceMonth: lossDraft.referenceMonth, common: common!, day: day!, fii: fii! };
+    try {
+      await updateUserSettings(userId, { taxOpeningLoss: next });
+      openingKeyRef.current = JSON.stringify(next);
+      setOpeningLoss(next);
+      setLossError(null);
+      setLossSaved(true);
+    } catch {
+      setLossError('Não consegui salvar o saldo inicial de prejuízo.');
+    }
+  };
+
+  if (months.length === 0 && !openingLoss) return null;
   const yearMonths = months.filter((m) => m.month.startsWith(activeYear)).reverse();
   const statusLabel = (m: TaxMonth) =>
     paid[m.month] && m.status === 'due'
@@ -129,7 +190,7 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], b
         por exercício de opção não conta na isenção e tributa 15%), day trade e
         FII 20%, ETF/BDR e opções 15%. Corretagem estimada pelas taxas de Ajustes →
         Corretoras e taxas (sem vigência: vale para todo o histórico; compra entra no custo,
-        venda/opção/exercício/day trade deduzem no mês certo; operação sem corretora = taxa
+        venda/opção/exercício/day trade deduzem no mês certo, opção nas duas pernas e exercício pela corretora da opção, sem capitalizar no custo médio; operação sem corretora = taxa
         zero com aviso). Emolumentos/outras taxas da nota fora. IRRF dedo-duro estimado
         (0,005% venda comum e prêmios de opções do dia, 1% day trade inclusive de opções) —
         confira com a nota. Cripto, exterior, renda fixa, ETF de renda fixa e fundos fora.
@@ -139,6 +200,46 @@ export default function IrDarfCard({ userId, assets, operations, brokers = [], b
       </p>
       <div className="divide-y divide-slate-100 dark:divide-slate-800">
         {paidError && <p className="text-xs text-rose-600 dark:text-rose-400 mb-2">{paidError}</p>}
+        <details className="mb-3 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+          <summary className="cursor-pointer text-sm font-medium text-slate-700 dark:text-slate-200">
+            Saldo inicial de prejuízo{openingLoss ? ` (${monthLabel(openingLoss.referenceMonth)}: comum ${formatCurrency(openingLoss.common)}, day ${formatCurrency(openingLoss.day)}, FII ${formatCurrency(openingLoss.fii)})` : ''}
+          </summary>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
+            Prejuízo a compensar da declaração/myProfit na virada do mês de referência.
+            A partir do mês seguinte ele substitui o saldo reconstruído pelo extrato,
+            por caixa (comum, day trade e FII separadas).
+          </p>
+          <div className="grid grid-cols-2 gap-2 mt-3">
+            <label className="text-xs text-slate-600 dark:text-slate-300">
+              Mês de referência
+              <input type="month" value={lossDraft.referenceMonth} disabled={!paidFromServer}
+                onChange={(e) => { setLossDraft({ ...lossDraft, referenceMonth: e.target.value }); setLossSaved(false); }}
+                className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1.5 text-sm" />
+            </label>
+            {([['common', 'Comum (R$)'], ['day', 'Day trade (R$)'], ['fii', 'FII (R$)']] as const).map(([field, label]) => (
+              <label key={field} className="text-xs text-slate-600 dark:text-slate-300">
+                {label}
+                <input inputMode="decimal" value={lossDraft[field]} disabled={!paidFromServer}
+                  onChange={(e) => { setLossDraft({ ...lossDraft, [field]: e.target.value }); setLossSaved(false); }}
+                  className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1.5 text-sm" />
+              </label>
+            ))}
+          </div>
+          {lossError && <p className="text-xs text-rose-600 dark:text-rose-400 mt-2">{lossError}</p>}
+          {lossSaved && <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-2">Saldo inicial salvo.</p>}
+          <div className="flex gap-2 mt-3">
+            <button type="button" disabled={!paidFromServer} onClick={() => saveOpeningLoss(false)}
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50">
+              Salvar saldo inicial
+            </button>
+            {openingLoss && (
+              <button type="button" disabled={!paidFromServer} onClick={() => saveOpeningLoss(true)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-sm text-slate-700 dark:text-slate-200 disabled:opacity-50">
+                Remover
+              </button>
+            )}
+          </div>
+        </details>
         {brokersError && (
           <p className="text-xs text-amber-700 dark:text-amber-300 mb-2">{brokersError}</p>
         )}

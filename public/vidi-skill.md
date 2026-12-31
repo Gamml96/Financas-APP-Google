@@ -322,6 +322,14 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   taxas; no teto de 12 corretoras o valor vem `null` (sem vínculo,
   taxa estimada zero). Confirme com o usuário antes de `PUT`/`resolve` que crie base,
   e nunca invente taxa que ele não confirmou.
+- **Saldo inicial de prejuízo do DARF:** `GET /tax/opening-loss` lê e
+  `PUT /tax/opening-loss` com `{ "openingLoss": { "referenceMonth":
+  "2024-12", "common": 150.00, "day": 800.00, "fii": 0 } }` grava
+  (`null` limpa; escopos `investments:read`/`investments:update`).
+  É o prejuízo a compensar da declaração/myProfit na virada do mês de
+  referência, por caixa separada; a partir do mês seguinte ele
+  substitui o saldo reconstruído pelo extrato no IR/DARF do app.
+  Confirme os valores com o usuário antes de gravar.
 - **Resposta enxuta ao criar operação:** `POST /investments/:id/operations`
   devolve por padrão só `{ operation, warnings: [] }` (mais `duplicate: true`
   quando o `externalId` já existia) — **sem** o objeto `investment` completo.
