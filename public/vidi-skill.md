@@ -407,10 +407,15 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   ou grupamento. Criar: `{ "type": "corporate", "date": "2026-12-23",
   "quantity": 10, "corporateKind": "bonus" }` (`corporateKind`: `bonus`,
   `split` ou `reverse_split`). `quantity` é o delta de quantidade do evento
-  (bônus/split somam, grupamento subtrai); `amount`/`unitPrice` são
-  zerados e o custo total é preservado — o preço médio recalcula na
-  proporção. Não é aporte nem venda e não entra como fluxo na
-  rentabilidade.
+  (bônus/split somam, grupamento subtrai). Em bonificação, informe o
+  custo fiscal de ata em `amount` (total) e/ou `unitPrice` (por ação),
+  ex.: `{ "type": "corporate", "date": "2023-06-13", "quantity": 5,
+  "corporateKind": "bonus", "unitPrice": 6.52, "amount": 32.60 }`;
+  um deriva o outro e valores inconsistentes retornam `400`. Esse custo
+  soma ao custo total/preço médio e ao custo fiscal do DARF. Editar sem
+  informar preserva o custo gravado; `null`/`0` limpa. Split/grupamento
+  têm custo zero (informar custo retorna `400`) e preservam o custo
+  total. Não é aporte nem venda e não entra como fluxo na rentabilidade.
 - **Opção/derivativo** (`type: "derivative"`): opção ligada ao card do
   ativo-base (ex.: série `BBASK219` no card BBAS3), sem mexer na
   quantidade/preço médio da ação. Criar:

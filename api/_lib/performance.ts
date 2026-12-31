@@ -373,7 +373,11 @@ export function buildAssetPerformance(
       return { flow: 0, reconcileQtyDiff: 0, amountOnlyAdjust: true, adjustDelta, income: 0, cashGain: 0 };
     }
     if (op.type === 'corporate') {
-      // Evento corporativo: quantidade muda, custo e aportado preservados, sem fluxo.
+      // Evento corporativo sem fluxo: bonificação soma custo de ata ao
+      // custo médio (não vira aporte), split/grupamento preservam custo.
+      if (op.corporateKind === 'bonus') {
+        totalCost += amount > 0 ? amount : opQty * Math.max(0, Number(op.unitPrice) || 0);
+      }
       const prevQty = quantity;
       quantity = Math.max(0, quantity + (op.corporateKind === 'reverse_split' ? -opQty : opQty));
       // Modo estimado: preço sintético anda na proporção inversa, senão a
