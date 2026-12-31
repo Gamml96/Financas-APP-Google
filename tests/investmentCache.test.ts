@@ -1004,11 +1004,11 @@ describe('fiação no app (fonte)', () => {
     const helper = readFileSync(new URL('../src/services/watermarkQuery.ts', import.meta.url), 'utf8');
     expect(helper).toContain("orderBy('updatedAt')");
     expect(helper).toContain('orderBy(documentId())');
-    expect(helper).toContain('startAfter(updatedAt, doc(db, collectionName, cursor.docId))');
-    expect(view).toContain('watermarkQueryConstraints(db, firestoreCollection, runtime.cursor)');
+    expect(helper).toContain('startAfter(updatedAt, cursor.docId)');
+    expect(view).toContain('watermarkQueryConstraints(runtime.cursor)');
     expect(view).not.toContain("'updatedAt',\n                '>',");
 
-    expect(app).toContain("watermarkQueryConstraints(db, 'transactions', runtime.cursor)");
+    expect(app).toContain("watermarkQueryConstraints(runtime.cursor)");
     expect(firebase).toContain('documentId');
     expect(firebase).toContain('startAfter');
     expect(view).toContain('{ includeMetadataChanges: true }');

@@ -770,7 +770,7 @@ function AppContent() {
           ? query(
               collection(db, 'transactions'),
               where('userId', '==', uid),
-              ...watermarkQueryConstraints(db, 'transactions', runtime.cursor)
+              ...watermarkQueryConstraints(runtime.cursor)
             )
           : query(collection(db, 'transactions'), where('userId', '==', uid));
       let firstServerSnapshot = true;
