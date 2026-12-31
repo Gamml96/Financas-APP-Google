@@ -95,6 +95,27 @@ export const API_QUOTA_BUDGETS = {
    * tombstones antes), em vez de tombstonar sem teto numa requisição.
    */
   investmentDeleteOperations: 2_000,
+  /**
+   * Lote de atualização de operações: ativos + operações (getAll) mais o
+   * histórico dos ativos com venda/ajuste. O cliente pode pedir teto
+   * menor em `quotaBudget` (orçamento da tarefa); maior que isto é
+   * recusado para o orçamento não virar bypass do teto da rota.
+   */
+  operationsBatchUpdateReads: 5_000,
+  /**
+   * Escritas do lote de atualização num único writeBatch atômico
+   * (operações alteradas + ativos com manualValue limpo + idempotência).
+   * Acima disso a rota pede fatiar em vez de commitar em pedaços.
+   */
+  operationsBatchUpdateWrites: 450,
+  /**
+   * Tetos do lote de criação: dedup e histórico de venda/ajuste
+   * dividem este orçamento de leituras (antes somavam sub-tetos
+   * separados); o orçamento da tarefa é o `quotaBudget` menor que o
+   * cliente informa.
+   */
+  operationsBatchCreateReads: 5_000,
+  operationsBatchCreateWrites: 1_000,
 } as const;
 
 export interface RateLimitDecision {

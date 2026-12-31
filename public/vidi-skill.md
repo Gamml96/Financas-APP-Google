@@ -20,7 +20,7 @@ colar a chave no chat; ela deve ficar guardada no cofre/conector do assistente.
 
 - Base: `https://financas-app-google.vercel.app/api/v1`
 - Autenticação: `Authorization: Bearer <chave>` (também aceita `X-API-Key: <chave>`)
-- Corpo e resposta em JSON. Limite de corpo: 32 KB (exceção: `POST /investments/operations:batch`, 256 KB). Limite: 60 requisições/minuto por chave (HTTP 429 com `Retry-After` e headers `X-RateLimit-*`) — o lote conta como 1 requisição. O contador é local por instância do servidor, então o teto efetivo pode passar um pouco de 60/min; respeite sempre o `Retry-After`.
+- Corpo e resposta em JSON. Limite de corpo: 32 KB (exceção: lotes `POST /investments/operations:batch` e `POST /investments/operations:batch-update`, 256 KB). Limite: 60 requisições/minuto por chave (HTTP 429 com `Retry-After` e headers `X-RateLimit-*`) — o lote conta como 1 requisição. O contador é local por instância do servidor, então o teto efetivo pode passar um pouco de 60/min; respeite sempre o `Retry-After`.
 - Datas em `YYYY-MM-DD`, fuso `America/Sao_Paulo`. Valores em reais (número, ex.: `47.9`).
 - Primeiro passo em qualquer conversa: `GET /me` para confirmar a chave e os escopos dela. Se faltar escopo para o que o usuário pediu, diga qual falta e peça para ele criar uma chave nova no app com esse escopo — não tente contornar.
 
@@ -381,6 +381,50 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
     (não é rate limit; o lote inteiro conta 1 requisição no limite/minuto).
   - Use o lote para importação em massa em vez de centenas de POSTs
     individuais — é o que evita estourar a cota de leitura do Firestore.
+- **Lote de atualização de operações:** `POST /investments/operations:batch-update`
+  edita até **400 operações numa requisição** (corpo até 256 KB, escopo
+  `investments:update`), de ativos diferentes, com os mesmos campos do
+  PATCH individual mais `investmentId` e `operationId` em cada item.
+  É o caminho para manutenção em massa (ex.: vincular `brokerId` em
+  centenas de operações) sem centenas de PATCHes:
+
+  ```json
+  { "operations": [
+      { "investmentId": "<id do ativo>", "operationId": "<id da operação>",
+        "brokerId": "btg" }
+    ],
+    "quotaBudget": { "maxEstimatedReads": 600, "maxEstimatedWrites": 450 } }
+  ```
+
+  - Validação tudo-ou-nada e commit atômico único: item inválido,
+    operação de outro ativo ou edição concorrente aborta o lote
+    **sem gravar nada**, com erro apontando `operations[<índice>]`.
+    `operationId` repetido no lote é `400` — junte as alterações num
+    item só. A ordem importa para venda/ajuste (validação sequencial).
+  - Item já no estado desejado volta `status: "unchanged"` e **não
+    escreve** — repetir o lote é seguro mesmo sem `Idempotency-Key`
+    (com a chave, a repetição idêntica devolve a resposta gravada).
+    Exceção: operação de fundo recalcula cotas pela conversão CVM ao
+    editar, então pode voltar `updated` se a conversão atual divergir
+    do gravado. Campo desconhecido no item (typo, `externalId`) é
+    `400`, nunca `unchanged` silencioso. A validação é sequencial na
+    ordem do lote e não revalida o estado final de vendas antigas;
+    concorrência com outra edição da mesma operação é `409`.
+  - Resposta: `total`, `updated`, `unchanged`, `results[]` por item
+    (`index`, `investmentId`, `operationId`,
+    `status: "updated"|"unchanged"`), `usage` estimado e `quotaBudget`
+    com tetos e saldo estimado restante. Status `200`.
+- **Orçamento de cota da tarefa (`quotaBudget`):** os dois lotes aceitam
+  `"quotaBudget": { "maxEstimatedReads": N, "maxEstimatedWrites": M }`
+  no corpo. A API estima leituras/escritas antes de ler/gravar e, se a
+  estimativa passar do orçamento, responde
+  `413 quota-budget-exceeded` **sem gravar operação** — fatie o lote ou
+  aumente o orçamento. Informe um orçamento compatível com a cota que
+  a tarefa pode gastar (a cota gratuita do Firestore é diária e
+  compartilhada com o app); sem `quotaBudget`, valem os tetos da rota
+  (atualização: 5.000 leituras/450 escritas; criação: 5.000/1.000) e
+  pedir acima do teto é `400`. A resposta traz `usage` e o saldo do
+  orçamento para você decidir o próximo lote sem reler a carteira.
 - **Ajuste de posição** (`type: "adjust"`, com `adjustMode`):
   - `reconcile` ("Corrigir quantidade"): corrige só a quantidade para bater com
     o extrato, mantém o preço médio. Para divergência pequena com histórico certo.

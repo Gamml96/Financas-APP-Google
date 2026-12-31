@@ -67,6 +67,31 @@ Constantes em `API_QUOTA_BUDGETS` (`api/_lib/apiQuota.ts`). Estourar
 | Guarda de conta/categoria em uso | 2.000 varridos p/ contar vivos | vivo achado = `409` (contagem pode vir truncada); só tombstone no orçamento = `413` |
 | Dedup por `externalId` | 500 tombstones varridos | `413` (expurgar ou trocar o externalId) |
 | `DELETE /investments/:id` | 2.000 operações varridas (vivos + tombstones, pré-contagem agregada) | `413` **antes** de escrever qualquer coisa (excluir operações em lotes/expurgar tombstones antes) |
+| `POST /investments/operations:batch` | 5.000 leituras / 1.000 escritas (ou `quotaBudget` menor do cliente) | `413` antes do commit, sem gravar nada |
+| `POST /investments/operations:batch-update` | 5.000 leituras / 450 escritas (ou `quotaBudget` menor do cliente) | `413` antes do commit, sem gravar nada |
+
+### Lotes de operações e orçamento da tarefa
+
+Manutenção em massa por chamadas individuais (ex.: 723 PATCHes para
+vincular corretora) queimou a cota diária em 31/12/2026: cada chamada
+relia ativo + operação + configurações. Os lotes resolvem:
+
+- **Criação** (`operations:batch`): ativos via `getAll`, dedup em
+  chunks `in`, configurações 1x, histórico só de venda/ajuste.
+- **Atualização** (`operations:batch-update`): até 400 edições,
+  ativos e operações via `getAll`, configurações 1x se houver
+  `brokerId`, histórico só dos ativos com venda/ajuste entrando ou
+  saindo, validação sequencial em memória e **um único writeBatch
+  atômico** com precondition `lastUpdateTime` por operação. Item já
+  no estado desejado é `unchanged` e não escreve (repetir o lote é
+  seguro mesmo sem `Idempotency-Key`).
+- **`quotaBudget` no corpo** (`maxEstimatedReads`/`maxEstimatedWrites`):
+  orçamento da tarefa, menor ou igual ao teto da rota. A estimativa
+  prévia aborta `413 quota-budget-exceeded` antes de qualquer leitura;
+  o histórico do lote de atualização carrega com o orçamento restante
+  como teto; e a estimativa final é conferida antes do commit.
+  Resposta traz `usage` + saldo estimado do orçamento, para o agente
+  fatiar o próximo lote sem reler a carteira inteira.
 
 Respostas de leitura cara trazem `usage: { estimatedReads,
 estimatedWrites, readBudget? }` e a rota loga `vidi_api_usage` sem
