@@ -105,7 +105,7 @@ const databaseId = firebaseConfig.firestoreDatabaseId && !firebaseConfig.firesto
 // nova sobre todo o conjunto de resultados. A economia real entre
 // aberturas espaçadas vem da query de watermark composto dos
 // investimentos e transações (orderBy('updatedAt') +
-// orderBy(documentId()) + startAfter(cursor.updatedAt, doc(db, coleção, cursor.docId)),
+// orderBy(documentId()) + startAfter(cursor.updatedAt, cursor.docId),
 // ver src/services/investmentCache.ts), cujo
 // conjunto é só o que mudou. O gerenciador multi-aba sincroniza
 // queries e escritas entre abas abertas.
