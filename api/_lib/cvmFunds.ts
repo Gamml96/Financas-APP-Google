@@ -22,6 +22,7 @@ import { cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, Timestamp } from 'firebase-admin/firestore';
 import { unzipSync } from 'fflate';
 import { isCrossProjectEnvironment } from './sessionAuth.js';
+import { mapWithConcurrency } from './concurrency.js';
 import { createKeyedQueue, createMemoizedAsync } from './singleFlight.js';
 
 export interface FundQuotaEntry {
@@ -53,9 +54,43 @@ const DOWNLOAD_TIMEOUT_MS = 25000;
 const CSV_CURRENT_TTL_MS = 5 * 60 * 1000;
 const CSV_PAST_TTL_MS = 60 * 60 * 1000;
 const CURRENT_MONTH_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-// Série vazia (CNPJ inexistente/sem cota no mês) nunca vira cache imutável:
-// fica só em memória por este TTL e não é gravada no Firestore.
+// Série vazia do mês corrente fica só em memória por este TTL: a CVM
+// ainda pode publicar cotas. Mês passado vazio ganha cache negativo no
+// Firestore por 30 dias — sem ele, toda lambda fria rebaixava o ZIP
+// mensal (ou repetia o 404 dos meses pré-formato atual) para descobrir
+// de novo que não há cota, e o histórico estourava o tempo da função.
 const EMPTY_SERIES_TTL_MS = 60 * 60 * 1000;
+export const NEGATIVE_MONTH_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+// Alinhada ao teto de 3 CSVs mensais em memória (loadMonthCsv): mais
+// downloads em voo que isso estoura memória da lambda sem ganhar tempo,
+// porque o parse do CSV é CPU síncrono e serializa de qualquer forma.
+const FUND_MONTH_CONCURRENCY = 3;
+
+/**
+ * Cache negativo de 30 dias só para mês encerrado há pelo menos 2 meses:
+ * o mês imediatamente anterior pode ainda não ter sido publicado pela
+ * CVM (ou ter cota atrasada/reapresentada) — negativar ele por 30 dias
+ * esconderia o último mês do histórico. Mês anterior vazio fica só no
+ * TTL curto de memória.
+ */
+export function isNegativeCacheableMonth(month: string, currentMonth: string): boolean {
+  return month <= shiftMonth(currentMonth, -2);
+}
+
+export function isFreshNegativeMonthCache(
+  month: string,
+  currentMonth: string,
+  fetchedAt: number,
+  now: number
+): boolean {
+  const age = now - fetchedAt;
+  return (
+    isNegativeCacheableMonth(month, currentMonth) &&
+    fetchedAt > 0 &&
+    age >= 0 &&
+    age < NEGATIVE_MONTH_CACHE_TTL_MS
+  );
+}
 const REGISTRY_TTL_MS = 3 * 60 * 60 * 1000;
 const HISTORICAL_MONTHS_BACK = 2;
 const LATEST_MONTHS_BACK = 4;
@@ -234,7 +269,15 @@ const loadMonthCsv = createMemoizedAsync<string>(
   }
 );
 
-function parseInformeForCnpjs(csv: string, cnpjs: Set<string>): Map<string, FundQuotaEntry[]> {
+interface ParsedInforme {
+  byCnpj: Map<string, FundQuotaEntry[]>;
+  /** Linhas válidas no arquivo inteiro (qualquer CNPJ): sanity check
+   *  antes de gravar cache negativo — CSV com formato mudado extrai
+   *  vazio para todos e não pode envenenar 30 dias. */
+  validRows: number;
+}
+
+function parseInformeForCnpjs(csv: string, cnpjs: Set<string>): ParsedInforme {
   const result = new Map<string, FundQuotaEntry[]>();
   for (const cnpj of cnpjs) result.set(cnpj, []);
 
@@ -246,6 +289,7 @@ function parseInformeForCnpjs(csv: string, cnpjs: Set<string>): Map<string, Fund
   let pos = 0;
   const len = csv.length;
   let firstLine = true;
+  let validRows = 0;
 
   while (pos < len) {
     let end = csv.indexOf('\n', pos);
@@ -279,6 +323,17 @@ function parseInformeForCnpjs(csv: string, cnpjs: Set<string>): Map<string, Fund
     const secondSep = line.indexOf(';', firstSep + 1);
     const cnpjField = line.slice(firstSep + 1, secondSep === -1 ? line.length : secondSep);
     const cnpj = cnpjField.replace(/\D/g, '');
+    // Sanity: conta linhas com data/cota válidas de qualquer fundo.
+    if (validRows === 0) {
+      const cols0 = line.split(';');
+      if (
+        cols0.length > Math.max(idxDate, idxQuota) &&
+        isValidIsoDate((cols0[idxDate] || '').trim()) &&
+        Number(cols0[idxQuota]) > 0
+      ) {
+        validRows = 1;
+      }
+    }
     const target = result.get(cnpj);
     if (!target) continue;
 
@@ -298,7 +353,7 @@ function parseInformeForCnpjs(csv: string, cnpjs: Set<string>): Map<string, Fund
         (a.subclassId || '').localeCompare(b.subclassId || '')
     );
   }
-  return result;
+  return { byCnpj: result, validRows };
 }
 
 function normalizeStoredSeries(raw: unknown): FundQuotaEntry[] {
@@ -333,8 +388,8 @@ function normalizeStoredSeries(raw: unknown): FundQuotaEntry[] {
 async function readMonthCacheFromFirestore(
   cnpjs: string[],
   month: string
-): Promise<Map<string, { series: FundQuotaEntry[]; fetchedAt: number }>> {
-  const out = new Map<string, { series: FundQuotaEntry[]; fetchedAt: number }>();
+): Promise<Map<string, { series: FundQuotaEntry[]; fetchedAt: number; empty?: boolean }>> {
+  const out = new Map<string, { series: FundQuotaEntry[]; fetchedAt: number; empty?: boolean }>();
   const db = getCacheDb();
   if (!db) return out;
 
@@ -351,7 +406,7 @@ async function readMonthCacheFromFirestore(
       const fetchedAt = typeof fetchedAtRaw?.toMillis === 'function'
         ? Number((fetchedAtRaw.toMillis as () => number)())
         : Number(fetchedAtRaw?.seconds || 0) * 1000 || Number(data.fetchedAtMs || 0);
-      out.set(cnpj, { series: normalizeStoredSeries(data.series), fetchedAt });
+      out.set(cnpj, { series: normalizeStoredSeries(data.series), fetchedAt, empty: data.empty === true });
     }
   } catch (error) {
     console.warn('[cvm] leitura do cache Firestore falhou:', (error instanceof Error ? error.message : undefined) || error);
@@ -366,24 +421,44 @@ async function writeMonthCacheToFirestore(
   const db = getCacheDb();
   if (!db || entries.size === 0) return;
 
+  const docData = (cnpj: string, entry: { series: FundQuotaEntry[]; fetchedAt: number }) => ({
+    cnpj,
+    month,
+    // Firestore não aceita arrays aninhados: grava cada ponto como mapa compacto
+    series: entry.series.map((item) => ({
+      d: item.date,
+      q: item.quota,
+      s: item.subclassId || '',
+    })),
+    fetchedAt: Timestamp.fromMillis(entry.fetchedAt),
+    ...(entry.series.length === 0 ? { empty: true } : {}),
+    source: 'cvm',
+  });
   try {
     const batch = db.batch();
+    const negativeWrites: Array<Promise<unknown>> = [];
     for (const [cnpj, entry] of entries) {
       const ref = db.collection('fundQuotaCache').doc(`${cnpj}_${month}`);
-      // Firestore não aceita arrays aninhados: grava cada ponto como mapa compacto
-      batch.set(ref, {
-        cnpj,
-        month,
-        series: entry.series.map((item) => ({
-          d: item.date,
-          q: item.quota,
-          s: item.subclassId || '',
-        })),
-        fetchedAt: Timestamp.fromMillis(entry.fetchedAt),
-        source: 'cvm',
-      });
+      if (entry.series.length === 0) {
+        // Negativo nunca sobrescreve série não-vazia gravada por outra
+        // lambda entre a leitura e a escrita: transação confere antes.
+        negativeWrites.push(
+          db.runTransaction(async (tx) => {
+            const snap = await tx.get(ref);
+            if (snap.exists) {
+              const existing = snap.data() as Record<string, unknown> | undefined;
+              if (existing && existing.empty !== true && normalizeStoredSeries(existing.series).length > 0) {
+                return;
+              }
+            }
+            tx.set(ref, docData(cnpj, entry));
+          })
+        );
+      } else {
+        batch.set(ref, docData(cnpj, entry));
+      }
     }
-    await batch.commit();
+    await Promise.all([batch.commit(), ...negativeWrites]);
   } catch (error) {
     console.warn('[cvm] gravação do cache Firestore falhou:', (error instanceof Error ? error.message : undefined) || error);
   }
@@ -411,7 +486,8 @@ async function getMonthSeriesInner(
     const memFresh =
       mem.series.length > 0
         ? isPast || now - mem.fetchedAt < CURRENT_MONTH_CACHE_TTL_MS
-        : now - mem.fetchedAt < EMPTY_SERIES_TTL_MS;
+        : isFreshNegativeMonthCache(month, currentMonth, mem.fetchedAt, now) ||
+          now - mem.fetchedAt < EMPTY_SERIES_TTL_MS;
     if (memFresh) {
       result.set(cnpj, { series: mem.series, fetchedAt: mem.fetchedAt });
     } else {
@@ -433,6 +509,15 @@ async function getMonthSeriesInner(
         continue;
       }
       staleFallback.set(cnpj, { series: cached.series, fetchedAt: cached.fetchedAt, stale: true });
+    } else if (
+      cached &&
+      cached.series.length === 0 &&
+      cached.empty === true &&
+      isFreshNegativeMonthCache(month, currentMonth, cached.fetchedAt, now)
+    ) {
+      result.set(cnpj, cached);
+      monthMemoryCache.set(`${cnpj}|${month}`, cached);
+      continue;
     }
     stillMissing.push(cnpj);
   }
@@ -445,16 +530,25 @@ async function getMonthSeriesInner(
     // Mês ainda não publicado pela CVM (ex.: virada de mês): trata como série
     // vazia para que a busca continue nos meses anteriores.
     if (String((error instanceof Error ? error.message : undefined) || '').includes('cvm-http-404')) {
+      const negativeToStore = new Map<string, { series: FundQuotaEntry[]; fetchedAt: number }>();
       for (const cnpj of stillMissing) {
-        const empty: MonthSeriesResult = { series: [], fetchedAt: now, stale: true };
-        result.set(cnpj, empty);
-        // Cache negativo em memória: sem isto, repetir a consulta do
-        // mês 404 relia o Firestore e rebaixava o 404 da CVM toda vez.
-        if (!staleFallback.get(cnpj)?.series.length) {
-          monthMemoryCache.set(`${cnpj}|${month}`, { series: [], fetchedAt: now });
+        const stale = staleFallback.get(cnpj);
+        if (stale?.series.length) {
+          // Série stale não-vazia vence o 404: serve o stale, não vazio.
+          result.set(cnpj, stale);
+          continue;
+        }
+        result.set(cnpj, { series: [], fetchedAt: now, stale: true });
+        // Cache negativo em memória + Firestore (mês encerrado há 2+
+        // meses, TTL 30d): sem isto, repetir a consulta do mês 404
+        // relia o Firestore e rebaixava o 404 da CVM em toda lambda fria.
+        monthMemoryCache.set(`${cnpj}|${month}`, { series: [], fetchedAt: now });
+        if (isNegativeCacheableMonth(month, currentMonth)) {
+          negativeToStore.set(cnpj, { series: [], fetchedAt: now });
         }
       }
       trimMemoryCacheIfNeeded();
+      await writeMonthCacheToFirestore(month, negativeToStore);
       return result;
     }
     for (const cnpj of stillMissing) {
@@ -470,13 +564,27 @@ async function getMonthSeriesInner(
   const toStore = new Map<string, { series: FundQuotaEntry[]; fetchedAt: number }>();
 
   for (const cnpj of stillMissing) {
-    const series = extracted.get(cnpj) || [];
+    const series = extracted.byCnpj.get(cnpj) || [];
+    const stale = staleFallback.get(cnpj);
+    if (series.length === 0 && stale?.series.length) {
+      // Vazio transitório não apaga série stale: serve e mantém o stale.
+      result.set(cnpj, stale);
+      continue;
+    }
     const entry: MonthSeriesResult = { series, fetchedAt };
     result.set(cnpj, entry);
     monthMemoryCache.set(`${cnpj}|${month}`, entry);
-    // Vazia não grava no Firestore: CNPJ inexistente não pode virar mês
-    // imutável envenenando buscas futuras (só TTL negativo em memória).
-    if (series.length > 0) toStore.set(cnpj, entry);
+    // Vazia de mês encerrado há 2+ meses grava cache negativo com TTL
+    // de 30 dias (não imutável: vencido o TTL, busca de novo), só com
+    // sanity do CSV (alguma linha válida no arquivo — formato mudado
+    // extrai vazio para todos e não pode envenenar). Mês corrente ou
+    // anterior vazio não grava — a CVM ainda pode publicar.
+    if (
+      series.length > 0 ||
+      (extracted.validRows > 0 && isNegativeCacheableMonth(month, currentMonth))
+    ) {
+      toStore.set(cnpj, entry);
+    }
   }
   trimMemoryCacheIfNeeded();
 
@@ -582,8 +690,9 @@ async function loadSingleQuote(
  * Série histórica de cotas de vários fundos entre `from` e `to` (inclusive),
  * reaproveitando o cache mensal existente (memória + Firestore server-only).
  * Retorna todas as subclasses encontradas; quem chama filtra a sua.
- * Meses são buscados em sequência para não disparar dezenas de downloads
- * do informe da CVM em paralelo num range longo.
+ * Meses são buscados em paralelo com concorrência limitada: em
+ * sequência, um range desde 2019 (~97 meses) estourava o tempo da
+ * função em lambda fria e o cliente recebia "Failed to fetch".
  */
 export async function getFundQuotaSeries(
   rawCnpjs: string[],
@@ -602,19 +711,23 @@ export async function getFundQuotaSeries(
 
   // Começa um mês antes para incluir a última cota anterior a `from`
   // (forward-fill inicial; posição existente não vale R$ 0 no 1º dia).
+  const months: string[] = [];
   let month = shiftMonth(from.slice(0, 7), -1);
   const lastMonth = clampedTo.slice(0, 7);
-  let guard = 0;
-  while (month <= lastMonth && guard < 122) {
-    guard++;
-    const seriesMap = await getMonthSeries(cnpjs, month);
+  while (month <= lastMonth && months.length < 122) {
+    months.push(month);
+    month = shiftMonth(month, 1);
+  }
+  const monthResults = await mapWithConcurrency(months, FUND_MONTH_CONCURRENCY, (m) =>
+    getMonthSeries(cnpjs, m)
+  );
+  for (const seriesMap of monthResults) {
     for (const cnpj of cnpjs) {
       const series = seriesMap.get(cnpj)?.series || [];
       for (const entry of series) {
         if (entry.date <= clampedTo) result[cnpj].push(entry);
       }
     }
-    month = shiftMonth(month, 1);
   }
   for (const cnpj of cnpjs) {
     const sorted = result[cnpj].sort((a, b) =>
