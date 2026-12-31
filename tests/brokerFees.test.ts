@@ -10,6 +10,7 @@ import {
   formatBrokerFeeInput,
   lastUsedBrokerId,
   normalizeBrokerFees,
+  normalizeTaxOpeningLoss,
   parseBrokerFeeInput,
   suggestedBtgNectonBroker,
   validateBrokerFees,
@@ -258,7 +259,7 @@ describe('DARF com taxas por corretora', () => {
     expect(nov.brokerFees).toEqual([{ brokerId: 'btg-necton', brokerName: 'BTG/Necton', amount: 8 }]);
   });
 
-  it('pó deduz só a perna de abertura no mês do vencimento', () => {
+  it('pó deduz as duas pernas no mês do vencimento', () => {
     const months = computeTaxMonths(
       [asset('a', 'BBAS3')],
       [optionOp('a', 'BBASK219', 'sell', '2025-10-20', 100, 1000)],
@@ -266,8 +267,8 @@ describe('DARF com taxas por corretora', () => {
       [broker]
     );
     const nov = months.find((m) => m.month === '2025-11')!;
-    expect(nov.sales[0].result).toBe(996);
-    expect(nov.totalFees).toBe(4);
+    expect(nov.sales[0].result).toBe(992); // abertura 4 + vencimento 4
+    expect(nov.totalFees).toBe(8);
   });
 
   it('day trade de opção deduz as duas pernas na caixa day', () => {
@@ -322,7 +323,7 @@ describe('DARF com taxas por corretora', () => {
     expect(nov.totalFees).toBeCloseTo(36.96, 2);
   });
 
-  it('compra por exercício capitaliza taxas, exibe no mês do exercício e não duplica na venda', () => {
+  it('compra por exercício deduz taxas no mês e não capitaliza no custo médio', () => {
     const months = computeTaxMonths(
       [asset('a', 'RADL3')],
       [
@@ -334,13 +335,17 @@ describe('DARF com taxas por corretora', () => {
       [broker]
     );
     const may = months.find((m) => m.month === '2025-05')!;
-    expect(may.sales).toHaveLength(0);
-    expect(may.totalFees).toBe(10); // exercício 6 + abertura 4
+    // Abertura + exercício deduzem em maio (resultado negativo da
+    // categoria exercício), pela corretora da opção.
+    expect(may.sales).toHaveLength(1);
+    expect(may.sales[0]).toMatchObject({ category: 'exercise', result: -10, fees: 10 });
+    expect(may.totalFees).toBe(10);
     const aug = months.find((m) => m.month === '2025-08')!;
-    // custo 8064 - prêmio 552 + taxas 10 = 7522; resultado 22000 - 7522 - venda 10
-    expect(aug.sales[0].result).toBe(14468);
-    expect(aug.sales[0].fees).toBe(20);
-    expect(aug.totalFees).toBe(10); // exercício já exibido em maio
+    // custo 8064 - prêmio 552 = 7512 (taxa NÃO capitalizada);
+    // resultado 22000 - 7512 - venda 10, sem taxa de exercício antiga
+    expect(aug.sales[0].result).toBe(14478);
+    expect(aug.sales[0].fees).toBe(10);
+    expect(aug.totalFees).toBe(10);
   });
   it('zeragem parcial rateia a taxa de abertura entre os fechamentos', () => {
     const months = computeTaxMonths(
@@ -427,6 +432,32 @@ describe('DARF com taxas por corretora', () => {
     const nov = months.find((m) => m.month === '2025-11')!;
     // Tabela sobre 4.390 = 47,16 + aberturas 8 + compra no custo 2
     expect(nov.totalFees).toBeCloseTo(57.16, 2);
+  });
+
+  it('saldo inicial substitui o reconstruído a partir do mês seguinte, por caixa', () => {
+    const months = computeTaxMonths(
+      [asset('a', 'BBAS3')],
+      [
+        optionOp('a', 'BBASA219', 'sell', '2024-12-10', 100, 1000),
+        optionOp('a', 'BBASA219', 'buy', '2024-12-12', 100, 500),
+        optionOp('a', 'BBASB219', 'sell', '2025-01-10', 100, 1000),
+        optionOp('a', 'BBASB219', 'buy', '2025-01-13', 100, 673),
+      ],
+      '2025-03-15',
+      [broker],
+      { referenceMonth: '2024-12', common: 161.57, day: 829.67, fii: 0 }
+    );
+    const jan = months.find((m) => m.month === '2025-01')!;
+    // Resultado jan 327 - taxas 8 = 319; base 319 - 161,57 = 157,43
+    const option = jan.categories.find((c) => c.category === 'option')!;
+    expect(option.result).toBe(319);
+    expect(option.lossCarryIn).toBe(161.57);
+    expect(option.taxableBase).toBeCloseTo(157.43, 2);
+    const day = jan.categories.find((c) => c.category === 'day_trade')!;
+    expect(day.lossCarryOut).toBe(829.67);
+    expect(normalizeTaxOpeningLoss({ referenceMonth: '2024-13', common: 1, day: 0, fii: 0 })).toBeNull();
+    expect(normalizeTaxOpeningLoss({ referenceMonth: '2024-12', common: -1, day: 0, fii: 0 })).toBeNull();
+    expect(normalizeTaxOpeningLoss(null)).toBeNull();
   });
 
   it('taxa capitalizada exibida segue o custo médio, não FIFO', () => {

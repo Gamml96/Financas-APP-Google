@@ -383,13 +383,26 @@ service cloud.firestore {
         (data.brokerFees.size() < 11 || isValidBrokerFee(data.brokerFees[10])) &&
         (data.brokerFees.size() < 12 || isValidBrokerFee(data.brokerFees[11])));
     }
+    // Saldo inicial de prejuízo do DARF (userSettings.taxOpeningLoss):
+    // mês de referência + saldos por caixa, nunca negativos.
+    function isValidTaxOpeningLossField(data) {
+      return !('taxOpeningLoss' in data) || data.taxOpeningLoss == null ||
+        (data.taxOpeningLoss is map &&
+         data.taxOpeningLoss.keys().hasOnly(['referenceMonth', 'common', 'day', 'fii']) &&
+         data.taxOpeningLoss.referenceMonth is string &&
+         data.taxOpeningLoss.referenceMonth.matches('^(199[0-9]|20[0-9][0-9]|2100)-(0[1-9]|1[0-2])$') &&
+         data.taxOpeningLoss.common is number && data.taxOpeningLoss.common >= 0 && data.taxOpeningLoss.common <= 100000000 &&
+         data.taxOpeningLoss.day is number && data.taxOpeningLoss.day >= 0 && data.taxOpeningLoss.day <= 100000000 &&
+         data.taxOpeningLoss.fii is number && data.taxOpeningLoss.fii >= 0 && data.taxOpeningLoss.fii <= 100000000);
+    }
     function isValidLastBrokerIdField(data) {
       return !('lastBrokerId' in data) || data.lastBrokerId == null ||
         (data.lastBrokerId is string &&
          data.lastBrokerId.matches('^[A-Za-z0-9_-]{1,64}$'));
     }
     function isValidUserSettings(data) {
-      return isValidBrokerFeesField(data) && isValidLastBrokerIdField(data);
+      return isValidBrokerFeesField(data) && isValidLastBrokerIdField(data) &&
+        isValidTaxOpeningLossField(data);
     }
     // Update valida só o campo de corretora que a escrita está mudando:
     // brokerFees legado/inválido já gravado não pode travar as outras
@@ -399,7 +412,9 @@ service cloud.firestore {
       return (!changed.hasAny(['brokerFees']) ||
           isValidBrokerFeesField(request.resource.data)) &&
         (!changed.hasAny(['lastBrokerId']) ||
-          isValidLastBrokerIdField(request.resource.data));
+          isValidLastBrokerIdField(request.resource.data)) &&
+        (!changed.hasAny(['taxOpeningLoss']) ||
+          isValidTaxOpeningLossField(request.resource.data));
     }
 
     match /users/{userId} {
