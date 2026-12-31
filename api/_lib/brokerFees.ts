@@ -433,7 +433,10 @@ export function resolveBrokersForInstitutions(
       continue;
     }
     const base: BrokerFeeConfig = known
-      ? { ...known.config }
+      ? // Nome exato da instituição no extrato B3 (id/taxas da base
+        // conhecida): o cadastro nasce amarrado ao nome da B3, não a
+        // um apelido — lançamento e Ajustes mostram o mesmo nome.
+        { ...known.config, name: String(raw).trim().slice(0, 60) }
       : {
           id: brokerIdFromName(String(raw).trim()),
           name: String(raw).trim().slice(0, 60),

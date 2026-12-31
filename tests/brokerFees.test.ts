@@ -603,9 +603,18 @@ describe('corretora automática por linha do extrato B3', () => {
     ]);
     expect(resolved.created.map((b) => b.id)).toEqual(['btg', 'clear', 'genial', 'xp', 'c6', 'itau']);
     expect(resolved.created[0]).toMatchObject({
-      name: 'BTG Pactual', equityFee: 1.5, optionFee: 1.5,
+      name: 'BANCO BTG PACTUAL S/A', equityFee: 1.5, optionFee: 1.5,
       exerciseFee: 1.5, exerciseFeeMode: 'fixed', dayTradeFee: 1.5,
     });
+    // Nome nasce exato como no extrato B3 (id/taxas da base conhecida).
+    expect(resolved.created.map((b) => b.name)).toEqual([
+      'BANCO BTG PACTUAL S/A',
+      'CLEAR CORRETORA - GRUPO XP',
+      'GENIAL INVESTIMENTOS CVM S.A.',
+      'XP INVESTIMENTOS CCTVM S/A',
+      'BANCO C6 S.A.',
+      'BANCO ITAÚ S.A.',
+    ]);
     for (const other of resolved.created.slice(1)) {
       expect(other).toMatchObject({
         equityFee: 0, optionFee: 0, exerciseFee: 0,

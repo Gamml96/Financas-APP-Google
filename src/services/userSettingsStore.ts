@@ -238,6 +238,12 @@ export interface BrokerSettingsSelection {
   error: string | null;
   brokerFees: unknown;
   lastBrokerId: string | null;
+  /**
+   * Snapshot só do cache local: lista vazia aqui NÃO prova que não há
+   * corretora cadastrada (pode ser cópia velha anterior ao cadastro).
+   * Ajustes mostra "sincronizando" e trava salvar; DARF avisa stale.
+   */
+  fromCache: boolean;
 }
 
 export const selectBrokerSettings: UserSettingsSelector<BrokerSettingsSelection> = (
@@ -248,6 +254,7 @@ export const selectBrokerSettings: UserSettingsSelector<BrokerSettingsSelection>
   brokerFees: state.data?.brokerFees,
   lastBrokerId:
     typeof state.data?.lastBrokerId === 'string' ? state.data.lastBrokerId : null,
+  fromCache: state.fromCache,
 });
 
 export interface TaxDarfPaidSelection {
