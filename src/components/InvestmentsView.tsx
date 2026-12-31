@@ -159,13 +159,16 @@ import {
 import IrDarfCard from './IrDarfCard';
 import { shouldLoadMarketData, shouldRememberBroker } from '../services/quotaGuards';
 import {
+  loadUserSettingsFromServer,
   selectBrokerSettings,
   subscribeUserSettings,
   updateUserSettings,
 } from '../services/userSettings';
 import {
+  brokerIdForInstitution,
   lastUsedBrokerId,
   normalizeBrokerFees,
+  resolveBrokersForInstitutions,
   type BrokerFeeConfig,
 } from '../services/brokerFees';
 import PerformanceCard, {
@@ -1827,6 +1830,48 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
         'Importação cancelada: aguarde a sincronização com o servidor e aprove de novo.'
       );
     }
+    // Corretora automática por linha: a instituição de cada
+    // movimentação do extrato vira o brokerId dela (arquivo com
+    // instituições misturadas não recebe mais uma corretora só).
+    // Leitura fresca das configurações (1 leitura) para mesclar a base
+    // sem sobrescrever configuração feita em outro aparelho; corretora
+    // conhecida/desconhecida que falta é criada antes das operações.
+    // O seletor manual do modal vira só fallback para linha sem
+    // instituição (ou que não coube no teto de corretoras).
+    let resolvedBrokers: ReturnType<typeof resolveBrokersForInstitutions>;
+    try {
+      const settings = await loadUserSettingsFromServer(userId);
+      // Só linha com taxa cria base: provento/corporativo/renda fixa
+      // não grava brokerId, então não consome vaga do teto.
+      const taxableInstitutions = proposals
+        .filter((proposal) => {
+          if (proposal.kind === 'derivative') return true;
+          if (proposal.kind !== 'buy' && proposal.kind !== 'sell') return false;
+          const type =
+            proposal.newAsset?.type ||
+            assets.find((asset) => asset.id === proposal.assetId)?.type;
+          return type === 'stock' || type === 'fii' || type === 'etf';
+        })
+        .map((proposal) => proposal.institution);
+      resolvedBrokers = resolveBrokersForInstitutions(
+        normalizeBrokerFees(settings?.brokerFees),
+        taxableInstitutions
+      );
+      if (resolvedBrokers.created.length > 0) {
+        await updateUserSettings(userId, { brokerFees: resolvedBrokers.brokers });
+        setBrokers(resolvedBrokers.brokers);
+      }
+    } catch (error) {
+      console.error('[b3-import] erro ao resolver corretoras do extrato:', error);
+      throw new Error(
+        'Não consegui conferir/cadastrar as corretoras do extrato sem risco de sobrescrever Ajustes. Confira a conexão e aprove de novo; nada foi gravado.'
+      );
+    }
+    const fallbackBrokerId =
+      brokerId && resolvedBrokers.brokers.some((broker) => broker.id === brokerId)
+        ? brokerId
+        : null;
+    let lastImportedBrokerId: string | null = null;
     // Monta todas as escritas e fatia em lotes abaixo do limite de 500
     // do writeBatch. Ids determinísticos: repetir após erro parcial
     // regrava os mesmos documentos, sem duplicar operação nem ativo.
@@ -1870,19 +1915,24 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
         createdAt: Timestamp.now(),
         updatedAt: serverTimestamp(),
       };
-      // Corretora do arquivo: só operação com taxa (ação/ETF/FII/opção).
+      // Corretora da linha (instituição do extrato), com o seletor
+      // manual só como fallback: só operação com taxa
+      // (ação/ETF/FII/opção).
       const proposalAssetType =
         proposal.newAsset?.type ||
         assets.find((asset) => asset.id === assetId)?.type;
+      const lineBrokerId =
+        brokerIdForInstitution(resolvedBrokers, proposal.institution) || fallbackBrokerId;
       if (
-        brokerId &&
+        lineBrokerId &&
         (proposal.kind === 'derivative' ||
           ((proposal.kind === 'buy' || proposal.kind === 'sell') &&
             (proposalAssetType === 'stock' ||
               proposalAssetType === 'fii' ||
               proposalAssetType === 'etf')))
       ) {
-        opData.brokerId = brokerId;
+        opData.brokerId = lineBrokerId;
+        lastImportedBrokerId = lineBrokerId;
       }
       if (proposal.kind === 'income') opData.incomeKind = proposal.incomeKind ?? 'other';
       if (proposal.kind === 'derivative') {
@@ -1986,7 +2036,7 @@ export default function InvestmentsView({ userId, formatCurrency, section = 'inv
       chunks: chunks.length,
       ...quotaEstimate,
     });
-    await rememberBroker(brokerId);
+    await rememberBroker(lastImportedBrokerId || fallbackBrokerId);
     setFeedback({
       type: 'success',
       message: `Importação B3: ${proposals.length} ${

@@ -115,7 +115,14 @@ import {
   type DerivativeSide,
   type OptionType,
 } from './_lib/derivatives.js';
-import { isValidBrokerId, normalizeBrokerFees } from './_lib/brokerFees.js';
+import {
+  isValidBrokerFeeConfig,
+  isValidBrokerId,
+  normalizeBrokerFees,
+  resolveBrokersForInstitutions,
+  validateBrokerFees,
+  type BrokerFeeConfig,
+} from './_lib/brokerFees.js';
 import {
   ADMIN_EMAIL,
   SessionAuthError,
@@ -983,6 +990,9 @@ function handleIndex(res: VercelResponse): void {
         'GET  /api/v1/transactions/:id',
         'PATCH /api/v1/transactions/:id?scope=single|future',
         'DELETE /api/v1/transactions/:id?scope=single|future',
+        'GET  /api/v1/brokers',
+        'PUT  /api/v1/brokers',
+        'POST /api/v1/brokers/resolve',
         'GET  /api/v1/investments?type=&ticker=&summary=1&limit=&cursor=&includeOperations=0',
         'POST /api/v1/investments',
         'GET  /api/v1/investments/:id',
@@ -3048,6 +3058,85 @@ function parseBrokerIdField(
 async function loadConfiguredBrokers(db: Firestore, uid: string) {
   const snap = await db.collection('userSettings').doc(uid).get();
   return normalizeBrokerFees(snap.exists ? snap.data()?.brokerFees : undefined);
+}
+
+/** GET /brokers: corretoras/taxas configuradas (Ajustes). */
+async function handleListBrokers(db: Firestore, auth: AuthInfo, res: VercelResponse): Promise<void> {
+  requireScope(auth, 'investments:read');
+  ok(res, 200, { brokers: await loadConfiguredBrokers(db, auth.uid) });
+}
+
+/**
+ * PUT /brokers: substitui a lista inteira de corretoras/taxas
+ * (`{ brokers: [...] }`, mesmo formato de Ajustes). Item inválido ou
+ * duplicado é 400 sem gravar — nada é descartado em silêncio.
+ */
+async function handleReplaceBrokers(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:update');
+  const body = readBody(req);
+  const raw = body.brokers ?? body.brokerFees;
+  if (!Array.isArray(raw) || !raw.every((item) => isValidBrokerFeeConfig(item))) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"brokers" deve ser uma lista de { id, name, equityFee, optionFee, exerciseFee, exerciseFeeMode ("fixed"|"bovespa_classic"), dayTradeFee }.'
+    );
+  }
+  const brokers = normalizeBrokerFees(raw as BrokerFeeConfig[]);
+  const invalid = validateBrokerFees(brokers);
+  if (invalid || brokers.length !== raw.length) {
+    throw new ApiError(400, 'invalid-request', invalid || 'Corretora duplicada na lista.');
+  }
+  await db.collection('userSettings').doc(auth.uid).set({ brokerFees: brokers }, { merge: true });
+  ok(res, 200, { brokers });
+}
+
+/**
+ * POST /brokers/resolve: instituição do extrato B3 -> brokerId,
+ * criando a base que faltar (mesma regra da importação no app:
+ * conhecida com a base combinada, desconhecida zerada/tabela
+ * clássica, existente reutilizada sem sobrescrever taxas).
+ * Corpo: `{ institutions: ["BANCO BTG PACTUAL S/A", ...] }`.
+ */
+async function handleResolveBrokers(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:update');
+  const body = readBody(req);
+  if (
+    !Array.isArray(body.institutions) ||
+    body.institutions.length > 50 ||
+    !body.institutions.every((item) => typeof item === 'string' && item.length <= 120)
+  ) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"institutions" deve ser uma lista de até 50 nomes de instituição do extrato.'
+    );
+  }
+  const resolved = resolveBrokersForInstitutions(
+    await loadConfiguredBrokers(db, auth.uid),
+    body.institutions as string[]
+  );
+  if (resolved.created.length > 0) {
+    await db
+      .collection('userSettings')
+      .doc(auth.uid)
+      .set({ brokerFees: resolved.brokers }, { merge: true });
+  }
+  ok(res, 200, {
+    brokers: resolved.brokers,
+    created: resolved.created,
+    brokerIdByInstitution: resolved.brokerIdByInstitution,
+  });
 }
 
 function assertBrokerIdsConfigured(
@@ -6775,6 +6864,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       }
       if (method === 'DELETE' && id) {
         await handleDeleteTransaction(db, auth, req, id, res);
+        return;
+      }
+    }
+
+    if (resource === 'brokers') {
+      if (method === 'GET' && !id) {
+        await handleListBrokers(db, auth, res);
+        return;
+      }
+      if (method === 'PUT' && !id) {
+        await handleReplaceBrokers(db, auth, req, res);
+        return;
+      }
+      if (method === 'POST' && id === 'resolve' && path.length === 2) {
+        await handleResolveBrokers(db, auth, req, res);
         return;
       }
     }

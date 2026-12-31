@@ -1,8 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  brokerIdForInstitution,
   brokerIdFromName,
   classicBovespaExerciseFee,
+  MAX_BROKERS,
+  resolveBrokersForInstitutions,
   exerciseFeeAllocationsForSettlement,
   formatBrokerFeeInput,
   lastUsedBrokerId,
@@ -584,5 +587,75 @@ describe('persistência e API do brokerId', () => {
         type: 'buy', quantity: 1, unitPrice: 10, brokerId: 'id com espaço',
       })
     ).rejects.toThrow(/brokerId/);
+  });
+});
+
+describe('corretora automática por linha do extrato B3', () => {
+  it('cria a base conhecida faltante com as taxas combinadas', () => {
+    const resolved = resolveBrokersForInstitutions([], [
+      'BANCO BTG PACTUAL S/A',
+      'CLEAR CORRETORA - GRUPO XP',
+      'GENIAL INVESTIMENTOS CVM S.A.',
+      'XP INVESTIMENTOS CCTVM S/A',
+      'BANCO C6 S.A.',
+      'BANCO ITAÚ S.A.',
+      'BANCO BTG PACTUAL S/A',
+    ]);
+    expect(resolved.created.map((b) => b.id)).toEqual(['btg', 'clear', 'genial', 'xp', 'c6', 'itau']);
+    expect(resolved.created[0]).toMatchObject({
+      name: 'BTG Pactual', equityFee: 1.5, optionFee: 1.5,
+      exerciseFee: 1.5, exerciseFeeMode: 'fixed', dayTradeFee: 1.5,
+    });
+    for (const other of resolved.created.slice(1)) {
+      expect(other).toMatchObject({
+        equityFee: 0, optionFee: 0, exerciseFee: 0,
+        exerciseFeeMode: 'bovespa_classic', dayTradeFee: 0,
+      });
+    }
+    // Clear menciona XP no nome jurídico, mas a linha é da Clear.
+    expect(brokerIdForInstitution(resolved, 'CLEAR CORRETORA - GRUPO XP')).toBe('clear');
+    expect(brokerIdForInstitution(resolved, 'Banco BTG Pactual S/A')).toBe('btg');
+  });
+
+  it('reutiliza corretora já configurada sem duplicar nem sobrescrever taxas', () => {
+    const existing = [{ ...broker, equityFee: 9 }];
+    const resolved = resolveBrokersForInstitutions(existing, ['BANCO BTG PACTUAL S/A', 'NECTON']);
+    expect(resolved.created).toEqual([]);
+    expect(resolved.brokers).toEqual(existing);
+    expect(brokerIdForInstitution(resolved, 'BANCO BTG PACTUAL S/A')).toBe('btg-necton');
+  });
+
+  it('desconhecida vira base zerada/tabela com nome do extrato; vazia não cria', () => {
+    const resolved = resolveBrokersForInstitutions([], ['BANCO XYZ S.A.', '', null, undefined]);
+    expect(resolved.created).toHaveLength(1);
+    expect(resolved.created[0]).toMatchObject({
+      id: 'banco-xyz-s-a', name: 'BANCO XYZ S.A.', equityFee: 0,
+      exerciseFeeMode: 'bovespa_classic',
+    });
+    expect(brokerIdForInstitution(resolved, '')).toBeNull();
+  });
+
+  it('teto de corretoras: não cria nem inventa vínculo', () => {
+    const full = Array.from({ length: MAX_BROKERS }, (_, i) => ({
+      ...broker, id: `c${i}`, name: `Corretora ${i}`,
+    }));
+    const resolved = resolveBrokersForInstitutions(full, ['BANCO BTG PACTUAL S/A']);
+    expect(resolved.created).toEqual([]);
+    expect(brokerIdForInstitution(resolved, 'BANCO BTG PACTUAL S/A')).toBeNull();
+  });
+
+  it('importação grava brokerId por linha e API expõe /brokers', () => {
+    const view = readFileSync(new URL('../src/components/InvestmentsView.tsx', import.meta.url), 'utf8');
+    expect(view).toContain('brokerIdForInstitution(resolvedBrokers, proposal.institution)');
+    expect(view).toContain('loadUserSettingsFromServer(userId)');
+    const modal = readFileSync(new URL('../src/components/B3ImportModal.tsx', import.meta.url), 'utf8');
+    expect(modal).toContain('Corretora automática por linha do extrato');
+    expect(modal).not.toContain('Corretora deste arquivo');
+    const api = readFileSync(new URL('../api/v1.ts', import.meta.url), 'utf8');
+    expect(api).toContain("resource === 'brokers'");
+    expect(api).toContain('handleResolveBrokers');
+    const skill = readFileSync(new URL('../public/vidi-skill.md', import.meta.url), 'utf8');
+    expect(skill).toContain('POST /brokers/resolve');
+    expect(skill).toContain('version: 2026-12-31');
   });
 });
