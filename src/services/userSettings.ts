@@ -5,9 +5,9 @@
  * Corretoras, Investimentos, IR/DARF), com seletores que só avisam
  * quem usa o campo que mudou — ver o núcleo puro e o porquê em
  * `userSettingsStore.ts`. `includeMetadataChanges` é necessário para
- * o IR/DARF saber se as marcações de pago já foram confirmadas pelo
- * servidor; os demais seletores ignoram metadata e o dedup da store
- * não os acorda em eco de metadata.
+ * IR/DARF e corretoras saberem se o snapshot já foi confirmado pelo
+ * servidor (fromCache); os demais seletores ignoram metadata e o
+ * dedup da store não os acorda em eco de metadata.
  */
 
 import { db, doc, onSnapshot, setDoc } from '../firebase';

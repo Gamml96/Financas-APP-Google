@@ -89,8 +89,8 @@ describe('userSettings store singleton', () => {
       taxDarfPaid: {},
     });
     // Eco de metadata + escrita em outro campo: objetos novos, mesmo
-    // conteúdo nas fatias — ninguém acorda, exceto o DARF, cujo
-    // seletor inclui fromCache de propósito.
+    // conteúdo nas fatias — ninguém acorda, exceto DARF e corretoras,
+    // cujos seletores incluem fromCache de propósito.
     source.emit(
       'u1',
       {
@@ -101,7 +101,7 @@ describe('userSettings store singleton', () => {
       true
     );
     expect(mappings).toHaveLength(1);
-    expect(brokers).toHaveLength(1);
+    expect(brokers).toHaveLength(2);
     expect(darf).toHaveLength(2);
 
     // Mudou só categoryMappings: só o App acorda.
@@ -115,7 +115,7 @@ describe('userSettings store singleton', () => {
       true
     );
     expect(mappings).toHaveLength(2);
-    expect(brokers).toHaveLength(1);
+    expect(brokers).toHaveLength(2);
     expect(darf).toHaveLength(2);
   });
 
@@ -186,6 +186,27 @@ describe('userSettings store singleton', () => {
     });
     // Quem já estava também recebe a recuperação.
     expect(seen[seen.length - 1]).toMatchObject({ loaded: true, error: null });
+  });
+
+  it('corretoras: cache vazio stale, servidor com as 6 confirma (regressão)', () => {
+    const source = fakeDocSource();
+    const store = createUserSettingsStore(source.subscribeDoc);
+    const seen: Array<{ fromCache: boolean; brokerFees: unknown }> = [];
+    store.subscribe('u1', selectBrokerSettings, (s) => seen.push(s));
+    // Cópia velha do aparelho, anterior ao cadastro: vazia e fromCache.
+    source.emit('u1', { brokerFees: [] }, true);
+    expect(seen[seen.length - 1]).toMatchObject({ loaded: true, fromCache: true, brokerFees: [] });
+    // Servidor confirma as 6 cadastradas.
+    const six = ['btg', 'clear', 'genial', 'xp', 'c6', 'itau'].map((id) => ({ id }));
+    source.emit('u1', { brokerFees: six }, false);
+    expect(seen[seen.length - 1]).toMatchObject({ fromCache: false, brokerFees: six });
+    // Ajustes trava salvar no cache vazio; DARF avisa stale.
+    const manager = readFileSync(new URL('../src/components/BrokerFeesManager.tsx', import.meta.url), 'utf8');
+    expect(manager).toContain('brokersFromCache');
+    expect(manager).toContain('Sincronizando corretoras com o servidor');
+    const darf = readFileSync(new URL('../src/components/IrDarfCard.tsx', import.meta.url), 'utf8');
+    expect(darf).toContain('brokersStale');
+    expect(darf).toContain('Corretoras ainda sincronizando');
   });
 
   it('documento inexistente carrega vazio (sem erro)', () => {

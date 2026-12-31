@@ -317,7 +317,8 @@ já foi pago (fatura pelo restante; débito com `isPaid: true` não vence mais).
   instituição do extrato: BTG/Necton R$ 1,50 em tudo (exercício fixo);
   Clear, Genial, XP, C6 e Itaú zeradas com exercício pela tabela
   clássica Bovespa; instituição desconhecida zerada/tabela com o nome
-  do extrato; corretora já configurada é reutilizada sem sobrescrever
+  do extrato; corretora conhecida criada também nasce com o nome
+  exato da instituição no extrato B3 (id/taxas da base conhecida); corretora já configurada é reutilizada sem sobrescrever
   taxas; no teto de 12 corretoras o valor vem `null` (sem vínculo,
   taxa estimada zero). Confirme com o usuário antes de `PUT`/`resolve` que crie base,
   e nunca invente taxa que ele não confirmou.
