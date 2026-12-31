@@ -76,7 +76,7 @@ export function operationSource(operation: {
 }
 
 
-/** Evento corporativo (operação `corporate`): mexe só na quantidade, custo total preservado. */
+/** Evento corporativo (`corporate`): split/grupamento preservam custo; bonificação pode somar custo de ata. */
 export type CorporateKind = 'bonus' | 'split' | 'reverse_split';
 export const CORPORATE_KINDS: CorporateKind[] = ['bonus', 'split', 'reverse_split'];
 export const CORPORATE_KIND_LABEL: Record<CorporateKind, string> = {
@@ -174,7 +174,7 @@ export interface InvestmentOperation {
   correctionQuantity?: number;
   /** Provento: tipo do rendimento recebido. Só em type='income' */
   incomeKind?: IncomeKind | null;
-  /** Evento corporativo: tipo. Só em type='corporate'; quantity é o delta (bônus/split somam, grupamento subtrai) */
+  /** Evento corporativo: tipo. Só em type='corporate'; quantity é o delta (bônus/split somam, grupamento subtrai). Em bonus, amount/unitPrice são o custo fiscal de ata (opcional). */
   corporateKind?: CorporateKind | null;
   /** Derivativo: só 'option' por enquanto (futuros fora). Só em type='derivative' */
   derivativeKind?: DerivativeKind | null;
@@ -399,8 +399,17 @@ export function corporateQuantityDelta(operation: InvestmentOperation): number {
   return operation.corporateKind === 'reverse_split' ? -qty : qty;
 }
 
-/** Aplica evento corporativo: quantidade muda, custo total preservado, preço médio recalcula. */
+/** Custo fiscal de ata da bonificação (amount manda; unitPrice deriva). */
+export function corporateBonusCost(operation: InvestmentOperation): number {
+  if (operation.type !== 'corporate' || operation.corporateKind !== 'bonus') return 0;
+  const amount = Math.max(0, Number(operation.amount) || 0);
+  if (amount > 0) return amount;
+  return Math.max(0, Number(operation.quantity) || 0) * Math.max(0, Number(operation.unitPrice) || 0);
+}
+
+/** Aplica evento corporativo; bonificação soma custo de ata, split/grupamento preservam custo. */
 function applyCorporate(state: { quantity: number; totalCost: number; averagePrice: number }, operation: InvestmentOperation): void {
+  state.totalCost += corporateBonusCost(operation);
   state.quantity = Math.max(0, state.quantity + corporateQuantityDelta(operation));
   if (state.quantity <= 1e-9) { state.quantity = 0; state.totalCost = 0; state.averagePrice = 0; return; }
   state.averagePrice = state.totalCost / state.quantity;

@@ -4562,15 +4562,80 @@ async function parseOperationDraftInner(
   }
 
   if (type === 'corporate') {
-    // Evento corporativo: quantity é o delta de quantidade (bônus/split
-    // somam, grupamento subtrai), amount/unitPrice zerados, custo preservado.
+    // Evento corporativo: quantity é o delta. Split/grupamento têm custo
+    // zero; bonificação aceita custo fiscal de ata em amount e/ou
+    // unitPrice (um deriva o outro). Editar sem informar preserva o
+    // custo gravado; null/0 limpa explicitamente.
     const qtyRaw = hasOwnField(body, 'quantity') && hasValue(body.quantity) ? body.quantity : editing ? editing.quantity : undefined;
     if (qtyRaw === undefined) throw new ApiError(400, 'invalid-request', 'O campo "quantity" (delta de quantidade do evento) é obrigatório.');
+    const quantity = readPositiveNumber(qtyRaw, 'quantity');
+    const corporateKind = parseCorporateKindField(body, editing);
+    const amountProvided = hasOwnField(body, 'amount') && body.amount !== undefined;
+    const priceProvided = hasOwnField(body, 'unitPrice') && body.unitPrice !== undefined;
+    let amount = 0;
+    let unitPrice = 0;
+    if (corporateKind === 'bonus') {
+      const readCost = (value: unknown, field: string) => {
+        if (value === null || value === '') return 0;
+        const parsed = readFiniteNumber(value, field);
+        if (parsed < 0) {
+          throw new ApiError(400, 'invalid-request', `O campo "${field}" não pode ser negativo.`);
+        }
+        return parsed;
+      };
+      const amountValue = amountProvided ? readCost(body.amount, 'amount') : null;
+      const priceValue = priceProvided ? readCost(body.unitPrice, 'unitPrice') : null;
+      if (amountValue !== null && priceValue !== null && amountValue > 0 && priceValue > 0) {
+        amount = round2(amountValue);
+        unitPrice = priceValue;
+        if (amount > MAX_OPERATION_VALUE || unitPrice > MAX_OPERATION_VALUE) {
+          throw new ApiError(400, 'invalid-request', 'Custo da bonificação excede o limite permitido.');
+        }
+        if (Math.abs(round2(quantity * unitPrice) - amount) > 0.01) {
+          throw new ApiError(
+            400,
+            'invalid-request',
+            'Informe só "amount" ou só "unitPrice" para a bonificação, ou valores consistentes (quantity × unitPrice = amount).'
+          );
+        }
+      } else if (amountValue !== null && amountValue > 0) {
+        amount = round2(amountValue);
+        if (amount > MAX_OPERATION_VALUE) throw new ApiError(400, 'invalid-request', 'Custo da bonificação excede o limite permitido.');
+        unitPrice = quantity > 0 ? round8(amount / quantity) : 0;
+      } else if (priceValue !== null && priceValue > 0) {
+        unitPrice = priceValue;
+        amount = round2(quantity * unitPrice);
+        if (unitPrice > MAX_OPERATION_VALUE || amount > MAX_OPERATION_VALUE) {
+          throw new ApiError(400, 'invalid-request', 'Custo da bonificação excede o limite permitido.');
+        }
+      } else if (amountProvided || priceProvided) {
+        // null/0 explícito limpa (inclusive um lado null com o outro 0).
+        amount = 0;
+        unitPrice = 0;
+      } else if (editing?.type === 'corporate' && editing.corporateKind === 'bonus') {
+        // Editar só quantidade preserva o custo total de ata e deriva o
+        // unitário, mantendo quantity × unitPrice = amount.
+        amount = round2(Math.max(0, Number(editing.amount) || 0));
+        if (amount <= 0 && Number(editing.unitPrice) > 0) {
+          amount = round2(Math.max(0, Number(editing.quantity) || 0) * Number(editing.unitPrice));
+        }
+        unitPrice = quantity > 0 ? round8(amount / quantity) : 0;
+      }
+    } else if (
+      (amountProvided && body.amount !== null && body.amount !== '' && readFiniteNumber(body.amount, 'amount') !== 0) ||
+      (priceProvided && body.unitPrice !== null && body.unitPrice !== '' && readFiniteNumber(body.unitPrice, 'unitPrice') !== 0)
+    ) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        '"amount"/"unitPrice" (custo de ata) só valem para bonificação ("corporateKind": "bonus"); split/grupamento têm custo zero.'
+      );
+    }
     return {
       type, date, dateProvided,
-      quantity: readPositiveNumber(qtyRaw, 'quantity'),
-      unitPrice: 0, amount: 0, quotaDate: null, contractedRate: null,
-      corporateKind: parseCorporateKindField(body, editing),
+      quantity,
+      unitPrice, amount, quotaDate: null, contractedRate: null,
+      corporateKind,
     };
   }
 

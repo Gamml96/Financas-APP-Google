@@ -588,6 +588,61 @@ describe('provento no modelo', () => {
   });
 });
 
+describe('custo de ata da bonificação', () => {
+  it('API deriva amount/unitPrice, preserva edição e rejeita split com custo', async () => {
+    const asset = { ...petr, nickname: null, ticker: 'PETR4' };
+    const byUnit = await parseOperationDraft(asset as never, null, {
+      type: 'corporate', date: '2023-06-13', quantity: 5, corporateKind: 'bonus', unitPrice: 6.52,
+    });
+    expect(byUnit).toMatchObject({ amount: 32.6, unitPrice: 6.52, corporateKind: 'bonus' });
+    const byAmount = await parseOperationDraft(asset as never, null, {
+      type: 'corporate', date: '2023-06-13', quantity: 5, corporateKind: 'bonus', amount: 32.6,
+    });
+    expect(byAmount.unitPrice).toBeCloseTo(6.52);
+    const editing = existingOp({
+      id: 'bonus1', type: 'corporate', corporateKind: 'bonus',
+      date: new Date(2023, 5, 13, 12), quantity: 5, unitPrice: 6.52, amount: 32.6,
+    });
+    const preserved = await parseOperationDraft(asset as never, editing as never, { quantity: 5 });
+    expect(preserved).toMatchObject({ amount: 32.6, unitPrice: 6.52 });
+    const cleared = await parseOperationDraft(asset as never, editing as never, { amount: null });
+    expect(cleared).toMatchObject({ amount: 0, unitPrice: 0 });
+    await expect(parseOperationDraft(asset as never, null, {
+      type: 'corporate', quantity: 5, corporateKind: 'bonus', amount: 10, unitPrice: 6.52,
+    })).rejects.toThrow(/consistentes/);
+    await expect(parseOperationDraft(asset as never, null, {
+      type: 'corporate', quantity: 100, corporateKind: 'split', amount: 10,
+    })).rejects.toThrow(/só valem para bonificação/);
+    const quantityOnly = await parseOperationDraft(asset as never, editing as never, { quantity: 10 });
+    expect(quantityOnly.amount).toBeCloseTo(32.6);
+    expect(quantityOnly.unitPrice).toBeCloseTo(3.26);
+    const nullAmountWithUnit = await parseOperationDraft(asset as never, null, {
+      type: 'corporate', quantity: 5, corporateKind: 'bonus', amount: null, unitPrice: 6.52,
+    });
+    expect(nullAmountWithUnit.amount).toBeCloseTo(32.6);
+    await expect(parseOperationDraft(asset as never, editing as never, { amount: -32.6 }))
+      .rejects.toThrow(/não pode ser negativo/);
+    await expect(parseOperationDraft(asset as never, null, {
+      type: 'corporate', quantity: 1_000_000, corporateKind: 'bonus', unitPrice: 1_000_000_000_000,
+    })).rejects.toThrow(/excede o limite/);
+  });
+
+  it('reconstrução B3 soma custo de ata da bonificação', () => {
+    const row = (data: string, mov: string, qtd: number, preco: unknown, valor: unknown) => ({
+      Data: data, 'Entrada/Saída': 'Credito', Movimentação: mov, Produto: 'ABCD3 - EMPRESA EXEMPLO',
+      Instituição: 'CORRETORA X', Quantidade: qtd, 'Preço unitário': preco, 'Valor da Operação': valor,
+    });
+    const proposals = buildB3Proposals([
+      row('01/01/2026', 'Transferência - Liquidação', 100, 10, 1000),
+      row('02/01/2026', 'Bonificação em Ativos', 5, 6.52, 32.6),
+    ], [], []);
+    expect(proposals[1]).toMatchObject({ kind: 'corporate', corporateKind: 'bonus', amount: 32.6, unitPrice: 6.52 });
+    const sim = simulateB3Reconstruction(proposals);
+    expect(sim.assets[0].finalQuantity).toBe(105);
+    expect(sim.assets[0].finalCost).toBeCloseTo(1032.6);
+  });
+});
+
 describe('mustFix da revisão PR #29', () => {
   it('PATCH grava incomeKind: troca kind e converte de/para income', async () => {
     const asset = { ...petr, nickname: null, ticker: 'PETR4' };

@@ -666,6 +666,25 @@ describe('estimado pelo fluxo de caixa (sem cotação)', () => {
     expect(asset.daily[asset.daily.length - 1].index).toBeCloseTo(110, 4);
   });
 
+  it('bonificação com custo de ata não vira fluxo nem ganho inventado', () => {
+    const asset = buildAssetPerformance(
+      stock({
+        operations: [
+          { type: 'buy', date: '2026-01-01', quantity: 100, amount: 1000 },
+          { type: 'corporate', corporateKind: 'bonus', date: '2026-01-05', quantity: 10, unitPrice: 6.52, amount: 65.2 },
+          { type: 'sell', date: '2026-01-10', quantity: 110, amount: 1100 },
+        ],
+        prices: null,
+      }),
+      '2026-01-01',
+      '2026-01-12'
+    );
+    const bonusDay = asset.daily.find((d) => d.date === '2026-01-05');
+    expect(bonusDay?.flow).toBe(0);
+    expect(bonusDay?.dailyReturn).toBe(0);
+    expect(bonusDay?.netContributed).toBe(1000);
+  });
+
   it('agregação inclui estimado e lista estimatedAssetIds', () => {
     const estimated = buildAssetPerformance(
       stock({

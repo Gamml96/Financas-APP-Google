@@ -188,6 +188,15 @@ describe('computePosition — evento corporativo', () => {
     expect(p.invested).toBeCloseTo(1000);
     expect(p.averagePrice).toBeCloseTo(1000 / 110);
   });
+  it('bonificação com custo de ata soma ao custo total e ao preço médio', () => {
+    const p = computePosition(ACAO, [
+      op({ quantity: 100, unitPrice: 10, amount: 1000 }),
+      op({ type: 'corporate', corporateKind: 'bonus', date: '2026-02-10', quantity: 5, unitPrice: 6.52, amount: 32.6 }),
+    ]);
+    expect(p.quantity).toBe(105);
+    expect(p.invested).toBeCloseTo(1032.6);
+    expect(p.averagePrice).toBeCloseTo(1032.6 / 105);
+  });
   it('split e grupamento ajustam quantidade sem mexer no custo', () => {
     const p = computePosition(ACAO, [
       op({ quantity: 100, unitPrice: 10, amount: 1000 }),

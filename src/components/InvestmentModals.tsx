@@ -3,9 +3,11 @@ import { motion } from 'motion/react';
 import { X, Loader2, AlertCircle, Info, Calendar, Search, Check, SlidersHorizontal } from 'lucide-react';
 import { cn } from '../utils/cn';
 import {
+  CORPORATE_KIND_LABEL,
   INCOME_KIND_LABEL,
   INVESTMENT_TYPE_INFO,
   INVESTMENT_TYPE_ORDER,
+  type CorporateKind,
   type IncomeKind,
   type Investment,
   type InvestmentAdjustMode,
@@ -1405,6 +1407,8 @@ export interface OperationFormPayload {
   adjustMode?: InvestmentAdjustMode;
   /** Provento: tipo do rendimento recebido */
   incomeKind?: IncomeKind | null;
+  /** Evento corporativo: bonificação/split/grupamento */
+  corporateKind?: CorporateKind | null;
   /** Derivativo (opção): série, lado, call/put, vencimento e base */
   derivativeCode?: string | null;
   derivativeSide?: DerivativeSide | null;
@@ -1479,12 +1483,20 @@ export function InvestmentOperationModal({
     operation ? toIsoDate(operation.date) || todayIsoDate() : todayIsoDate()
   );
   const [quantity, setQuantity] = useState(
-    operation && (usesQuotes || isTesouro || operation.type === 'adjust')
+    operation && (usesQuotes || isTesouro || operation.type === 'adjust' || operation.type === 'corporate')
       ? String(operation.quantity ?? 0).replace('.', ',')
       : ''
   );
   const [unitPrice, setUnitPrice] = useState(
-    operation && usesQuotes ? String(operation.unitPrice ?? 0).replace('.', ',') : ''
+    operation && (usesQuotes || operation.type === 'corporate')
+      ? String(
+          Number(operation.unitPrice) > 0
+            ? operation.unitPrice
+            : operation.type === 'corporate' && Number(operation.quantity) > 0
+              ? Number(operation.amount || 0) / Number(operation.quantity)
+              : 0
+        ).replace('.', ',')
+      : ''
   );
   const [amount, setAmount] = useState(
     operation ? String(operation.amount ?? 0).replace('.', ',') : ''
@@ -1495,6 +1507,7 @@ export function InvestmentOperationModal({
       : ''
   );
   const [incomeKind, setIncomeKind] = useState<IncomeKind>(operation?.incomeKind ?? 'dividend');
+  const [corporateKind, setCorporateKind] = useState<CorporateKind>(operation?.corporateKind ?? 'bonus');
   const [derivativeCode, setDerivativeCode] = useState(operation?.derivativeCode ?? '');
   const [derivativeSide, setDerivativeSide] = useState<DerivativeSide>(
     operation?.derivativeSide ?? 'sell'
@@ -1534,6 +1547,7 @@ export function InvestmentOperationModal({
   const isAdjust = opType === 'adjust';
   const isIncome = opType === 'income';
   const isDerivative = opType === 'derivative';
+  const isCorporate = opType === 'corporate';
   const parsedOption = isDerivative ? parseOptionCode(derivativeCode) : null;
   const inferredDerivativeExpiry =
     parsedOption && /^\d{4}-\d{2}-\d{2}$/.test(date)
@@ -1562,6 +1576,15 @@ export function InvestmentOperationModal({
       label: 'Em relação à estimativa do app',
       value: `${drift >= 0 ? '+' : '−'}${formatCurrency(Math.abs(drift))}`,
       tone: drift === 0 ? 'neutral' : Math.abs(drift) <= 0.005 * currentEstimatedValue ? 'neutral' : 'positive',
+    };
+  } else if (isCorporate && isFinite(parsedQuantity) && parsedQuantity > 0) {
+    const delta = corporateKind === 'reverse_split' ? -parsedQuantity : parsedQuantity;
+    const newQuantity = Math.max(0, basePosition.quantity + delta);
+    const bonusCost = corporateKind === 'bonus' ? total : 0;
+    preview = {
+      label: 'Novo preço médio estimado',
+      value: formatCurrency(newQuantity > 0 ? (basePosition.invested + bonusCost) / newQuantity : 0),
+      tone: 'neutral',
     };
   } else if (isDerivative && total > 0) {
     preview = {
@@ -1639,6 +1662,35 @@ export function InvestmentOperationModal({
         onClose();
       } catch (err) {
         setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar o provento. Tente novamente.');
+        setSaving(false);
+      }
+      return;
+    }
+
+    if (isCorporate) {
+      if (!isFinite(parsedQuantity) || parsedQuantity <= 0) {
+        setError('Informe a quantidade do evento maior que zero.');
+        return;
+      }
+      const bonusPrice = corporateKind === 'bonus' && unitPrice.trim() ? parsedPrice : 0;
+      if (corporateKind === 'bonus' && unitPrice.trim() && (!isFinite(bonusPrice) || bonusPrice < 0)) {
+        setError('Custo de ata por ação inválido. Informe zero ou deixe em branco se não houver.');
+        return;
+      }
+      setSaving(true);
+      try {
+        await onSubmit({
+          type: 'corporate',
+          date: fromIsoDate(date),
+          quantity: parsedQuantity,
+          unitPrice: bonusPrice,
+          amount: Math.round(parsedQuantity * bonusPrice * 100) / 100,
+          corporateKind,
+          brokerId: null,
+        });
+        onClose();
+      } catch (err) {
+        setError((err instanceof Error ? err.message : undefined) || 'Não foi possível salvar o evento corporativo. Tente novamente.');
         setSaving(false);
       }
       return;
@@ -1916,7 +1968,9 @@ export function InvestmentOperationModal({
                       ? 'Provento'
                       : isDerivative
                         ? 'Opção'
-                        : 'Ajustar posição'}{' '}
+                        : isCorporate
+                          ? 'Evento corporativo'
+                          : 'Ajustar posição'}{' '}
               · {assetDisplayName(asset).title}
             </h2>
             <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{assetDisplayName(asset).subtitle || assetDisplayName(asset).automatic}</p>
@@ -1934,7 +1988,7 @@ export function InvestmentOperationModal({
         <div
           className={cn(
             'grid gap-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl',
-            usesQuotes ? 'grid-cols-5' : 'grid-cols-4'
+            usesQuotes ? 'grid-cols-6' : 'grid-cols-5'
           )}
         >
           <button
@@ -2000,6 +2054,18 @@ export function InvestmentOperationModal({
               Opção
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setOpType('corporate')}
+            className={cn(
+              'py-2 rounded-lg text-sm font-semibold transition-all',
+              isCorporate
+                ? 'bg-white dark:bg-slate-900 text-teal-600 dark:text-teal-400 shadow-sm'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+            )}
+          >
+            Evento
+          </button>
         </div>
 
         <div className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl border border-slate-200 dark:border-slate-700">
@@ -2204,7 +2270,66 @@ export function InvestmentOperationModal({
           </div>
         )}
 
-        {isIncome ? (
+        {isCorporate ? (
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="operation-corporate-kind" className={labelClass}>
+                Tipo de evento
+              </label>
+              <select
+                id="operation-corporate-kind"
+                value={corporateKind}
+                onChange={(e) => setCorporateKind(e.target.value as CorporateKind)}
+                className={inputClass}
+              >
+                {(Object.keys(CORPORATE_KIND_LABEL) as CorporateKind[]).map((kind) => (
+                  <option key={kind} value={kind}>
+                    {CORPORATE_KIND_LABEL[kind]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="operation-quantity" className={labelClass}>
+                Quantidade do evento
+              </label>
+              <input
+                id="operation-quantity"
+                type="text"
+                inputMode="decimal"
+                value={quantity}
+                onChange={(e) => setQuantity(e.target.value)}
+                placeholder="Ex.: 5"
+                className={inputClass}
+                autoFocus
+              />
+            </div>
+            {corporateKind === 'bonus' && (
+              <div className="col-span-2">
+                <label htmlFor="operation-price" className={labelClass}>
+                  Custo de ata por ação (R$, opcional)
+                </label>
+                <input
+                  id="operation-price"
+                  type="text"
+                  inputMode="decimal"
+                  value={unitPrice}
+                  onChange={(e) => setUnitPrice(e.target.value)}
+                  placeholder="Ex.: 6,52 — em branco = custo zero"
+                  className={inputClass}
+                />
+                <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
+                  Valor atribuído em ata: soma ao custo total/preço médio e ao custo fiscal do DARF, sem virar aporte.
+                </p>
+              </div>
+            )}
+            {corporateKind !== 'bonus' && (
+              <p className="col-span-2 text-[11px] text-slate-400 dark:text-slate-500">
+                Split/grupamento só ajustam a quantidade e preservam o custo total.
+              </p>
+            )}
+          </div>
+        ) : isIncome ? (
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label htmlFor="operation-income-kind" className={labelClass}>
@@ -2368,13 +2493,13 @@ export function InvestmentOperationModal({
         )}
 
         <div className="bg-slate-50 dark:bg-slate-800/50 rounded-xl p-3 border border-slate-200 dark:border-slate-700 space-y-1.5 text-sm">
-          {(isAdjust || isTesouro || isIncome ? validAmount > 0 : usesQuotes ? total > 0 : validAmount > 0) && (
+          {(isCorporate ? total > 0 : isAdjust || isTesouro || isIncome ? validAmount > 0 : usesQuotes ? total > 0 : validAmount > 0) && (
             <div className="flex items-center justify-between">
               <span className="text-slate-500 dark:text-slate-400">
                 {isAdjust ? 'Valor informado' : 'Total da operação'}
               </span>
               <span className="font-bold text-slate-900 dark:text-slate-100">
-                {formatCurrency(isAdjust || isTesouro || isIncome ? validAmount : usesQuotes ? total : validAmount)}
+                {formatCurrency(isCorporate ? total : isAdjust || isTesouro || isIncome ? validAmount : usesQuotes ? total : validAmount)}
               </span>
             </div>
           )}
@@ -2403,7 +2528,7 @@ export function InvestmentOperationModal({
               </span>
             </div>
           )}
-          {!preview && (usesQuotes && !isTesouro && !isIncome ? total <= 0 : validAmount <= 0) && (
+          {!preview && (isCorporate ? !(parsedQuantity > 0) : usesQuotes && !isTesouro && !isIncome ? total <= 0 : validAmount <= 0) && (
             <p className="text-xs text-slate-400 dark:text-slate-500">
               Preencha os valores para ver o resumo da operação.
             </p>
@@ -2434,7 +2559,7 @@ export function InvestmentOperationModal({
             )}
           >
             {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-            {editing ? 'Salvar alterações' : isAdjust ? 'Salvar ajuste' : isIncome ? 'Salvar provento' : isBuy ? info.buyLabel : info.sellLabel}
+            {editing ? 'Salvar alterações' : isAdjust ? 'Salvar ajuste' : isIncome ? 'Salvar provento' : isCorporate ? 'Salvar evento' : isBuy ? info.buyLabel : info.sellLabel}
           </button>
         </div>
       </form>
