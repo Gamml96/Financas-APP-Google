@@ -153,6 +153,36 @@ export function performanceRange(
   return { from: earliest < floor ? floor : earliest, to: todayIso };
 }
 
+export const HISTORY_NETWORK_ERROR_MESSAGE =
+  'Não foi possível buscar o histórico agora. Verifique a conexão e tente novamente.';
+
+/**
+ * Fetch do histórico com um retry em falha de rede. A primeira chamada
+ * em lambda fria pode estourar o tempo da função e derrubar a conexão
+ * ("Failed to fetch" cru); a segunda reaproveita cache/single-flight do
+ * servidor e costuma responder. Resposta HTTP (401/403/500) não é
+ * retentada — só rejeição de rede. Erro final em português.
+ */
+export async function fetchHistoryWithRetry(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  delayMs = 1000
+): Promise<Response> {
+  try {
+    return await fetchFn(url, init);
+  } catch {
+    // Respiro curto antes de retentar: não martela o servidor que
+    // acabou de derrubar a conexão.
+    if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    try {
+      return await fetchFn(url, init);
+    } catch {
+      throw new Error(HISTORY_NETWORK_ERROR_MESSAGE);
+    }
+  }
+}
+
 async function fetchHistoryChunk(
   tickers: string[],
   funds: string[],
@@ -167,7 +197,7 @@ async function fetchHistoryChunk(
   if (tickers.length > 0) params.set('tickers', tickers.join(','));
   if (funds.length > 0) params.set('funds', funds.join(','));
   if (tesouro.length > 0) params.set('tesouro', tesouro.join(','));
-  const response = await fetch(`/api/history?${params.toString()}`, {
+  const response = await fetchHistoryWithRetry(fetch, `/api/history?${params.toString()}`, {
     headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
   });
   if (response.status === 401) {
