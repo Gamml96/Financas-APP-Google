@@ -22,7 +22,7 @@ Depois da primeira sincronização completa, cada coleção é ouvida com:
 
 ```
 where('userId', '==', uid) + orderBy('updatedAt') + orderBy(documentId())
-  + startAfter(cursor.updatedAt, doc(db, coleção, cursor.docId))
+  + startAfter(cursor.updatedAt, cursor.docId)
 ```
 
 - O **cursor** é o par composto (`updatedAt`, docId) do documento
