@@ -282,24 +282,36 @@ async function computeHistory(cacheKey: string): Promise<HistoryResult> {
     .map((part) => parseTesouroBondKey(part))
     .filter((ref): ref is TesouroBondRef => ref !== null);
 
-  const errors: string[] = [];
-  const series: Record<string, HistorySeries> = {};
-  await Promise.all(
-    tickers.map(async (ticker) => {
-      const history = await fetchYahooHistory(ticker, from, to);
-      if (history) series[ticker] = history;
-      else errors.push(ticker);
-    })
-  );
+  // Fases em paralelo: tickers (Yahoo), fundos (CVM) e Tesouro são
+  // independentes; em sequência os tempos somavam e a função estourava
+  // o maxDuration em lambda fria. Erros coletados por fase para a ordem
+  // da resposta continuar determinística.
+  const tickerPhase = async (): Promise<{ series: Record<string, HistorySeries>; errors: string[] }> => {
+    const phaseSeries: Record<string, HistorySeries> = {};
+    const found = await Promise.all(
+      tickers.map(async (ticker) => ({ ticker, history: await fetchYahooHistory(ticker, from, to) }))
+    );
+    const phaseErrors: string[] = [];
+    for (const { ticker, history } of found) {
+      if (history) phaseSeries[ticker] = history;
+      else phaseErrors.push(ticker);
+    }
+    return { series: phaseSeries, errors: phaseErrors };
+  };
 
-  const fundSeries: Record<string, Array<[string, number, string | null]>> = {};
-  if (funds.length > 0) {
+  const fundPhase = async (): Promise<{
+    fundSeries: Record<string, Array<[string, number, string | null]>>;
+    errors: string[];
+  }> => {
+    const phaseSeries: Record<string, Array<[string, number, string | null]>> = {};
+    const phaseErrors: string[] = [];
+    if (funds.length === 0) return { fundSeries: phaseSeries, errors: phaseErrors };
     try {
       const byCnpj = await getFundQuotaSeries(funds, from, to);
       for (const cnpj of funds) {
         const entries = byCnpj[cnpj] || [];
-        if (entries.length === 0) errors.push(cnpj);
-        fundSeries[cnpj] = entries.map((entry) => [entry.date, entry.quota, entry.subclassId]);
+        if (entries.length === 0) phaseErrors.push(cnpj);
+        phaseSeries[cnpj] = entries.map((entry) => [entry.date, entry.quota, entry.subclassId]);
       }
     } catch (error) {
       console.error(
@@ -307,21 +319,27 @@ async function computeHistory(cacheKey: string): Promise<HistoryResult> {
         error instanceof Error ? error.message : error
       );
       for (const cnpj of funds) {
-        fundSeries[cnpj] = [];
-        errors.push(cnpj);
+        phaseSeries[cnpj] = [];
+        phaseErrors.push(cnpj);
       }
     }
-  }
+    return { fundSeries: phaseSeries, errors: phaseErrors };
+  };
 
-  const tesouroSeries: Record<string, Array<[string, number]>> = {};
-  if (tesouroRefs.length > 0) {
+  const tesouroPhase = async (): Promise<{
+    tesouroSeries: Record<string, Array<[string, number]>>;
+    errors: string[];
+  }> => {
+    const phaseSeries: Record<string, Array<[string, number]>> = {};
+    const phaseErrors: string[] = [];
+    if (tesouroRefs.length === 0) return { tesouroSeries: phaseSeries, errors: phaseErrors };
     try {
       const byKey = await loadTesouroSeries(tesouroRefs, from, to);
       for (const ref of tesouroRefs) {
         const key = tesouroBondKey(ref);
         const points = byKey[key] || [];
-        if (points.length === 0) errors.push(key);
-        tesouroSeries[key] = points;
+        if (points.length === 0) phaseErrors.push(key);
+        phaseSeries[key] = points;
       }
     } catch (error) {
       console.error(
@@ -330,11 +348,22 @@ async function computeHistory(cacheKey: string): Promise<HistoryResult> {
       );
       for (const ref of tesouroRefs) {
         const key = tesouroBondKey(ref);
-        tesouroSeries[key] = [];
-        errors.push(key);
+        phaseSeries[key] = [];
+        phaseErrors.push(key);
       }
     }
-  }
+    return { tesouroSeries: phaseSeries, errors: phaseErrors };
+  };
+
+  const [tickerResult, fundResult, tesouroResult] = await Promise.all([
+    tickerPhase(),
+    fundPhase(),
+    tesouroPhase(),
+  ]);
+  const series = tickerResult.series;
+  const fundSeries = fundResult.fundSeries;
+  const tesouroSeries = tesouroResult.tesouroSeries;
+  const errors = [...tickerResult.errors, ...fundResult.errors, ...tesouroResult.errors];
 
   return {
     body: {
