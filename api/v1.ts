@@ -1004,6 +1004,7 @@ function handleIndex(res: VercelResponse): void {
         'DELETE /api/v1/investments/:id',
         'GET  /api/v1/investments/:id/operations?limit=200&cursor=...',
         'POST /api/v1/investments/operations:batch',
+        'POST /api/v1/investments/operations:batch-update',
         'POST /api/v1/investments/:id/operations?detail=1',
         'GET  /api/v1/investments/:id/operations/:operationId',
         'PATCH /api/v1/investments/:id/operations/:operationId?detail=0',
@@ -4083,7 +4084,8 @@ async function findOperationByExternalId(
 async function findOperationsByExternalIds(
   db: Firestore,
   uid: string,
-  pairs: ReadonlyArray<{ investmentId: string; externalId: string }>
+  pairs: ReadonlyArray<{ investmentId: string; externalId: string }>,
+  readBudget: number = API_QUOTA_BUDGETS.operationsDedupReads
 ): Promise<ExternalIdLookup> {
   const lookup: ExternalIdLookup = {
     liveByKey: new Map(),
@@ -4103,7 +4105,7 @@ async function findOperationsByExternalIds(
   }
   for (const [investmentId, externalIds] of externalIdsByAsset) {
    for (const chunk of chunkArray([...externalIds], FIRESTORE_IN_CHUNK)) {
-    const remaining = API_QUOTA_BUDGETS.operationsDedupReads - lookup.docsRead;
+    const remaining = Math.min(API_QUOTA_BUDGETS.operationsDedupReads, readBudget) - lookup.docsRead;
     if (remaining <= 0) {
       throw new ApiError(
         413,
@@ -4247,6 +4249,201 @@ export function parseBatchOperations(body: Record<string, unknown>): BatchOperat
     const externalId = readString(itemBody, 'externalId', { max: 100, fallback: '' });
     return { index, investmentId, externalId, body: itemBody };
   });
+}
+
+export interface BatchUpdateOperationInput {
+  index: number;
+  investmentId: string;
+  operationId: string;
+  body: Record<string, unknown>;
+}
+
+/**
+ * Envelope do lote de atualização: mesmos 1–400 itens, cada um com
+ * investmentId + operationId + campos do PATCH individual. operationId
+ * repetido é recusado: duas edições na mesma operação no mesmo lote
+ * seriam ambíguas (a segunda sobrescreveria a primeira em silêncio).
+ */
+export function parseBatchUpdateOperations(
+  body: Record<string, unknown>
+): BatchUpdateOperationInput[] {
+  const items = parseBatchOperations(body);
+  const seen = new Set<string>();
+  return items.map((item) => {
+    const operationId = readString(item.body, 'operationId', { max: 200, required: true });
+    if (operationId.includes('/') || operationId === '.' || operationId === '..') {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        `operations[${item.index}].operationId inválido.`
+      );
+    }
+    if (seen.has(operationId)) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        `operations[${item.index}].operationId repetido no lote; junte as alterações num item só.`
+      );
+    }
+    seen.add(operationId);
+    // API nova e de manutenção em massa: campo desconhecido (typo tipo
+    // brokerID, ou externalId que não é editável) é erro, não unchanged
+    // silencioso.
+    const allowedFields = new Set([
+      'investmentId', 'operationId', 'type', 'date', 'quantity', 'unitPrice',
+      'amount', 'brokerId', 'source', 'incomeKind', 'corporateKind',
+      'derivativeKind', 'derivativeCode', 'derivativeSide', 'optionType',
+      'derivativeExpiry', 'derivativeUnderlying', 'derivativeExerciseCode',
+      'contractedRate', 'adjustMode',
+    ]);
+    for (const key of Object.keys(item.body)) {
+      if (!allowedFields.has(key)) {
+        throw new ApiError(
+          400,
+          'invalid-request',
+          `operations[${item.index}].${key} desconhecido ou não editável no lote de atualização.`
+        );
+      }
+    }
+    return { index: item.index, investmentId: item.investmentId, operationId, body: item.body };
+  });
+}
+
+export interface QuotaBudget {
+  maxEstimatedReads: number;
+  maxEstimatedWrites: number;
+}
+
+/**
+ * Orçamento de cota da tarefa, informado pelo cliente em
+ * `quotaBudget: { maxEstimatedReads, maxEstimatedWrites }`. Ausente usa
+ * o teto da rota; acima do teto é recusado (orçamento não é bypass).
+ * A rota estima antes de ler/gravar e aborta 413 sem gravar nada quando
+ * a estimativa passa do orçamento — é o que impede uma manutenção em
+ * massa de queimar a cota diária do Firestore sem perceber.
+ */
+export function parseQuotaBudget(
+  body: Record<string, unknown>,
+  defaults: QuotaBudget
+): QuotaBudget {
+  const raw = body.quotaBudget;
+  if (raw === undefined || raw === null) return { ...defaults };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ApiError(
+      400,
+      'invalid-request',
+      '"quotaBudget" deve ser um objeto { maxEstimatedReads, maxEstimatedWrites }.'
+    );
+  }
+  const record = raw as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'maxEstimatedReads' && key !== 'maxEstimatedWrites') {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        `"quotaBudget.${key}" desconhecido; use maxEstimatedReads/maxEstimatedWrites.`
+      );
+    }
+  }
+  const parseField = (field: keyof QuotaBudget): number => {
+    const value = record[field];
+    if (value === undefined || value === null) return defaults[field];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        `"quotaBudget.${field}" deve ser um inteiro positivo.`
+      );
+    }
+    if (value > defaults[field]) {
+      throw new ApiError(
+        400,
+        'invalid-request',
+        `"quotaBudget.${field}" acima do teto da rota (${defaults[field]}); fatie o lote.`
+      );
+    }
+    return value;
+  };
+  return {
+    maxEstimatedReads: parseField('maxEstimatedReads'),
+    maxEstimatedWrites: parseField('maxEstimatedWrites'),
+  };
+}
+
+/** Aborta 413 quando a estimativa passa do orçamento, antes de gravar. */
+export function assertWithinQuotaBudget(
+  usage: ApiUsageEstimate,
+  budget: QuotaBudget,
+  what: string
+): void {
+  if (
+    usage.estimatedReads > budget.maxEstimatedReads ||
+    usage.estimatedWrites > budget.maxEstimatedWrites
+  ) {
+    throw new ApiError(
+      413,
+      'quota-budget-exceeded',
+      `${what} passaria do orçamento de cota informado ` +
+        `(leituras estimadas ${usage.estimatedReads}/${budget.maxEstimatedReads}, ` +
+        `escritas estimadas ${usage.estimatedWrites}/${budget.maxEstimatedWrites}). ` +
+        'Nenhuma operação foi gravada; fatie o lote ou aumente o orçamento dentro do teto da rota.',
+      {
+        estimatedReads: usage.estimatedReads,
+        estimatedWrites: usage.estimatedWrites,
+        maxEstimatedReads: budget.maxEstimatedReads,
+        maxEstimatedWrites: budget.maxEstimatedWrites,
+      }
+    );
+  }
+}
+
+/**
+ * Estimativa prévia (antes de qualquer leitura) do lote de atualização:
+ * ativos distintos + operações via getAll, 1 leitura de configurações se
+ * algum item traz brokerId explícito, reserva de idempotência quando há
+ * header. Histórico de venda/ajuste não entra aqui (tamanho desconhecido
+ * antes de ler) — ele é limitado pelo orçamento restante na hora de
+ * carregar, ainda antes de gravar. Escritas são teto: itens + ativos
+ * (manualValue) + idempotência; no-op só reduz.
+ */
+export function estimateBatchUpdateUsage(
+  items: BatchUpdateOperationInput[],
+  hasIdempotencyKey: boolean
+): ApiUsageEstimate {
+  const distinctAssets = new Set(items.map((item) => item.investmentId)).size;
+  const readsBrokerSettings = items.some(
+    (item) => hasOwnField(item.body, 'brokerId') && item.body.brokerId !== null && item.body.brokerId !== undefined
+  )
+    ? 1
+    : 0;
+  return {
+    estimatedReads:
+      (hasIdempotencyKey ? 1 : 0) + distinctAssets + items.length + readsBrokerSettings,
+    estimatedWrites: hasIdempotencyKey ? 2 : 0,
+  };
+}
+
+/**
+ * Update é no-op quando todo campo gravável já está igual no documento
+ * (updatedAt fora da comparação). Repetir o lote sem Idempotency-Key
+ * então não escreve nada — idempotência pelo estado, não só pela chave.
+ */
+export function isOperationUpdateNoop(
+  rawOp: DocumentData,
+  updates: DocumentData
+): boolean {
+  for (const [field, value] of Object.entries(updates)) {
+    if (field === 'updatedAt') continue;
+    const current = rawOp[field] === undefined ? null : rawOp[field];
+    if (value instanceof Timestamp) {
+      if (!(current instanceof Timestamp) || current.toMillis() !== value.toMillis()) {
+        return false;
+      }
+      continue;
+    }
+    if (current !== value) return false;
+  }
+  return true;
 }
 
 async function buildInvestmentDetail(
@@ -6168,6 +6365,29 @@ async function handleCreateInvestmentOperationsBatch(
   requireScope(auth, 'investments:write');
   const body = readBody(req, MAX_BATCH_BODY_BYTES);
   const items = parseBatchOperations(body);
+  const budget = parseQuotaBudget(body, {
+    maxEstimatedReads: API_QUOTA_BUDGETS.operationsBatchCreateReads,
+    maxEstimatedWrites: API_QUOTA_BUDGETS.operationsBatchCreateWrites,
+  });
+  const hasIdempotencyKey = Boolean(
+    req.headers['idempotency-key'] || req.headers['Idempotency-Key']
+  );
+  // Pré-voo do orçamento da tarefa: estimativa mínima (ativos distintos
+  // + dedup dos externalIds + escritas do lote) já acima do teto aborta
+  // sem ler nada. Dedup/histórico reais são conferidos antes do commit.
+  assertWithinQuotaBudget(
+    {
+      estimatedReads:
+        (hasIdempotencyKey ? 1 : 0) +
+        new Set(items.map((item) => item.investmentId)).size +
+        items.filter((item) => item.externalId).length,
+      // Escritas: limite inferior (duplicados não escrevem); a
+      // conferência autoritativa é a final, antes do commit.
+      estimatedWrites: hasIdempotencyKey ? 2 : 0,
+    },
+    budget,
+    'Criar operações em lote'
+  );
   const reservation = await reserveIdempotency(db, auth, req, 'POST /investments/operations:batch', body);
   if (reservation.replay) {
     sendIdempotentReplay(res, reservation.replay);
@@ -6222,9 +6442,26 @@ async function handleCreateInvestmentOperationsBatch(
       const pairs = items
         .filter((item) => item.externalId)
         .map((item) => ({ investmentId: item.investmentId, externalId: item.externalId }));
+      // Dedup e histórico limitados pelo orçamento restante da tarefa:
+      // estourar aborta 413 antes de queimar leitura além do pedido.
+      const brokerReadReserve = items.some(
+        (item) =>
+          hasOwnField(item.body, 'brokerId') &&
+          item.body.brokerId !== null &&
+          item.body.brokerId !== undefined
+      )
+        ? 1
+        : 0;
+      const remainingReads = () =>
+        budget.maxEstimatedReads - usage.estimatedReads - brokerReadReserve;
       const lookup =
         pairs.length > 0
-          ? await findOperationsByExternalIds(db, auth.uid, pairs)
+          ? await findOperationsByExternalIds(
+              db,
+              auth.uid,
+              pairs,
+              Math.max(0, remainingReads())
+            )
           : {
               liveByKey: new Map<string, OperationRecord>(),
               tombstonedDeterministicIds: new Map<string, Timestamp>(),
@@ -6287,7 +6524,20 @@ async function handleCreateInvestmentOperationsBatch(
       const opsByAsset = new Map<string, OperationRecord[]>();
       for (const assetId of needOpsAssetIds) opsByAsset.set(assetId, []);
       if (needOpsAssetIds.length > 0) {
-        const loaded = await loadOperationsForAssets(db, auth.uid, needOpsAssetIds);
+        if (remainingReads() < 1) {
+          throw quotaBudgetError(
+            'Carregar histórico para validar o lote',
+            budget.maxEstimatedReads,
+            'Fatie o lote ou aumente quotaBudget.maxEstimatedReads dentro do teto da rota.',
+            usage.estimatedReads
+          );
+        }
+        const loaded = await loadOperationsForAssets(
+          db,
+          auth.uid,
+          needOpsAssetIds,
+          remainingReads()
+        );
         usage.estimatedReads += loaded.docsRead;
         for (const op of loaded.operations) {
           opsByAsset.get(op.investmentId)?.push(op);
@@ -6396,6 +6646,19 @@ async function handleCreateInvestmentOperationsBatch(
         });
       }
 
+      // Orçamento da tarefa conferido com a estimativa real (dedup +
+      // histórico já lidos) antes de qualquer escrita do lote. No retry
+      // após chunk já commitado, terminar o lote vale mais que abortar
+      // no meio com gravação parcial.
+      if (committedOperationIds.size === 0) assertWithinQuotaBudget(
+        {
+          estimatedReads: usage.estimatedReads,
+          estimatedWrites: usage.estimatedWrites + writeOps.length,
+        },
+        budget,
+        'Criar operações em lote'
+      );
+
       // writeBatch único no caso normal (≤400 operações); fatia em 450 só
       // quando updates de ajuste empurram o total para perto do limite de
       // 500 escritas por batch do Firestore.
@@ -6449,6 +6712,11 @@ async function handleCreateInvestmentOperationsBatch(
       duplicateIds,
       results,
       usage: { ...usage },
+      quotaBudget: {
+        ...budget,
+        remainingEstimatedReads: budget.maxEstimatedReads - usage.estimatedReads,
+        remainingEstimatedWrites: budget.maxEstimatedWrites - usage.estimatedWrites,
+      },
       warnings: [],
     };
     const status = createdIds.length > 0 ? 201 : 200;
@@ -6494,6 +6762,339 @@ export function buildOperationUpdates(draft: OperationDraft): DocumentData {
   };
   if (draft.dateProvided) updates.date = Timestamp.fromDate(draft.date);
   return updates;
+}
+
+interface BatchUpdateResult {
+  index: number;
+  investmentId: string;
+  operationId: string;
+  status: 'updated' | 'unchanged';
+}
+
+/**
+ * POST /investments/operations:batch-update — até 400 edições numa
+ * requisição, tudo-ou-nada, num único writeBatch atômico.
+ *
+ * Nasceu do vínculo de corretoras em massa: 723 PATCHes individuais
+ * liam ativo+operação+configurações por chamada e queimaram a cota
+ * diária. Aqui: ativos e operações via getAll (1 leitura por documento,
+ * sem varredura), configurações 1x se houver brokerId, histórico só dos
+ * ativos com venda/ajuste (validação sequencial em memória, na ordem do
+ * lote) e precondition lastUpdateTime por operação — corrida com outra
+ * edição falha o lote inteiro sem sobrescrever nada.
+ *
+ * Orçamento de cota: `quotaBudget` opcional no corpo. A estimativa
+ * prévia aborta 413 antes de qualquer leitura; o histórico é carregado
+ * com o orçamento restante como teto; e a estimativa final é conferida
+ * antes do commit. Item já no estado desejado é `unchanged` e não
+ * escreve — repetir o lote é seguro mesmo sem Idempotency-Key.
+ */
+async function handleUpdateInvestmentOperationsBatch(
+  db: Firestore,
+  auth: AuthInfo,
+  req: VercelRequest,
+  res: VercelResponse
+): Promise<void> {
+  requireScope(auth, 'investments:update');
+  const body = readBody(req, MAX_BATCH_BODY_BYTES);
+  const items = parseBatchUpdateOperations(body);
+  const budget = parseQuotaBudget(body, {
+    maxEstimatedReads: API_QUOTA_BUDGETS.operationsBatchUpdateReads,
+    maxEstimatedWrites: API_QUOTA_BUDGETS.operationsBatchUpdateWrites,
+  });
+  const hasIdempotencyKey = Boolean(
+    req.headers['idempotency-key'] || req.headers['Idempotency-Key']
+  );
+  // Pré-voo: estimativa mínima já acima do orçamento aborta sem ler nada.
+  assertWithinQuotaBudget(
+    estimateBatchUpdateUsage(items, hasIdempotencyKey),
+    budget,
+    'Atualizar operações em lote'
+  );
+
+  const reservation = await reserveIdempotency(
+    db,
+    auth,
+    req,
+    'POST /investments/operations:batch-update',
+    body
+  );
+  if (reservation.replay) {
+    sendIdempotentReplay(res, reservation.replay);
+    return;
+  }
+
+  const usage: ApiUsageEstimate = {
+    estimatedReads: reservation.ref ? 1 : 0,
+    estimatedWrites: reservation.ref ? 2 : 0,
+  };
+
+  try {
+    const distinctAssetIds = [...new Set(items.map((item) => item.investmentId))];
+    const assetSnaps = await db.getAll(
+      ...distinctAssetIds.map((assetId) => db.collection('investments').doc(assetId))
+    );
+    usage.estimatedReads += distinctAssetIds.length;
+    const assetsById = new Map<string, InvestmentRecord>();
+    for (const snap of assetSnaps) {
+      const data = snap.exists ? snap.data() || {} : {};
+      if (!snap.exists || data.userId !== auth.uid || isTombstoned(data)) {
+        const firstIndex = items.find((item) => item.investmentId === snap.id)?.index ?? 0;
+        throw new ApiError(
+          404,
+          'not-found',
+          `operations[${firstIndex}].investmentId não encontrado.`
+        );
+      }
+      assetsById.set(snap.id, hydrateInvestment(snap.id, data));
+    }
+
+    const opSnaps = await db.getAll(
+      ...items.map((item) => db.collection('investmentOperations').doc(item.operationId))
+    );
+    usage.estimatedReads += items.length;
+    const editingByIndex = new Map<number, OperationRecord>();
+    const rawByIndex = new Map<number, DocumentData>();
+    const updateTimeByIndex = new Map<number, Timestamp>();
+    items.forEach((item, position) => {
+      const snap = opSnaps[position];
+      const data = snap.exists ? snap.data() || {} : {};
+      if (
+        !snap.exists ||
+        data.userId !== auth.uid ||
+        data.investmentId !== item.investmentId ||
+        isTombstoned(data)
+      ) {
+        throw new ApiError(
+          404,
+          'not-found',
+          `operations[${item.index}].operationId não encontrado neste ativo.`
+        );
+      }
+      editingByIndex.set(item.index, hydrateOperation(snap.id, data));
+      rawByIndex.set(item.index, data);
+      updateTimeByIndex.set(item.index, snap.updateTime as Timestamp);
+    });
+
+    // Histórico só onde a validação precisa: venda/ajuste entrando ou
+    // saindo. O teto da carga é o orçamento restante — estourar aborta
+    // 413 antes de gravar, em vez de varrer o ativo inteiro.
+    const needOpsAssetIds = [
+      ...new Set(
+        items
+          .filter((item) => {
+            const editing = editingByIndex.get(item.index) as OperationRecord;
+            const effectiveType =
+              typeof item.body.type === 'string' ? item.body.type : editing.type;
+            return (
+              effectiveType === 'sell' ||
+              effectiveType === 'adjust' ||
+              editing.type === 'sell' ||
+              editing.type === 'adjust'
+            );
+          })
+          .map((item) => item.investmentId)
+      ),
+    ];
+    const opsByAsset = new Map<string, OperationRecord[]>();
+    for (const assetId of distinctAssetIds) opsByAsset.set(assetId, []);
+    if (needOpsAssetIds.length > 0) {
+      const brokerReadReserve = items.some(
+        (item) =>
+          hasOwnField(item.body, 'brokerId') &&
+          item.body.brokerId !== null &&
+          item.body.brokerId !== undefined
+      )
+        ? 1
+        : 0;
+      const remainingReads =
+        budget.maxEstimatedReads - usage.estimatedReads - brokerReadReserve;
+      if (remainingReads < 1) {
+        throw quotaBudgetError(
+          'Carregar histórico para validar o lote',
+          budget.maxEstimatedReads,
+          'Fatie o lote ou aumente quotaBudget.maxEstimatedReads dentro do teto da rota.',
+          usage.estimatedReads
+        );
+      }
+      const loaded = await loadOperationsForAssets(
+        db,
+        auth.uid,
+        needOpsAssetIds,
+        remainingReads
+      );
+      usage.estimatedReads += loaded.docsRead;
+      for (const op of loaded.operations) {
+        opsByAsset.get(op.investmentId)?.push(op);
+      }
+    }
+
+    const wrapItemError = (index: number, error: unknown): unknown => {
+      if (error instanceof ApiError) {
+        return new ApiError(
+          error.status,
+          error.code,
+          `operations[${index}]: ${error.message}`,
+          error.details
+        );
+      }
+      return error;
+    };
+
+    const prepared: Array<{
+      item: BatchUpdateOperationInput;
+      draft: OperationDraft;
+      updates: DocumentData;
+      unchanged: boolean;
+    }> = [];
+    // Sequencial na ordem do lote: cada edição preparada substitui a
+    // operação na lista em memória do ativo antes da próxima validação.
+    for (const item of items) {
+      const asset = assetsById.get(item.investmentId) as InvestmentRecord;
+      const editing = editingByIndex.get(item.index) as OperationRecord;
+      const ops = opsByAsset.get(item.investmentId) as OperationRecord[];
+      let draft: OperationDraft;
+      try {
+        draft = await parseOperationDraft(asset, editing, item.body, { operations: ops });
+        await assertSellAllowed(asset, ops, editing, draft);
+      } catch (error) {
+        throw wrapItemError(item.index, error);
+      }
+      const updates = buildOperationUpdates(draft);
+      if (
+        hasOwnField(item.body, 'source') &&
+        item.body.source !== undefined &&
+        item.body.source !== null
+      ) {
+        try {
+          updates.source = parseSourceField(item.body, operationSource(editing));
+        } catch (error) {
+          throw wrapItemError(item.index, error);
+        }
+      }
+      const unchanged = isOperationUpdateNoop(
+        rawByIndex.get(item.index) as DocumentData,
+        updates
+      );
+      prepared.push({ item, draft, updates, unchanged });
+      const position = ops.findIndex((op) => op.id === editing.id);
+      const updatedRecord = hydrateOperation(editing.id, {
+        ...(rawByIndex.get(item.index) as DocumentData),
+        ...updates,
+        updatedAt: Timestamp.now(),
+      });
+      if (position >= 0) ops[position] = updatedRecord;
+      else ops.push(updatedRecord);
+    }
+
+    // Estado final: venda editada no lote revalida contra o histórico já
+    // com todas as edições (ex.: reduzir a compra depois da venda no
+    // mesmo lote não deixa venda maior que a posição).
+    for (const entry of prepared) {
+      if (entry.draft.type !== 'sell') continue;
+      const asset = assetsById.get(entry.item.investmentId) as InvestmentRecord;
+      const ops = opsByAsset.get(entry.item.investmentId) as OperationRecord[];
+      const editing = editingByIndex.get(entry.item.index) as OperationRecord;
+      try {
+        await assertSellAllowed(asset, ops, editing, entry.draft);
+      } catch (error) {
+        throw wrapItemError(entry.item.index, error);
+      }
+    }
+
+    // brokerId explícito: configurações lidas uma única vez para o lote.
+    const explicitBrokerIds = new Set<string>();
+    for (const entry of prepared) {
+      if (
+        entry.draft.brokerId &&
+        hasOwnField(entry.item.body, 'brokerId') &&
+        entry.item.body.brokerId === entry.draft.brokerId
+      ) {
+        explicitBrokerIds.add(entry.draft.brokerId);
+      }
+    }
+    if (explicitBrokerIds.size > 0) {
+      const brokers = await loadConfiguredBrokers(db, auth.uid);
+      usage.estimatedReads += 1;
+      assertBrokerIdsConfigured(brokers, explicitBrokerIds);
+    }
+
+    const changed = prepared.filter((entry) => !entry.unchanged);
+    const clearManualAssetIds = [
+      ...new Set(
+        changed
+          .filter((entry) => entry.draft.clearManualValue)
+          .map((entry) => entry.item.investmentId)
+      ),
+    ];
+    usage.estimatedWrites += changed.length + clearManualAssetIds.length;
+    // Conferência final antes do commit: nada gravado se passar do teto.
+    assertWithinQuotaBudget(usage, budget, 'Atualizar operações em lote');
+
+    if (changed.length > 0 || clearManualAssetIds.length > 0) {
+      const batch = db.batch();
+      for (const entry of changed) {
+        batch.update(
+          db.collection('investmentOperations').doc(entry.item.operationId),
+          entry.updates,
+          { lastUpdateTime: updateTimeByIndex.get(entry.item.index) as Timestamp }
+        );
+      }
+      for (const assetId of clearManualAssetIds) {
+        batch.update(db.collection('investments').doc(assetId), {
+          manualValue: null,
+          manualValueAt: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+      try {
+        await batch.commit();
+      } catch (error) {
+        // Precondition lastUpdateTime: outra edição venceu a corrida.
+        // Lote atômico não gravou nada; 409 orienta reler e reenviar.
+        if (isPreconditionError(error)) {
+          throw new ApiError(
+            409,
+            'concurrent-update',
+            'Uma operação do lote foi alterada ao mesmo tempo. Nada foi gravado; releia e reenvie o lote.'
+          );
+        }
+        throw error;
+      }
+    }
+
+    const results: BatchUpdateResult[] = prepared.map((entry) => ({
+      index: entry.item.index,
+      investmentId: entry.item.investmentId,
+      operationId: entry.item.operationId,
+      status: entry.unchanged ? 'unchanged' : 'updated',
+    }));
+    const updatedCount = results.filter((result) => result.status === 'updated').length;
+    const responseBody: Record<string, unknown> = {
+      ok: true,
+      total: results.length,
+      updated: updatedCount,
+      unchanged: results.length - updatedCount,
+      results,
+      usage: { ...usage },
+      quotaBudget: {
+        ...budget,
+        remainingEstimatedReads: budget.maxEstimatedReads - usage.estimatedReads,
+        remainingEstimatedWrites: budget.maxEstimatedWrites - usage.estimatedWrites,
+      },
+      warnings: [],
+    };
+    logApiUsage('POST /investments/operations:batch-update', usage, {
+      total: results.length,
+      updated: updatedCount,
+      unchanged: results.length - updatedCount,
+    });
+    await completeIdempotency(reservation, 200, responseBody);
+    res.status(200).json(responseBody);
+  } catch (error) {
+    await releaseIdempotency(reservation);
+    throw error;
+  }
 }
 
 async function handleUpdateInvestmentOperation(
@@ -7002,6 +7603,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     if (resource === 'investments') {
       if (method === 'POST' && id === 'operations:batch' && path.length === 2) {
         await handleCreateInvestmentOperationsBatch(db, auth, req, res);
+        return;
+      }
+      if (method === 'POST' && id === 'operations:batch-update' && path.length === 2) {
+        await handleUpdateInvestmentOperationsBatch(db, auth, req, res);
         return;
       }
       if (method === 'GET' && !id) {
