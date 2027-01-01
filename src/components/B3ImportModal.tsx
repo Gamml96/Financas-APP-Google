@@ -214,9 +214,15 @@ export function B3ImportModal({
       setBrokerId(defaultBrokerId ?? '');
       setFilters(B3_ALL_FILTERS);
       setProposals(built);
-      // Novos vêm pré-selecionados; revisão manual, não.
+      // Novos vêm pré-selecionados; revisão manual, não. Linha com
+      // Valor da Operação divergente também não: conferir o aviso e
+      // selecionar conscientemente antes de aprovar em lote.
       setSelected(
-        new Set(built.filter((p) => p.status === 'new').map((p) => p.rowIndex))
+        new Set(
+          built
+            .filter((p) => p.status === 'new' && !p.amountWarning)
+            .map((p) => p.rowIndex)
+        )
       );
     } catch (err) {
       console.error('[b3-import] erro ao ler arquivo:', err);
@@ -474,6 +480,15 @@ export function B3ImportModal({
                     </strong>{' '}
                     · {summary.selectedCount} selecionados neste filtro (
                     {formatCurrency(summary.selectedAmount)})
+                    {summary.amountWarningCount > 0 && (
+                      <span className="font-semibold text-amber-700 dark:text-amber-300">
+                        {' '}· {summary.amountWarningCount}{' '}
+                        {summary.amountWarningCount === 1
+                          ? 'divergência de Valor da Operação'
+                          : 'divergências de Valor da Operação'}{' '}
+                        (não pré-selecionadas)
+                      </span>
+                    )}
                   </span>
                   <span className="flex gap-2 ml-auto">
                     <button
@@ -559,6 +574,12 @@ export function B3ImportModal({
                         <span className="inline-block mt-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 dark:bg-sky-900/30 dark:text-sky-300">
                           B3
                         </span>
+                        {proposal.amountWarning && (
+                          <p className="flex items-start gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 mt-1">
+                            <AlertCircle className="w-3.5 h-3.5 mt-px shrink-0" />
+                            <span>{proposal.amountWarning}</span>
+                          </p>
+                        )}
                         {proposal.reason && (
                           <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
                             {proposal.reason}
