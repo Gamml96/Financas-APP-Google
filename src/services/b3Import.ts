@@ -9,6 +9,14 @@
  * Formato conhecido do arquivo (cabeçalhos podem variar de caixa/acento):
  * Data | Entrada/Saída | Movimentação | Produto | Instituição |
  * Quantidade | Preço unitário | Valor da Operação
+ *
+ * Compra/venda/opção e bonificação usam quantidade x preço unitário
+ * como valor da proposta quando os dois vêm no arquivo. A coluna
+ * "Valor da Operação" fica preservada para sinalizar divergência
+ * (extrato real já trouxe 200 x R$ 0,65 com valor de R$ 65), mas não
+ * sobrescreve o cálculo. Provento/transferência/evento sem preço de
+ * execução mantêm o valor informado, que pode ser líquido ou apenas
+ * referência de custódia.
  */
 
 import {
@@ -66,6 +74,10 @@ export interface B3Proposal {
   quantity: number;
   unitPrice: number;
   amount: number;
+  /** "Valor da Operação" exatamente como veio no arquivo, quando houver */
+  reportedAmount?: number;
+  /** Divergência entre Valor da Operação e quantidade x preço unitário */
+  amountWarning?: string;
   incomeKind?: IncomeKind;
   corporateKind?: CorporateKind;
   /** Opção: código da série, lado, call/put e vencimento calculado */
@@ -132,6 +144,14 @@ export function parseB3Number(value: unknown): number {
     : Number(digits);
   if (!Number.isFinite(parsed)) return 0;
   return negative ? -parsed : parsed;
+}
+
+function roundMoney(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function formatBrl(value: number): string {
+  return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
 
 /** Data da planilha (Date, dd/mm/aaaa ou aaaa-mm-dd) -> YYYY-MM-DD. */
@@ -517,13 +537,15 @@ function isDuplicateOf(
     | 'date'
     | 'quantity'
     | 'amount'
+    | 'reportedAmount'
     | 'incomeKind'
     | 'corporateKind'
     | 'derivativeCode'
     | 'derivativeSide'
     | 'derivativeExpiry'
   >,
-  op: InvestmentOperation
+  op: InvestmentOperation,
+  amountField: 'amount' | 'reportedAmount' = 'amount'
 ): boolean {
   const opKind = op.type;
   if (proposal.kind === 'corporate' && op.corporateKind !== (proposal as B3Proposal).corporateKind) return false;
@@ -550,9 +572,15 @@ function isDuplicateOf(
   }
   if (toIsoDate(op.date) !== proposal.date) return false;
   const existingAmount = Math.abs(Number(op.amount) || 0);
+  const proposalAmount =
+    amountField === 'reportedAmount' ? proposal.reportedAmount : proposal.amount;
+  if (proposalAmount === undefined) return false;
   const legacyBonusWithoutCost =
-    proposal.kind === 'corporate' && proposal.corporateKind === 'bonus' && existingAmount <= CENT;
-  if (!legacyBonusWithoutCost && Math.abs(existingAmount - proposal.amount) > CENT) return false;
+    amountField === 'amount' &&
+    proposal.kind === 'corporate' &&
+    proposal.corporateKind === 'bonus' &&
+    existingAmount <= CENT;
+  if (!legacyBonusWithoutCost && Math.abs(existingAmount - proposalAmount) > CENT) return false;
   // Provento deduplica por data+ativo+valor; compra/venda também quantidade
   // (quando os dois lados têm quantidade).
   const opQty = Math.abs(Number(op.quantity) || 0);
@@ -800,19 +828,47 @@ export function buildB3Proposals(
     const institution = String(pickField(row, 'institution') ?? '').trim();
     const quantity = Math.abs(parseB3Number(pickField(row, 'quantity')));
     const unitPrice = Math.abs(parseB3Number(pickField(row, 'unitPrice')));
-    let amount = Math.abs(parseB3Number(pickField(row, 'amount')));
-    if (amount <= 0 && quantity > 0 && unitPrice > 0) amount = quantity * unitPrice;
+    const reportedAmount = roundMoney(
+      Math.abs(parseB3Number(pickField(row, 'amount')))
+    );
 
     const isSubscriptionConversion = subscriptionConversions.has(rowIndex);
+    // A classificação de empréstimo depende do valor informado (taxa
+    // recebida x contrato sem valor); ela não pode enxergar um total
+    // calculado a partir de preço de referência.
     const classified = isSubscriptionConversion
       ? ({ kind: 'buy' } as Classified)
-      : classifyB3Movement(movement, direction, amount);
+      : classifyB3Movement(movement, direction, reportedAmount);
     const parsed = parseB3Product(product);
     const movementNorm = normalizeText(movement);
     const isDerivative =
       Boolean(parsed.derivative) &&
       (classified.kind === 'buy' || classified.kind === 'sell') &&
       (movementNorm === 'compra' || movementNorm === 'venda');
+    // Preço unitário é preço de execução em compra/venda (inclui opção
+    // e liquidação) e custo de ata na bonificação. Nesses casos, a
+    // decisão é quantidade x preço unitário; o Valor da Operação só
+    // sinaliza divergência. Conversão de subscrição fica fora porque
+    // o custo pago não vem nesta linha. Provento pode vir líquido e
+    // transferência/split podem trazer preço só de referência.
+    const usesUnitPriceAmount =
+      !isSubscriptionConversion &&
+      !lendingLiquidations.has(rowIndex) &&
+      !parsed.unsupported &&
+      !(parsed.derivative && !isDerivative) &&
+      quantity > 0 &&
+      unitPrice > 0 &&
+      (classified.kind === 'buy' ||
+        classified.kind === 'sell' ||
+        (classified.kind === 'corporate' && classified.corporateKind === 'bonus'));
+    const computedAmount = roundMoney(quantity * unitPrice);
+    const amount = usesUnitPriceAmount ? computedAmount : reportedAmount;
+    const amountWarning =
+      usesUnitPriceAmount &&
+      reportedAmount > 0 &&
+      Math.abs(computedAmount - reportedAmount) > 0.01
+        ? `Valor da Operação diverge no arquivo (${formatBrl(reportedAmount)}); usando quantidade × preço unitário (${formatBrl(computedAmount)}). Confira antes de aprovar.`
+        : undefined;
     const base: B3Proposal = {
       rowIndex,
       status: 'new',
@@ -835,7 +891,9 @@ export function buildB3Proposals(
       institution,
       quantity,
       unitPrice,
-      amount: Math.round(amount * 100) / 100,
+      amount,
+      reportedAmount: reportedAmount > 0 ? reportedAmount : undefined,
+      amountWarning,
       incomeKind: classified.incomeKind,
       corporateKind: classified.corporateKind,
       targetQuantity:
@@ -982,20 +1040,35 @@ export function buildB3Proposals(
           ? [existing.id]
           : [];
     let duplicateFound = false;
-    for (const assetId of dedupeAssetIds) {
-      const existingOps = opsByAsset.get(assetId) || [];
-      const matchIndex = existingOps.findIndex((op) => isDuplicateOf(base, op));
-      if (matchIndex >= 0) {
-        existingOps.splice(matchIndex, 1);
-        duplicateFound = true;
-        break;
+    let duplicateByReportedAmount = false;
+    // Primeiro casa o valor calculado (quantidade x preço). Se não
+    // houver, casa o Valor da Operação do arquivo: operação legada
+    // gravada pela regra antiga (COGNT720: R$ 65 em vez de R$ 130)
+    // não pode virar proposta nova e duplicar na reimportação. O
+    // warning continua visível para a correção ser feita à parte.
+    for (const amountField of ['amount', 'reportedAmount'] as const) {
+      if (amountField === 'reportedAmount' && !base.amountWarning) continue;
+      for (const assetId of dedupeAssetIds) {
+        const existingOps = opsByAsset.get(assetId) || [];
+        const matchIndex = existingOps.findIndex((op) =>
+          isDuplicateOf(base, op, amountField)
+        );
+        if (matchIndex >= 0) {
+          existingOps.splice(matchIndex, 1);
+          duplicateFound = true;
+          duplicateByReportedAmount = amountField === 'reportedAmount';
+          break;
+        }
       }
+      if (duplicateFound) break;
     }
     if (duplicateFound) {
       proposals.push({
         ...base,
         status: 'duplicate',
-        reason: 'já existe operação igual (data, ativo, tipo, quantidade e valor)',
+        reason: duplicateByReportedAmount
+          ? 'já existe operação com o Valor da Operação do arquivo; não duplicar — confira se ela precisa de correção para quantidade × preço unitário'
+          : 'já existe operação igual (data, ativo, tipo, quantidade e valor)',
       });
       return;
     }
@@ -1079,19 +1152,27 @@ export function buildB3Proposals(
  * (ex.: Tesouro sem vencimento exato, não). Duplicado/ignorado, nunca.
  */
 /**
- * Preço unitário a gravar: o do arquivo, salvo quando inconsistente com
- * quantidade x valor (extrato real tem linha assim) — aí deriva do
- * valor, que é o que o motor usa, e a gravação passa nas regras.
+ * Preço unitário a gravar: sempre o do arquivo quando ele existe.
+ * Em compra/venda/opção/bonificação, o amount da proposta já é
+ * quantidade x esse preço; nunca derivar o preço de um Valor da
+ * Operação divergente (foi assim que 200 x R$ 0,65 virou R$ 0,325).
+ * Sem preço no arquivo, deriva do valor total para a gravação seguir
+ * consistente.
  */
 export function b3ProposalUnitPrice(
-  proposal: Pick<B3Proposal, 'quantity' | 'unitPrice' | 'amount'>
+  proposal: Pick<B3Proposal, 'quantity' | 'unitPrice' | 'amount'> &
+    Partial<Pick<B3Proposal, 'kind' | 'corporateKind'>>
 ): number {
-  const { quantity, unitPrice, amount } = proposal;
-  if (quantity > 0 && amount > 0) {
-    const tolerance = amount * 0.01 + 0.02;
-    if (!(unitPrice > 0) || Math.abs(quantity * unitPrice - amount) > tolerance) {
-      return Math.round((amount / quantity) * 1e8) / 1e8;
-    }
+  const { quantity, unitPrice, amount, kind, corporateKind } = proposal;
+  // Provento grava só o caixa (amount); preço por ação do arquivo não
+  // vira custo. Split/grupamento idem. Sem amount, preço de
+  // referência (ex.: conversão de subscrição) não inventa custo.
+  if (kind === 'income' || kind === 'transfer' || kind === 'other') return 0;
+  if (kind === 'corporate' && corporateKind !== 'bonus') return 0;
+  if (!(amount > 0)) return 0;
+  if (unitPrice > 0) return unitPrice;
+  if (quantity > 0) {
+    return Math.round((amount / quantity) * 1e8) / 1e8;
   }
   return unitPrice;
 }
@@ -1198,6 +1279,8 @@ export interface B3ProposalSummary {
   approvableCount: number;
   selectedCount: number;
   selectedAmount: number;
+  /** Linhas em que Valor da Operação diverge de quantidade x preço */
+  amountWarningCount: number;
 }
 
 /** Resumo do recorte atual para analisar antes de aprovar. */
@@ -1211,9 +1294,11 @@ export function summarizeB3Proposals(
     approvableCount: 0,
     selectedCount: 0,
     selectedAmount: 0,
+    amountWarningCount: 0,
   };
   for (const proposal of filtered) {
     summary.totalAmount += proposal.amount;
+    if (proposal.amountWarning) summary.amountWarningCount++;
     if (isB3ProposalApprovable(proposal)) {
       summary.approvableCount++;
       if (selected.has(proposal.rowIndex)) {

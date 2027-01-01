@@ -599,10 +599,21 @@ describe('17/18. importação B3', () => {
     expect(underlying[0].kind).toBe('other');
   });
 
-  it('preço unitário inconsistente com o valor deriva do valor', () => {
-    // Linha real do extrato: 200 x 0,65 != 65
-    expect(b3ProposalUnitPrice({ quantity: 200, unitPrice: 0.65, amount: 65 })).toBe(0.325);
+  it('preço unitário do arquivo prevalece sobre Valor da Operação divergente', () => {
+    // Linha real COGNT720: 200 x 0,65 = 130, embora o arquivo traga 65.
+    // O preço gravado é 0,65; nunca derivar 0,325 do valor divergente.
+    expect(b3ProposalUnitPrice({ quantity: 200, unitPrice: 0.65, amount: 130 })).toBe(0.65);
+    // Mesmo se amount ainda vier divergente, o preço do arquivo não é
+    // reescrito a partir dele.
+    expect(b3ProposalUnitPrice({ quantity: 200, unitPrice: 0.65, amount: 65 })).toBe(0.65);
     expect(b3ProposalUnitPrice({ quantity: 300, unitPrice: 0.31, amount: 93 })).toBe(0.31);
+    // Sem preço unitário no arquivo, aí sim deriva do total.
+    expect(b3ProposalUnitPrice({ quantity: 100, unitPrice: 0, amount: 85 })).toBe(0.85);
+    // Provento e linha sem amount não gravam preço de referência.
+    expect(
+      b3ProposalUnitPrice({ kind: 'income', quantity: 100, unitPrice: 0.85, amount: 84 })
+    ).toBe(0);
+    expect(b3ProposalUnitPrice({ kind: 'buy', quantity: 108, unitPrice: 10, amount: 0 })).toBe(0);
   });
 
   it('liquidação/transferência de opção não vira compra/venda da série', () => {
