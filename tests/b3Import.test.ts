@@ -252,6 +252,125 @@ describe('fila de propostas', () => {
     expect(semCadastro.map((p) => p.status)).toEqual(['new', 'new']);
   });
 
+  it('COGNT720: amount é quantidade x preço unitário e divergência é sinalizada', () => {
+    const proposals = buildB3Proposals(
+      [
+        {
+          Data: '06/07/2020',
+          'Entrada/Saída': 'Debito',
+          Movimentação: 'Venda',
+          Produto: 'Opção de Venda - COGNT720 - COGN',
+          Instituição: 'CLEAR CORRETORA - GRUPO XP',
+          Quantidade: 200,
+          'Preço unitário': 0.65,
+          'Valor da Operação': 65,
+        },
+      ],
+      [{ id: 'cogn1', userId: 'u1', name: 'COGN3', ticker: 'COGN3', type: 'stock' }],
+      []
+    );
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]).toMatchObject({
+      status: 'new',
+      kind: 'derivative',
+      derivativeCode: 'COGNT720',
+      derivativeSide: 'sell',
+      quantity: 200,
+      unitPrice: 0.65,
+      amount: 130,
+      reportedAmount: 65,
+    });
+    expect(proposals[0].amountWarning).toMatch(/Valor da Operação diverge/);
+    expect(proposals[0].amountWarning).toMatch(/quantidade × preço unitário/);
+    expect(summarizeB3Proposals(proposals, new Set()).amountWarningCount).toBe(1);
+
+    // Reimportação não duplica: operação legada gravada com o Valor
+    // do arquivo (65) casa pelo reportedAmount e fica duplicada, com
+    // o warning visível para correção à parte. Operação já corrigida
+    // (130) casa pelo amount calculado.
+    const cogn = { id: 'cogn1', userId: 'u1', name: 'COGN3', ticker: 'COGN3', type: 'stock' as const };
+    const row = {
+      Data: '06/07/2020',
+      'Entrada/Saída': 'Debito',
+      Movimentação: 'Venda',
+      Produto: 'Opção de Venda - COGNT720 - COGN',
+      Instituição: 'CLEAR CORRETORA - GRUPO XP',
+      Quantidade: 200,
+      'Preço unitário': 0.65,
+      'Valor da Operação': 65,
+    };
+    const legacy = existingOp({
+      id: 'cognt720-legada',
+      investmentId: 'cogn1',
+      type: 'derivative',
+      derivativeCode: 'COGNT720',
+      derivativeSide: 'sell',
+      derivativeExpiry: proposals[0].derivativeExpiry,
+      date: new Date(2020, 6, 6, 12),
+      quantity: 200,
+      unitPrice: 0.325,
+      amount: 65,
+    });
+    const reimportLegacy = buildB3Proposals([row], [cogn], [legacy]);
+    expect(reimportLegacy[0].status).toBe('duplicate');
+    expect(reimportLegacy[0].amount).toBe(130);
+    expect(reimportLegacy[0].amountWarning).toBeTruthy();
+    expect(reimportLegacy[0].reason).toMatch(/não duplicar/);
+
+    const corrected = { ...legacy, id: 'cognt720-corrigida', unitPrice: 0.65, amount: 130 };
+    const reimportCorrected = buildB3Proposals([row], [cogn], [corrected]);
+    expect(reimportCorrected[0].status).toBe('duplicate');
+    expect(reimportCorrected[0].reason).toMatch(/operação igual/);
+  });
+
+  it('quantidade x preço vale em compra/venda/bonificação, sem apagar Valor de provento', () => {
+    const row = (
+      movimentacao: string,
+      direcao: string,
+      quantidade: number,
+      preco: number,
+      valor: number
+    ) => ({
+      Data: '10/03/2026',
+      'Entrada/Saída': direcao,
+      Movimentação: movimentacao,
+      Produto: 'PETR4 - PETROLEO BRASILEIRO S.A. PETROBRAS',
+      Instituição: 'XP INVESTIMENTOS',
+      Quantidade: quantidade,
+      'Preço unitário': preco,
+      'Valor da Operação': valor,
+    });
+    const proposals = buildB3Proposals(
+      [
+        row('Compra', 'Credito', 10, 35.5, 300),
+        row('Venda', 'Debito', 4, 38, 200),
+        row('Bonificação em Ativos', 'Credito', 5, 6.52, 30),
+        // Provento pode vir líquido/divergir por arredondamento do preço
+        // por ação: o Valor informado continua sendo o caixa recebido.
+        row('Dividendo', 'Credito', 100, 0.85, 84),
+        // Split não tem preço de execução: não inventar amount.
+        row('Desdobro', 'Credito', 100, 20, 0),
+      ],
+      [petr],
+      []
+    );
+    expect(proposals[0]).toMatchObject({ kind: 'buy', amount: 355, reportedAmount: 300 });
+    expect(proposals[0].amountWarning).toBeTruthy();
+    expect(proposals[1]).toMatchObject({ kind: 'sell', amount: 152, reportedAmount: 200 });
+    expect(proposals[1].amountWarning).toBeTruthy();
+    expect(proposals[2]).toMatchObject({
+      kind: 'corporate',
+      corporateKind: 'bonus',
+      amount: 32.6,
+      reportedAmount: 30,
+    });
+    expect(proposals[2].amountWarning).toBeTruthy();
+    expect(proposals[3]).toMatchObject({ kind: 'income', amount: 84, reportedAmount: 84 });
+    expect(proposals[3].amountWarning).toBeUndefined();
+    expect(proposals[4]).toMatchObject({ kind: 'corporate', corporateKind: 'split', amount: 0 });
+    expect(proposals[4].amountWarning).toBeUndefined();
+  });
+
   it('formato real: Credito/Debito, provento transferido, opção, ETF Tesouro', () => {
     // Casos sintéticos anonimizados a partir do extrato real validado em
     // 28/12/2026 (direção vem "Credito"/"Debito", sem acento).
