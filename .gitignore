@@ -21,6 +21,12 @@ fatura-raw.txt
 # Ícones gerados no prebuild
 public/icon-192.png
 public/icon-512.png
+public/icon-maskable-512.png
+public/apple-touch-icon.png
+public/favicon-16.png
+public/favicon-32.png
+public/favicon.ico
+public/badge-96.png
 
 # Backups e restores locais (dados financeiros — nunca commitar)
 backups/

@@ -75,7 +75,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 export function Logo({ className, iconClassName }: { className?: string, iconClassName?: string }) {
   return (
     <div className={cn("flex items-center justify-center", className)}>
-      <img src="/icon-512.png" alt="Vidi Logo" className={cn("w-full h-full object-contain", iconClassName)} />
+      <img src="/icon-512.png" alt="Vidi Logo" className={cn("w-full h-full object-contain rounded-[22%]", iconClassName)} />
     </div>
   );
 }

@@ -1,7 +1,7 @@
 /**
- * Gera os ícones do PWA (192/512): "V" branco sobre fundo índigo do tema.
- * Roda no prebuild para os PNGs não precisarem ficar versionados.
- * Uso: node scripts/generate-icons.mjs
+ * Gera favicon, ícones PWA/apple-touch e badge da logo minimalista do Vidi:
+ * "V" índigo arredondado com ponto, sobre branco.
+ * Roda no prebuild; os binários gerados não ficam versionados.
  */
 import { deflateSync } from 'node:zlib';
 import { writeFileSync } from 'node:fs';
@@ -27,59 +27,14 @@ function chunk(type, data) {
   return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
 
-function distanceToSegment(px, py, x1, y1, x2, y2) {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const lenSq = dx * dx + dy * dy;
-  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
-  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
-}
-
-function makeIcon(SIZE) {
-  const SS = 4;
-  const scale = SIZE / 96;
-  const STROKE = 13 * scale;
-  const segments = [
-    [27, 20, 48, 74],
-    [69, 20, 48, 74],
-  ].map((s) => s.map((v) => v * scale));
-  const big = SIZE * SS;
-  const alpha = new Uint8Array(big * big);
-  for (let y = 0; y < big; y += 1) {
-    for (let x = 0; x < big; x += 1) {
-      const px = (x + 0.5) / SS;
-      const py = (y + 0.5) / SS;
-      alpha[y * big + x] = segments.some(
-        ([x1, y1, x2, y2]) => distanceToSegment(px, py, x1, y1, x2, y2) <= STROKE / 2,
-      )
-        ? 255
-        : 0;
-    }
-  }
-  const BG = [79, 70, 229]; // índigo do tema (#4f46e5)
-  const out = Buffer.alloc(SIZE * SIZE * 4);
-  for (let y = 0; y < SIZE; y += 1) {
-    for (let x = 0; x < SIZE; x += 1) {
-      let sum = 0;
-      for (let sy = 0; sy < SS; sy += 1) {
-        for (let sx = 0; sx < SS; sx += 1) sum += alpha[(y * SS + sy) * big + (x * SS + sx)];
-      }
-      const a = sum / (SS * SS) / 255;
-      const i = (y * SIZE + x) * 4;
-      out[i] = Math.round(255 * a + BG[0] * (1 - a));
-      out[i + 1] = Math.round(255 * a + BG[1] * (1 - a));
-      out[i + 2] = Math.round(255 * a + BG[2] * (1 - a));
-      out[i + 3] = 255;
-    }
-  }
-  const raw = Buffer.alloc(SIZE * (SIZE * 4 + 1));
-  for (let y = 0; y < SIZE; y += 1) {
-    raw[y * (SIZE * 4 + 1)] = 0;
-    out.copy(raw, y * (SIZE * 4 + 1) + 1, y * SIZE * 4, (y + 1) * SIZE * 4);
+function png(size, rgba) {
+  const raw = Buffer.alloc(size * (size * 4 + 1));
+  for (let y = 0; y < size; y += 1) {
+    rgba.copy(raw, y * (size * 4 + 1) + 1, y * size * 4, (y + 1) * size * 4);
   }
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(SIZE, 0);
-  ihdr.writeUInt32BE(SIZE, 4);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
   ihdr[8] = 8;
   ihdr[9] = 6;
   return Buffer.concat([
@@ -90,8 +45,107 @@ function makeIcon(SIZE) {
   ]);
 }
 
-for (const size of [192, 512]) {
-  const png = makeIcon(size);
-  writeFileSync(`public/icon-${size}.png`, png);
-  console.log(`public/icon-${size}.png gerado:`, png.length, 'bytes');
+function distanceToSegment(px, py, [x1, y1], [x2, y2]) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+// Traços em grade 100x100, fiéis à arte escolhida.
+const PATHS = [
+  [[27, 31], [50, 72], [73, 31]],
+];
+const SEGMENTS = PATHS.flatMap((path) => path.slice(1).map((point, i) => [path[i], point]));
+const STROKE = 17;
+const DOT = { x: 50, y: 27, r: 5.5 };
+const BG = [255, 255, 255];
+const CORAL = [45, 46, 166]; // #2d2ea6 índigo
+
+function coverage(size) {
+  const SS = 4;
+  const scale = size / 100;
+  const big = size * SS;
+  const alpha = new Uint8Array(big * big);
+  for (let y = 0; y < big; y += 1) {
+    for (let x = 0; x < big; x += 1) {
+      const px = (x + 0.5) / SS / scale;
+      const py = (y + 0.5) / SS / scale;
+      alpha[y * big + x] = SEGMENTS.some(
+        ([a, b]) => distanceToSegment(px, py, a, b) <= STROKE / 2,
+      ) || Math.hypot(px - DOT.x, py - DOT.y) <= DOT.r ? 255 : 0;
+    }
+  }
+  const out = new Float32Array(size * size);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      let sum = 0;
+      for (let sy = 0; sy < SS; sy += 1) {
+        for (let sx = 0; sx < SS; sx += 1) sum += alpha[(y * SS + sy) * big + (x * SS + sx)];
+      }
+      out[y * size + x] = sum / (SS * SS) / 255;
+    }
+  }
+  return out;
+}
+
+function iconPng(size) {
+  const cov = coverage(size);
+  const rgba = Buffer.alloc(size * size * 4);
+  for (let i = 0; i < size * size; i += 1) {
+    const a = cov[i];
+    rgba[i * 4] = Math.round(CORAL[0] * a + BG[0] * (1 - a));
+    rgba[i * 4 + 1] = Math.round(CORAL[1] * a + BG[1] * (1 - a));
+    rgba[i * 4 + 2] = Math.round(CORAL[2] * a + BG[2] * (1 - a));
+    rgba[i * 4 + 3] = 255;
+  }
+  return png(size, rgba);
+}
+
+function badgePng(size) {
+  // Android: badge precisa ser branco sobre transparente.
+  const cov = coverage(size);
+  const rgba = Buffer.alloc(size * size * 4);
+  for (let i = 0; i < size * size; i += 1) {
+    rgba[i * 4] = 255;
+    rgba[i * 4 + 1] = 255;
+    rgba[i * 4 + 2] = 255;
+    rgba[i * 4 + 3] = Math.round(cov[i] * 255);
+  }
+  return png(size, rgba);
+}
+
+function ico(sizes) {
+  const images = sizes.map((size) => iconPng(size));
+  const header = Buffer.alloc(6 + sizes.length * 16);
+  header.writeUInt16LE(1, 2);
+  header.writeUInt16LE(sizes.length, 4);
+  let offset = header.length;
+  sizes.forEach((size, i) => {
+    const e = 6 + i * 16;
+    header[e] = size >= 256 ? 0 : size;
+    header[e + 1] = size >= 256 ? 0 : size;
+    header.writeUInt16LE(1, e + 4);
+    header.writeUInt16LE(32, e + 6);
+    header.writeUInt32LE(images[i].length, e + 8);
+    header.writeUInt32LE(offset, e + 12);
+    offset += images[i].length;
+  });
+  return Buffer.concat([header, ...images]);
+}
+
+const outputs = [
+  ['public/icon-192.png', iconPng(192)],
+  ['public/icon-512.png', iconPng(512)],
+  ['public/icon-maskable-512.png', iconPng(512)],
+  ['public/apple-touch-icon.png', iconPng(180)],
+  ['public/favicon-32.png', iconPng(32)],
+  ['public/favicon-16.png', iconPng(16)],
+  ['public/favicon.ico', ico([16, 32, 48])],
+  ['public/badge-96.png', badgePng(96)],
+];
+for (const [path, data] of outputs) {
+  writeFileSync(path, data);
+  console.log(`${path} gerado:`, data.length, 'bytes');
 }
