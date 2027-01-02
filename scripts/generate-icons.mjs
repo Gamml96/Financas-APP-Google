@@ -1,6 +1,6 @@
 /**
  * Gera favicon, ícones PWA/apple-touch e badge da logo minimalista do Vidi:
- * dois traços arredondados sobrepostos formando um "V" coral sobre grafite.
+ * "V" índigo arredondado com ponto, sobre branco.
  * Roda no prebuild; os binários gerados não ficam versionados.
  */
 import { deflateSync } from 'node:zlib';
@@ -55,14 +55,13 @@ function distanceToSegment(px, py, [x1, y1], [x2, y2]) {
 
 // Traços em grade 100x100, fiéis à arte escolhida.
 const PATHS = [
-  [[37, 31], [57, 68], [81, 27]],
-  [[24, 35], [43, 70], [47, 74], [52, 74], [57, 68]],
-  [[24, 35], [24.5, 30], [27, 26.5], [31, 25], [35, 27], [37, 31]],
+  [[27, 31], [50, 72], [73, 31]],
 ];
 const SEGMENTS = PATHS.flatMap((path) => path.slice(1).map((point, i) => [path[i], point]));
-const STROKE = 8;
-const BG = [32, 40, 49]; // #202831 grafite
-const CORAL = [255, 113, 93]; // #ff715d
+const STROKE = 17;
+const DOT = { x: 50, y: 27, r: 5.5 };
+const BG = [255, 255, 255];
+const CORAL = [45, 46, 166]; // #2d2ea6 índigo
 
 function coverage(size) {
   const SS = 4;
@@ -75,7 +74,7 @@ function coverage(size) {
       const py = (y + 0.5) / SS / scale;
       alpha[y * big + x] = SEGMENTS.some(
         ([a, b]) => distanceToSegment(px, py, a, b) <= STROKE / 2,
-      ) ? 255 : 0;
+      ) || Math.hypot(px - DOT.x, py - DOT.y) <= DOT.r ? 255 : 0;
     }
   }
   const out = new Float32Array(size * size);
