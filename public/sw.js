@@ -1,4 +1,4 @@
-const CACHE_NAME = 'to-de-olho-v19';
+const CACHE_NAME = 'vidi-v20';
 const APP_ICON = '/icon-512.png';
 // O Android desenha o ícone da barra de status a partir do `badge`, que precisa
 // ser branco sobre transparente (imagem colorida vira um borrão cinza).
